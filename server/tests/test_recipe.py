@@ -509,12 +509,19 @@ def test_a_manifest_over_64_kib_is_refused_and_one_at_the_limit_is_read():
         (b"nodes = 1\nnodes = 2\n", "line 2"),
         (b'name = "\xff"\n', "utf-8"),
         (b"a = " + b"[" * 40_000, "nested too deeply"),
+        (b"port = " + b"9" * 5000, "more than 4300 digits"),
     ],
 )
 def test_a_manifest_that_is_not_toml_is_refused_saying_where(raw, cause):
     with pytest.raises(ManifestError) as e:
         parse_manifest(raw)
     assert e.value.problem.message == "sparkline.toml is not valid TOML" and cause in e.value.problem.cause
+
+
+def test_a_number_too_long_to_print_is_refused_like_any_other_value():
+    problem = refusal(swap("port = 8000", "port = 0x" + "f" * 5000))
+    assert problem.message == "sparkline.toml: `port` is not valid"
+    assert problem.cause == "It is a number of more than 4300 digits"
 
 
 def test_a_start_request_that_does_not_fit_the_recipe_is_refused_for_the_operator():
@@ -636,7 +643,7 @@ def test_no_manifest_reaches_a_docker_option_outside_the_container_shape(case, h
 
 def test_a_start_request_names_a_serve_a_repository_and_a_full_commit():
     ok = {"serve_id": "0a1b2c", "owner": "example-org", "repo": "Model-2x-vLLM.v1", "sha": COMMIT}
-    ok["facts"] = HEAD.model_dump()
+    ok |= {"manifest_sha256": "0" * 64, "facts": HEAD.model_dump()}
     assert ServeStart.model_validate(ok).facts == HEAD
     refused = [
         ("serve_id", ""),
@@ -656,6 +663,8 @@ def test_a_start_request_names_a_serve_a_repository_and_a_full_commit():
         ("sha", COMMIT[:39]),
         ("sha", COMMIT.upper()),
         ("sha", COMMIT + "\n"),
+        ("manifest_sha256", "0" * 63),
+        ("manifest_sha256", "0" * 64 + "\n"),
     ]
     for field, value in refused:
         with pytest.raises(ValidationError) as e:

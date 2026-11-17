@@ -631,6 +631,7 @@ class ServeStart(BaseModel):
     owner: str = Field(pattern=_GITHUB_NAME)
     repo: str = Field(pattern=_GITHUB_NAME)
     sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")  # of the sparkline.toml the console checked
     facts: NodeFacts
 
 
@@ -720,6 +721,7 @@ class ServeCreate(BaseModel):
 
     repo: str
     sha: str  # the commit the dialog showed; refused if the head moved since
+    assignments: dict[str, int]  # node id -> rank, as the dialog showed; refused if a start would differ
     confirm: Literal[True]  # the UI only sets it from the confirmation dialog
 
 

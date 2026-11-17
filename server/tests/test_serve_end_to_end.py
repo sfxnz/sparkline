@@ -222,12 +222,14 @@ class Lab:
 def add_tarballs(app: FastAPI, hub: Hub) -> None:
     """codeload.github.com: the archive of a commit, holding the sparkline.toml the hub has for it."""
 
-    @app.get("/codeload/{owner}/{repo}/tar.gz/{sha}")
-    async def tarball(owner: str, repo: str, sha: str) -> Response:
+    @app.get("/codeload/{owner}/{repo}/tar.gz/HEAD")
+    async def tarball(owner: str, repo: str) -> Response:
+        sha = hub.heads.get(repo, "")
         toml = hub.files.get((repo, sha))
         if owner != OWNER or toml is None:
             return Response(status_code=404)
-        return Response(archive({"sparkline.toml": toml}, f"{repo}-{sha}"), media_type="application/x-gzip")
+        body = archive({"sparkline.toml": toml}, f"{repo}-HEAD", sha)
+        return Response(body, media_type="application/x-gzip")
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -260,7 +262,12 @@ def blocked(pre: dict[str, Any]) -> dict[tuple[str, str | None], dict[str, str]]
 def start(http: httpx.Client, pre: dict[str, Any]) -> str:
     """Press Serve in the dialog that showed ``pre``."""
     assert pre["ok"], blocked(pre)
-    body = {"repo": pre["recipe"]["repo"], "sha": pre["sha"], "confirm": True}
+    body = {
+        "repo": pre["recipe"]["repo"],
+        "sha": pre["sha"],
+        "assignments": pre["assignments"],
+        "confirm": True,
+    }
     r = http.post("/api/v1/serves", json=body)
     assert r.status_code == 201, r.text
     return r.json()["id"]
@@ -410,6 +417,23 @@ def test_a_head_that_exits_while_loading_fails_the_serve_and_takes_the_worker_do
     assert failed["head"] == "n1" and recipe_rank_port(failed) == BOTH_RANKS
 
 
+def test_a_stop_while_docker_does_not_answer_stops_the_serve_once_it_does(lab: Lab) -> None:
+    node = lab.node("n1", AGENT1)
+    http = lab.console()
+    lab.hub.add(ONE, manifest(port=MODEL_PORT))
+    serve_id = start(http, preflight(http, ONE))
+    until(http, serve_id, phase="Loading model")
+    with listening(MODEL_PORT):
+        until(http, serve_id, status="serving")
+        node.edit(lambda s: s.update(fail={"ps": ["Cannot connect to the Docker daemon"]}))
+        stop(http, serve_id)
+        time.sleep(1)  # several stops asked and refused
+        assert shown(http, serve_id)["status"] == "stopping" and len(node.containers()) == 1
+        node.edit(lambda s: s.pop("fail"))
+        until(http, serve_id, status="stopped")
+    assert node.containers() == []
+
+
 def test_a_node_without_serving_enabled_blocks_the_preflight_with_the_fix(lab: Lab) -> None:
     node = lab.node("n1", AGENT1, serving=False)
     http = lab.console()
@@ -421,7 +445,10 @@ def test_a_node_without_serving_enabled_blocks_the_preflight_with_the_fix(lab: L
     assert off["message"] == "Serving recipes is off on n1"
     assert "sudo ./install.sh agent --enable-serving" in off["fix"]
 
-    r = http.post("/api/v1/serves", json={"repo": ONE, "sha": pre["sha"], "confirm": True})
+    r = http.post(
+        "/api/v1/serves",
+        json={"repo": ONE, "sha": pre["sha"], "assignments": pre["assignments"], "confirm": True},
+    )
     assert r.status_code == 409, r.text
     assert http.get("/api/v1/serves").json() == []
     serve_calls = [c for c in node.docker()["calls"] if "label=sparkline.bench" not in c]

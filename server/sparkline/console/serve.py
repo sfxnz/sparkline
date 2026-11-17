@@ -182,7 +182,9 @@ class AgentServeBackend:
         if r.status_code == 404:
             return None
         if r.status_code not in (200, 202):
-            raise self._refused(node, "stop the recipe", r)
+            e = self._refused(node, "stop the recipe", r)
+            # 503 is the agent saying Docker did not answer: nothing is known, so the stop is asked again.
+            raise ServeError(503, e.problem) if r.status_code == 503 else e
         st = self._parse(node, lambda: NodeServeState.model_validate(r.json()))
         # The agent answers "stopped" only for a serve it holds nothing of, so without recipe, rank or port.
         return None if st.status == "stopped" else st
@@ -649,7 +651,14 @@ class ServeManager:
 
     def _request(self, serve_id: str, head: Head, facts: NodeFacts) -> ServeStart:
         r = head.recipe
-        return ServeStart(serve_id=serve_id, owner=r.owner, repo=r.repo, sha=head.sha, facts=facts)
+        return ServeStart(
+            serve_id=serve_id,
+            owner=r.owner,
+            repo=r.repo,
+            sha=head.sha,
+            manifest_sha256=head.digest,
+            facts=facts,
+        )
 
     async def _preflight(self, repo: str) -> tuple[Preflight, Head, Facts]:
         head = await self.catalog.head(await self._recipe(repo))
@@ -687,6 +696,20 @@ class ServeManager:
         blocked = next((c.problem for c in pre.checks if c.blocking and c.problem is not None), None)
         if blocked is not None:
             raise ServeError(409, blocked)
+        if pre.assignments != body.assignments:
+
+            def named(a: dict[str, int]) -> str:
+                return ", ".join(sorted(a, key=lambda n: a[n])) or "no node"
+
+            raise ServeError(
+                409,
+                Problem(
+                    message="The nodes changed since you looked",
+                    cause=f"The start was confirmed for {named(body.assignments)}, and the recipe would now "
+                    f"run on {named(pre.assignments)}",
+                    fix="Review the recipe again, then start it",
+                ),
+            )
         # No await from here until the serve is in self.active, so two starts cannot both pass this.
         taken = self._taken()
         if busy := next((taken[n] for n in f.chosen if n in taken), None):

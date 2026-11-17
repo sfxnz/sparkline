@@ -129,7 +129,8 @@ class DemoCatalog:
             assert at_head.servable is not None
             raise ServeError(409, at_head.servable)
         sha = hashlib.sha1(raw).hexdigest()
-        return Head(at_head, sha, "Demo recipe", recipe.pushed_ts or self.t0, manifest)
+        digest = hashlib.sha256(raw).hexdigest()
+        return Head(at_head, sha, "Demo recipe", recipe.pushed_ts or self.t0, manifest, digest)
 
     def manifest(self, repo: str) -> Manifest | None:
         raw = self.raw.get(repo)

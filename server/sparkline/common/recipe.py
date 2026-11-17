@@ -346,9 +346,13 @@ def _refusal(e: ValidationError) -> Problem:
             fix=f"Add `{key}` to sparkline.toml",
         )
     rule = first["msg"].removeprefix("Value error, ").replace("Input should", "must", 1)
+    try:
+        shown = _short(repr(first["input"]))
+    except ValueError:  # Python refuses to print an integer of more than 4300 digits
+        shown = "a number of more than 4300 digits"
     return Problem(
         message=f"sparkline.toml: `{key}` is not valid",
-        cause=f"It is {_short(repr(first['input']))}",
+        cause=f"It is {shown}",
         fix=f"`{key}` {rule}",
     )
 
@@ -366,11 +370,17 @@ def parse_manifest(raw: bytes) -> Manifest:
         )
     try:
         data = tomllib.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError, RecursionError) as e:
+    except (ValueError, RecursionError) as e:  # ValueError: not UTF-8, not TOML, or a number too long to read
+        if isinstance(e, RecursionError):
+            cause = "Values are nested too deeply"
+        elif isinstance(e, UnicodeDecodeError | tomllib.TOMLDecodeError):
+            cause = str(e)
+        else:
+            cause = "A number in it has more than 4300 digits"
         raise ManifestError(
             Problem(
                 message="sparkline.toml is not valid TOML",
-                cause="Values are nested too deeply" if isinstance(e, RecursionError) else str(e),
+                cause=cause,
                 fix="Correct the syntax there and push the change",
             )
         ) from None

@@ -45,7 +45,7 @@ export function ServeDialog({ recipe, onClose, onStarted }: { recipe: Recipe; on
     if (!pre) return;
     setStarting(true);
     setRefused(null);
-    recipesApi.start({ repo: recipe.repo, sha: pre.sha, confirm: true }).then(
+    recipesApi.start({ repo: recipe.repo, sha: pre.sha, assignments: pre.assignments, confirm: true }).then(
       (serve) => {
         useServes.getState().upsert([serve]);
         onStarted(serve);

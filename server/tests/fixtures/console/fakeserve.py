@@ -32,6 +32,7 @@ def serve_defaults() -> dict[str, Any]:
         "fail": False,  # fail at the end of the start instead
         "stop_s": 0.0,  # seconds of "stopping" before "stopped"
         "stuck": False,  # Docker cannot remove the container: a stop ends "failed"
+        "stop_reject": None,  # None | status: answer POST /serve/{id}/stop with it
         "stream": True,  # push "serve" messages on the stream (else only GET reveals the state)
     }
 
@@ -125,9 +126,9 @@ def add_serve(app: FastAPI, token: str, node_id: str) -> None:
 
     @app.post("/api/v1/serve/{serve_id}/stop")
     async def serve_stop(serve_id: str, request: Request):
-        if (refused := refusal(request)) is not None:
-            return refused
         app.state.serve_stops.append((time.time(), serve_id))
+        if (refused := refusal(request, app.state.serve["stop_reject"])) is not None:
+            return refused
         st = app.state.serve_current
         if st is None or st["serve_id"] != serve_id:
             # As sparkline-agent answers for an id the node holds nothing of: "stopped", and nothing else.

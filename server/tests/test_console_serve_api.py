@@ -5,6 +5,7 @@ received."""
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import shutil
 import sys
@@ -148,6 +149,12 @@ def preflight(env, repo: str) -> dict:
     return r.json()
 
 
+def digest(env, repo: str) -> str:
+    """Of the recipe's sparkline.toml at its head, which each node is told to expect."""
+    hub = env["hub"]
+    return hashlib.sha256(hub.files[(repo, hub.heads[repo])].encode()).hexdigest()
+
+
 def failures(pre: dict) -> dict[tuple[str, str | None], dict]:
     for c in pre["checks"]:
         assert c["ok"] == (c["problem"] is None)
@@ -157,9 +164,9 @@ def failures(pre: dict) -> dict[tuple[str, str | None], dict]:
 
 
 def start(env, repo: str) -> httpx.Response:
-    return env["http"].post(
-        "/api/v1/serves", json={"repo": repo, "sha": preflight(env, repo)["sha"], "confirm": True}
-    )
+    pre = preflight(env, repo)
+    body = {"repo": repo, "sha": pre["sha"], "assignments": pre["assignments"], "confirm": True}
+    return env["http"].post("/api/v1/serves", json=body)
 
 
 def until(http: httpx.Client, serve_id: str, status: str, timeout: float = 10) -> dict:
@@ -200,6 +207,7 @@ def test_preflight_shows_the_head_commit_the_node_and_the_commands_that_node_pla
         "owner": OWNER,
         "repo": ONE,
         "sha": pre["sha"],
+        "manifest_sha256": digest(env, ONE),
         "facts": {"rank": 0, "nodes": 1, "head_ip": None, "node_ip": None, "iface": None, "hca": None},
     }
     assert not starts(env, "n1"), "a preflight starts nothing"
@@ -348,7 +356,9 @@ def test_a_node_that_refuses_to_plan_the_recipe_blocks_with_its_own_problem(env)
 def test_a_start_is_refused_when_the_head_commit_moved_since_the_preflight(env):
     seen = preflight(env, ONE)["sha"]
     moved = env["hub"].push(ONE, manifest(disk_gib=10, start_timeout_min=20))
-    r = env["http"].post("/api/v1/serves", json={"repo": ONE, "sha": seen, "confirm": True})
+    r = env["http"].post(
+        "/api/v1/serves", json={"repo": ONE, "sha": seen, "assignments": {"n1": 0}, "confirm": True}
+    )
     assert r.status_code == 409
     p = r.json()["problem"]
     assert p["message"] == "The recipe changed since you looked" and "again" in p["fix"]
@@ -385,6 +395,7 @@ def test_one_node_serve_starts_serves_and_stops(env):
         "owner": OWNER,
         "repo": ONE,
         "sha": serve["sha"],
+        "manifest_sha256": digest(env, ONE),
         "facts": {"rank": 0, "nodes": 1, "head_ip": None, "node_ip": None, "iface": None, "hca": None},
     }
     assert serves(http)[0]["id"] == serve["id"]
@@ -522,6 +533,30 @@ def test_a_node_that_does_not_answer_a_stop_does_not_hold_up_the_other(env, monk
     assert next(s for s in serves(http) if s["id"] == serve["id"])["status"] == "stopping"
     away = False
     until(http, serve["id"], "stopped")
+
+
+def test_a_stop_while_docker_does_not_answer_is_asked_again_until_it_does(env):
+    http = env["http"]
+    serve = start(env, ONE).json()
+    until(http, serve["id"], "serving")
+    env["apps"]["n1"].state.serve["stop_reject"] = 503  # as the agent answers when `docker ps` fails
+    http.post(f"/api/v1/serves/{serve['id']}/stop")
+    wait_for(lambda: len(stops(env, "n1")) >= 3, 10, "the stop to be asked again")
+    assert next(s for s in serves(http) if s["id"] == serve["id"])["status"] == "stopping"
+    env["apps"]["n1"].state.serve["stop_reject"] = None
+    until(http, serve["id"], "stopped")
+
+
+def test_a_start_on_other_nodes_than_the_dialog_showed_is_refused(env):
+    pre = preflight(env, ONE)
+    env["apps"]["n1"].state.serve["port_in_use"] = True  # while the dialog is open
+    body = {"repo": ONE, "sha": pre["sha"], "assignments": pre["assignments"], "confirm": True}
+    r = env["http"].post("/api/v1/serves", json=body)
+    assert r.status_code == 409 and r.json()["problem"]["message"] == "The nodes changed since you looked"
+    assert (
+        r.json()["problem"]["cause"] == "The start was confirmed for n1, and the recipe would now run on n2"
+    )
+    assert not starts(env, "n1") and not starts(env, "n2")
 
 
 def test_a_container_that_cannot_be_removed_ends_the_stop_with_the_nodes_problem(env):

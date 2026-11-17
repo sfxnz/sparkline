@@ -14,6 +14,7 @@ environment. Every answer is read up to a size cap.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 import time
 from collections.abc import Callable
@@ -70,6 +71,7 @@ class Head:
     message: str  # the commit's subject line
     ts: float
     manifest: Manifest
+    digest: str  # SHA-256 of the sparkline.toml that manifest was read from
 
 
 class Catalog(Protocol):
@@ -374,7 +376,8 @@ class GitHubCatalog:
             assert at_head.servable is not None
             raise ServeError(409, at_head.servable)
         subject = commit.commit.message.split("\n", 1)[0][:200]
-        return Head(at_head, commit.sha, subject, commit.commit.committer.date.timestamp(), manifest)
+        digest = hashlib.sha256(known[1] or b"").hexdigest()
+        return Head(at_head, commit.sha, subject, commit.commit.committer.date.timestamp(), manifest, digest)
 
     async def gated(self, models: list[str]) -> dict[str, bool | None]:
         async def one(model: str) -> bool | None:

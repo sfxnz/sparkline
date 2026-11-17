@@ -605,6 +605,7 @@ export interface Preflight {
 export interface ServeCreate {
   repo: string;
   sha: string;
+  assignments: Record<string, number>;
   confirm: true;
 }
 

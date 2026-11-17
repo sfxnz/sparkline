@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -222,10 +223,17 @@ def _inside(checkout: Path, rel: str) -> Path:
     )
 
 
-def _extract(tarball: Path, scratch: Path, dest: Path) -> None:
-    """Unpack a GitHub archive, which holds one directory, and move that directory to ``dest``."""
+class Moved(Exception):
+    """The archive of the default branch's head is not the commit that was asked for."""
+
+
+def _extract(tarball: Path, scratch: Path, dest: Path, sha: str) -> None:
+    """Unpack a GitHub archive, which holds one directory, and move that directory to ``dest``. The archive
+    names its commit in a header: only ``sha`` is unpacked."""
     with tarfile.open(tarball) as tar:
         members = tar.getmembers()
+        if (commit := tar.pax_headers.get("comment")) != sha:
+            raise Moved(commit or "not named in the archive")
         if len(members) > CHECKOUT_MAX_FILES:
             raise ValueError(f"the archive holds more than {CHECKOUT_MAX_FILES} files")
         if sum(m.size for m in members) > CHECKOUT_MAX_BYTES:
@@ -485,7 +493,18 @@ class ServeRunner:
         )
         try:
             with open(_inside(checkout, "sparkline.toml"), "rb") as f:
-                m = parse_manifest(f.read(MAX_MANIFEST_BYTES + 1))
+                raw = f.read(MAX_MANIFEST_BYTES + 1)
+            if hashlib.sha256(raw).hexdigest() != req.manifest_sha256:
+                raise Rejected(
+                    409,
+                    Problem(
+                        message=f"{self.node_id} got a different sparkline.toml than the console checked",
+                        cause="GitHub rewrites a file in an archive when `.gitattributes` marks it "
+                        "`export-subst`, so the archive does not hold the file of the commit",
+                        fix="Remove that attribute from the recipe repository and push",
+                    ),
+                )
+            m = parse_manifest(raw)
             steps = plan_steps(m, req.facts, paths, labels, bool(self.hf_token))
         except RecipeError as e:
             raise Rejected(422, e.problem) from None
@@ -531,7 +550,16 @@ class ServeRunner:
         try:
             await self._download(req, tmp / "repo.tar.gz")
             try:
-                await asyncio.to_thread(_extract, tmp / "repo.tar.gz", tmp / "tree", dest)
+                await asyncio.to_thread(_extract, tmp / "repo.tar.gz", tmp / "tree", dest, req.sha)
+            except Moved as e:
+                raise Rejected(
+                    409,
+                    Problem(
+                        message=f"{req.owner}/{req.repo} is not at commit {req.sha[:12]}",
+                        cause=f"A node runs only the head of a recipe's default branch, and that is {e}",
+                        fix="Refresh the Recipes page and start the recipe again",
+                    ),
+                ) from None
             except (tarfile.TarError, OSError, ValueError) as e:
                 if not dest.is_dir():  # else another request fetched the same commit meanwhile
                     raise Rejected(
@@ -548,7 +576,9 @@ class ServeRunner:
         return dest
 
     async def _download(self, req: ServeStart, to: Path) -> None:
-        url = f"{self.github}/{req.owner}/{req.repo}/tar.gz/{req.sha}"
+        # The head of the default branch, never a commit by name: GitHub also serves, under a repository's
+        # name, commits that only a fork or a pull request holds. _extract checks which commit arrived.
+        url = f"{self.github}/{req.owner}/{req.repo}/tar.gz/HEAD"
 
         def unfetched(cause: str) -> Rejected:
             return Rejected(

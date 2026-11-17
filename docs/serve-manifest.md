@@ -4,8 +4,10 @@ A recipe repository becomes servable from the Sparkline console when it has a `s
 The file declares the container that serves the model. Sparkline builds every `docker` command from it and
 runs no script from the repository.
 
-The console reads the file from the head commit of the default branch. Each node then fetches the repository
-at that commit and reads the same file again.
+The console reads the file from the head commit of the default branch. Each node then fetches the head of
+the default branch for itself. It refuses a head that is not that commit, and a `sparkline.toml` that is not
+byte for byte the file the console read. Do not mark the file `export-subst` in `.gitattributes`: GitHub then
+rewrites it in the archive, and every node refuses it.
 
 ## A one-node example
 

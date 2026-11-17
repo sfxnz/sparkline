@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fcntl
+import hashlib
 import http.server
 import io
 import json
@@ -40,6 +41,8 @@ IMAGE = f"vllm/vllm-openai@sha256:{'0' * 64}"
 MODEL = "Qwen/Qwen3-8B"
 SECRET = "hf_" + "Secret0Token" * 3
 RUN_NAME, DOWNLOAD_NAME = "sparkline-serve-s1-r0", "sparkline-serve-s1-dl"
+HEAD_PATH = f"/{OWNER}/{REPO}/tar.gz/HEAD"
+PUBLISHED = [""]  # SHA-256 of the sparkline.toml published last, which a console would have read
 PULLED = f'[image]\nref = "{IMAGE}"\n'
 BUILT = '[[image.build]]\ndockerfile = "Dockerfile"\ntag = "tf:1"\n'
 
@@ -63,10 +66,13 @@ args = ["--port", "{{port}}"]
 """
 
 
-def archive(files: dict[str, str], top: str) -> bytes:
-    """A GitHub archive. A value that starts with "-> " is a symbolic link to the rest."""
+def archive(files: dict[str, str], top: str, sha: str) -> bytes:
+    """A GitHub archive, which names its commit in a header. A value that starts with "-> " is a symbolic
+    link to the rest."""
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+    with tarfile.open(
+        fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT, pax_headers={"comment": sha}
+    ) as tar:
         for name, text in files.items():
             member = tarfile.TarInfo(f"{top}/{name}")
             if text.startswith("-> "):
@@ -114,11 +120,12 @@ class FakeGitHub:
         self.url = f"http://127.0.0.1:{self.server.server_port}"
 
     def publish(self, files: dict[str, str] | str, sha: str = SHA) -> str:
-        """Put a recipe (its files, or only its sparkline.toml) at a commit. Returns the archive's path."""
+        """Make a commit with these files (or only this sparkline.toml) the head of the recipe's default
+        branch. Returns the archive's path. ask() then carries the digest of that sparkline.toml."""
         files = {"sparkline.toml": files} if isinstance(files, str) else files
-        path = f"/{OWNER}/{REPO}/tar.gz/{sha}"
-        self.archives[path] = archive(files, f"{REPO}-{sha}")
-        return path
+        PUBLISHED[0] = hashlib.sha256(files.get("sparkline.toml", "").encode()).hexdigest()
+        self.archives[HEAD_PATH] = archive(files, f"{REPO}-HEAD", sha)
+        return HEAD_PATH
 
 
 @contextlib.contextmanager
@@ -266,6 +273,7 @@ def ask(serve_id: str = "s1", owner: str = OWNER, sha: str = SHA, **facts: Any) 
         "owner": owner,
         "repo": REPO,
         "sha": sha,
+        "manifest_sha256": PUBLISHED[0],
         "facts": {"rank": 0, "nodes": 1, **facts},
     }
 
@@ -545,19 +553,38 @@ def test_the_recipe_is_fetched_once_at_its_commit_and_carries_nothing_personal(n
         for _ in range(2):
             assert c.post("/api/v1/serve/plan", json=ask(), headers=AUTH).status_code == 200
     [(path, headers)] = node.github.requests
-    assert path == f"/{OWNER}/{REPO}/tar.gz/{SHA}"
+    assert path == HEAD_PATH
     assert headers["user-agent"] == f"sparkline/{AGENT_VERSION}"
     assert not {"authorization", "cookie", "from", "referer"} & set(headers)
 
 
-def test_a_commit_github_does_not_have_is_refused(node: Node) -> None:
+def test_a_repository_github_does_not_have_is_refused(node: Node) -> None:
+    del node.github.archives[HEAD_PATH]
     with node.agent() as c:
-        problem = refused(c.post("/api/v1/serve", json=ask(sha="d" * 40), headers=AUTH), 502)
+        problem = refused(c.post("/api/v1/serve", json=ask(), headers=AUTH), 502)
         assert (
             problem["message"] == f"n1 cannot fetch {OWNER}/{REPO} from GitHub"
             and "HTTP 404" in problem["cause"]
         )
     assert not list((node.data / "serve" / "checkouts").iterdir())  # no half checkout stays
+
+
+def test_a_commit_that_is_not_the_head_of_the_default_branch_is_refused(node: Node) -> None:
+    # GitHub serves a pull request's commit under the repository's name. The node never asks for one.
+    with node.agent() as c:
+        problem = refused(c.post("/api/v1/serve", json=ask(sha="d" * 40), headers=AUTH), 409)
+        assert problem["message"] == f"{OWNER}/{REPO} is not at commit dddddddddddd"
+        assert problem["cause"].endswith(f"that is {SHA}")
+    assert not list((node.data / "serve" / "checkouts").iterdir())
+    assert [p for p, _ in node.github.requests] == [HEAD_PATH]
+
+
+def test_a_manifest_that_is_not_the_one_the_console_checked_is_refused(node: Node) -> None:
+    body = ask() | {"manifest_sha256": "0" * 64}
+    with node.agent() as c:
+        problem = refused(c.post("/api/v1/serve", json=body, headers=AUTH), 409)
+        assert problem["message"] == "n1 got a different sparkline.toml than the console checked"
+        assert current(c) is None and node.calls("pull", "run") == []
 
 
 def test_a_fetch_that_stalls_is_given_up_with_the_reason(node: Node, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -568,7 +595,7 @@ def test_a_fetch_that_stalls_is_given_up_with_the_reason(node: Node, monkeypatch
         for path in ("/api/v1/serve/plan", "/api/v1/serve"):
             problem = refused(c.post(path, json=ask(), headers=AUTH), 502)
             assert problem["message"] == f"n1 cannot fetch {OWNER}/{REPO} from GitHub"
-            assert problem["cause"].endswith(f"/{OWNER}/{REPO}/tar.gz/{SHA} did not arrive within 0 s")
+            assert problem["cause"].endswith(f"{HEAD_PATH} did not arrive within 0 s")
         assert time.monotonic() - began < 5 and current(c) is None
         node.github.stalled.clear()
         assert c.post("/api/v1/serve/plan", json=ask(), headers=AUTH).status_code == 200

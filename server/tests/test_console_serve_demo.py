@@ -77,7 +77,10 @@ def test_the_demo_catalog_is_invented_and_covers_each_state_the_page_shows(demo)
         "spark1",
         True,
     )
-    r = demo.post("/api/v1/serves", json={"repo": TITAN, "sha": blocked["sha"], "confirm": True})
+    r = demo.post(
+        "/api/v1/serves",
+        json={"repo": TITAN, "sha": blocked["sha"], "assignments": blocked["assignments"], "confirm": True},
+    )
     assert r.status_code == 409 and r.json()["problem"] == failed["problem"]
 
     r = demo.get(f"/api/v1/recipes/{DRAFT}/preflight")
@@ -100,7 +103,10 @@ def test_a_demo_preflight_shows_the_commands_the_real_planner_writes(demo):
 def test_a_demo_serve_walks_the_phases_shows_as_a_model_server_and_stops(demo):
     pre = demo.get(f"/api/v1/recipes/{PICO}/preflight").json()
     assert pre["ok"] is True and pre["assignments"] == {"spark1": 0}
-    r = demo.post("/api/v1/serves", json={"repo": PICO, "sha": pre["sha"], "confirm": True})
+    r = demo.post(
+        "/api/v1/serves",
+        json={"repo": PICO, "sha": pre["sha"], "assignments": pre["assignments"], "confirm": True},
+    )
     assert r.status_code == 201
     serve = r.json()
     assert (serve["status"], serve["head"], serve["name"]) == ("starting", "spark1", "Demo Pico 4B NVFP4")

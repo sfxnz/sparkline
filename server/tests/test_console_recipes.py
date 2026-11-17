@@ -26,7 +26,11 @@ ROUTES = [
     ("GET", "/api/v1/recipes", None),
     ("GET", "/api/v1/recipes/Alpha-1B-DGX-Spark/preflight", None),
     ("GET", "/api/v1/serves", None),
-    ("POST", "/api/v1/serves", {"repo": "Alpha-1B-DGX-Spark", "sha": "a" * 40, "confirm": True}),
+    (
+        "POST",
+        "/api/v1/serves",
+        {"repo": "Alpha-1B-DGX-Spark", "sha": "a" * 40, "assignments": {"n1": 0}, "confirm": True},
+    ),
     ("POST", "/api/v1/serves/0abc/stop", None),
 ]
 
@@ -167,7 +171,12 @@ def test_a_repository_outside_the_catalog_is_refused_and_nothing_is_asked_about_
     recipes(console)
     r = console.get("/api/v1/recipes/Hidden-dgx-spark/preflight")
     assert r.status_code == 404 and r.json()["problem"]["message"] == "No recipe Hidden-dgx-spark"
-    body = {"repo": "Hidden-dgx-spark", "sha": hub.heads["Hidden-dgx-spark"], "confirm": True}
+    body = {
+        "repo": "Hidden-dgx-spark",
+        "sha": hub.heads["Hidden-dgx-spark"],
+        "assignments": {"n1": 0},
+        "confirm": True,
+    }
     assert console.post("/api/v1/serves", json=body).status_code == 404
     assert not any("Hidden" in p for p in hub.paths())
 
@@ -180,7 +189,12 @@ def test_a_repository_name_that_could_change_the_request_is_refused(console, hub
     recipes(console)
     asked = len(hub.requests)
     assert console.get(f"/api/v1/recipes/{repo}/preflight").status_code in (404, 422)
-    body = {"repo": repo.replace("%2F", "/").replace("%3A", ":"), "sha": "a" * 40, "confirm": True}
+    body = {
+        "repo": repo.replace("%2F", "/").replace("%3A", ":"),
+        "sha": "a" * 40,
+        "assignments": {"n1": 0},
+        "confirm": True,
+    }
     assert console.post("/api/v1/serves", json=body).status_code in (404, 422)
     assert len(hub.requests) == asked
 
@@ -192,8 +206,8 @@ def test_the_start_body_is_validated_before_anything_is_asked(console, hub):
     for body in (
         {"repo": "Alpha-1B-DGX-Spark", "sha": sha},  # no confirm
         {"repo": "Alpha-1B-DGX-Spark", "sha": sha, "confirm": False},
-        {"repo": "Alpha-1B-DGX-Spark", "sha": "main", "confirm": True},
-        {"repo": "Alpha-1B-DGX-Spark", "sha": sha[:12], "confirm": True},
+        {"repo": "Alpha-1B-DGX-Spark", "sha": "main", "assignments": {"n1": 0}, "confirm": True},
+        {"repo": "Alpha-1B-DGX-Spark", "sha": sha[:12], "assignments": {"n1": 0}, "confirm": True},
     ):
         r = console.post("/api/v1/serves", json=body)
         assert r.status_code == 422 and r.json()["problem"]["message"] == "Invalid request"

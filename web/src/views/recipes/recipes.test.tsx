@@ -173,7 +173,7 @@ describe('the serve dialog', () => {
     fireEvent.click(startButton(dialog));
 
     const panel = await screen.findByRole('region', { name: 'Quartz 70B' });
-    expect(calls.find((c) => c.key === 'POST /api/v1/serves')?.body).toEqual({ repo: QUARTZ.repo, sha: SHA, confirm: true });
+    expect(calls.find((c) => c.key === 'POST /api/v1/serves')?.body).toEqual({ repo: QUARTZ.repo, sha: SHA, assignments: { spark1: 0, spark2: 1 }, confirm: true });
     expect(screen.queryByRole('dialog', { name: 'Serve Quartz 70B' })).toBeNull();
     expect(within(panel).getByText('Pulling the image', { selector: '.serve__phase' })).toBeInTheDocument();
     expect(panel.compareDocumentPosition(await card('Quartz 70B')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();

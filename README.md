@@ -631,9 +631,10 @@ Sparkline is built for a trusted LAN. It has no TLS of its own.
   no host PID namespace. A pulled image must carry a digest. Weights are pinned to a commit hash.
 - **What a signed-in person can do with recipes.** The console has one token and no roles, so anyone signed
   in can start and stop a recipe on the nodes that opted in. A start names a recipe from the list and the
-  commit the dialog showed, and nothing in it reaches a command line. The console refuses a commit that is
-  no longer the head of the recipe's default branch. A node runs recipes only from the accounts in its own
-  `serve_owners`.
+  commit and the nodes the dialog showed, and nothing in it reaches a command line. The console refuses a
+  commit that is no longer the head of the recipe's default branch, and a start that would run on other
+  nodes than shown. A node runs recipes only from the accounts in its own `serve_owners`. It fetches the
+  head of the default branch itself, so the agent token cannot make it run a pull request's commit.
 - **What a recipe can still do.** Its image runs as root inside its container, with the GPU, the host
   network and a writable Hugging Face cache. Whoever can push to a recipe repository of an account in
   `serve_owners` chooses that image. Read the commit and the commands in the dialog before you start a
