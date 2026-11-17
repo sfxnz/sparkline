@@ -12,7 +12,7 @@ import { useNow } from '../../design/useNow';
 import { problemOf, recipesApi } from '../../lib/api';
 import { formatAgo } from '../../lib/format';
 import type { Problem, Serve } from '../../lib/types';
-import { serverNow } from '../../store/cluster';
+import { serverNow, useCluster } from '../../store/cluster';
 import { useServes } from '../../store/serve';
 import { ProblemBanner } from '../alerts/parts/Banner';
 import { isActive, rankLabel, serveAddress, serveDomId, serveLog, shortSha, STATUS_LOOK } from './model';
@@ -29,7 +29,8 @@ export function ServePanel({ serve }: { serve: Serve }) {
   const nodeIds = nodes.length ? nodes.map((n) => n.node_id) : [serve.head];
   const canStop = serve.status === 'starting' || serve.status === 'serving';
   const stopping = serve.status === 'stopping' || (stopSent && canStop);
-  const address = serveAddress(serve);
+  const headUrl = useCluster((c) => c.nodes[serve.head]?.url);
+  const address = serveAddress(serve, headUrl);
   const error = serve.error ?? nodes.find((n) => n.error)?.error;
   const ended = !isActive(serve.status) && serve.finished_ts ? ` ${formatAgo(serve.finished_ts, serverNow())}` : '';
 

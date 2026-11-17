@@ -242,7 +242,8 @@ test('demo console: a listed recipe is served from its dialog, reaches serving, 
   const panel = page.getByRole('region', { name: started.name, exact: true });
   await expect(panel).toBeVisible();
   // The demo plays the start time-compressed; the address appears once the head answers.
-  await expect(panel.getByText(`http://${started.head}:${started.port}/v1`)).toBeVisible({ timeout: 120_000 });
+  // The host is the one the console reaches the head on, so only the port is known here.
+  await expect(panel.getByText(new RegExp(`^http://[^/\\s]+:${started.port}/v1$`))).toBeVisible({ timeout: 120_000 });
   await expect(panel.getByText('Serving', { exact: true }).first()).toBeVisible();
 
   await panel.getByRole('button', { name: `Stop ${started.name}` }).click();

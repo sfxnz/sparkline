@@ -17,8 +17,21 @@ export const STATUS_LOOK: Record<ServeStatus, { status: Status; label: string }>
   failed: { status: 'critical', label: 'Failed' },
 };
 
-/** Where the served model answers: the head node, on the recipe's port. */
-export const serveAddress = (s: Pick<Serve, 'head' | 'port'>) => `http://${s.head}:${s.port}/v1`;
+const LOOPBACK = /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/;
+
+/**
+ * Where the served model answers: the head node, on the recipe's port. The host is the one the console
+ * reaches the head on, as a node id need not resolve. A console that reaches the head on loopback shares
+ * its machine, so the browser's own host is the head.
+ */
+export function serveAddress(s: Pick<Serve, 'head' | 'port'>, headUrl?: string): string {
+  let host = s.head;
+  if (headUrl && URL.canParse(headUrl)) {
+    const known = new URL(headUrl).hostname;
+    if (known) host = LOOPBACK.test(known) ? window.location.hostname : known;
+  }
+  return `http://${host}:${s.port}/v1`;
+}
 
 /** Every serve still on a node, and the newest one if it has ended (so a failure stays on screen), newest first. */
 export function shownServes(serves: Record<string, Serve>): Serve[] {

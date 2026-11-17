@@ -4,7 +4,7 @@ import { dispatch } from '../../store/session';
 import { useServes } from '../../store/serve';
 import Recipes from '../Recipes';
 import { BASALT, BLOCKED, LUMEN, NEW_SHA, nodeState, preflight, QUARTZ, RATE_LIMITED, serve, SHA, VIEW, WARNING } from './fixtures';
-import { commandText } from './model';
+import { commandText, serveAddress } from './model';
 
 type Answer = { status?: number; body: unknown } | Promise<never>;
 type Routes = Record<string, Answer | (() => Answer)>;
@@ -324,4 +324,21 @@ it('keeps a pending list request from blocking the serves', async () => {
   render(<Recipes />);
   expect(await screen.findByRole('region', { name: 'Quartz 70B' })).toBeInTheDocument();
   expect(screen.getByRole('list', { name: 'Loading the recipes' })).toBeInTheDocument();
+});
+
+describe('serveAddress', () => {
+  const s = { head: 'spark1', port: 8000 };
+
+  it('uses the host the console reaches the head on', () => {
+    expect(serveAddress(s, 'http://spark1.example:9750')).toBe('http://spark1.example:8000/v1');
+  });
+
+  it('uses the browser\'s host when the console reaches the head on loopback', () => {
+    expect(serveAddress(s, 'http://127.0.0.1:9750')).toBe(`http://${window.location.hostname}:8000/v1`);
+  });
+
+  it('falls back to the node id when the node has no usable URL', () => {
+    expect(serveAddress(s)).toBe('http://spark1:8000/v1');
+    expect(serveAddress(s, 'not a url')).toBe('http://spark1:8000/v1');
+  });
 });
