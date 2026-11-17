@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 from test_agent_bench_api import AUTH, TOKEN, poll
 from test_agent_bench_runner import FAKE_DOCKER, fake, node_info
+from test_agent_serve import Node, ask, node  # noqa: F401 - `node` is a fixture
 
 from sparkline.agent.app import create_app
 from sparkline.agent.bench import probes
@@ -98,4 +99,24 @@ def test_a_running_benchmark_refuses_the_update_until_it_ends(tmp_path: Path, ro
         c.post("/api/v1/bench/runs/r1/cancel", headers=AUTH)
         poll(c, "r1", "cancelled")
         assert c.post("/api/v1/update", headers=AUTH).status_code == 202
+    assert (state / "update-request").exists()
+
+
+def test_a_recipe_that_is_starting_refuses_the_update_until_it_serves_or_stops(
+    node: Node,  # noqa: F811
+    root: Path,
+) -> None:
+    state = helper_installed(root)
+    node.edit(lambda s: s.update(hang=["pull"]))
+    with node.agent(update_root=root) as c:
+        assert c.post("/api/v1/serve", json=ask(), headers=AUTH).status_code == 202
+        r = c.post("/api/v1/update", headers=AUTH)
+        assert r.status_code == 409
+        assert r.json()["problem"]["message"] == "A recipe is starting on n1"
+        assert list(state.iterdir()) == []
+        c.post("/api/v1/serve/s1/stop", headers=AUTH)
+        node.published("stopped")
+        node.edit(lambda s: s.update(hang=[]))
+        node.serving(c, serve_id="s2")
+        assert c.post("/api/v1/update", headers=AUTH).status_code == 202  # a recipe that serves outlives it
     assert (state / "update-request").exists()

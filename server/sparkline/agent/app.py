@@ -26,15 +26,20 @@ from ..common.schema import (
     HistoryResponse,
     NodeBenchState,
     NodeInfo,
+    NodeServeInfo,
+    NodeServeState,
     Problem,
     Sample,
+    ServeStart,
 )
 from .bench.runner import BenchRunner, Rejected
 from .sampler import Sampler
+from .serve import ServeRunner
 
 PING_EVERY_S = 15.0
 FAIL_LIMIT = 10  # wrong bearer tokens per minute per client IP (the console's sign-in limit)
 UPDATE_PATH_UNIT = Path("etc/systemd/system/sparkline-update.path")
+SERVE_ID = re.compile(r"[0-9a-z]{1,40}")  # as ServeStart.serve_id: it is written into a docker filter
 
 
 def update_request_file(root: Path) -> Path | None:
@@ -89,6 +94,7 @@ def create_app(
     bench: BenchRunner | None = None,
     close: Callable[[], None] = lambda: None,
     update_root: Path | None = None,
+    serve: ServeRunner | None = None,
 ) -> FastAPI:
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -96,10 +102,14 @@ def create_app(
             sampler.start()
         if bench is not None:
             await bench.sweep()  # containers / work dirs a killed agent left behind
+        if serve is not None:
+            await serve.resume()  # a serve outlives the agent: it is found again, never removed
         yield
         # Here, not after uvicorn.run returns: uvicorn re-raises SIGTERM once shutdown ends, and its default
         # action ends the process before any code after run() executes.
         try:
+            if serve is not None:
+                await serve.shutdown()  # stops a start in progress; a recipe that serves stays up
             if bench is not None:
                 await bench.shutdown()  # cancels a running job: kills its processes, removes containers/files
             if manage_sampler:
@@ -203,6 +213,17 @@ def create_app(
                     fix="Update again when it finishes, or cancel it",
                 ),
             )
+        starting = serve.current if serve is not None else None
+        if starting is not None and starting.status == "starting":
+            # The restart would end the start half-way. A recipe that already serves outlives it.
+            return problem(
+                409,
+                Problem(
+                    message=f"A recipe is starting on {sampler.node_id}",
+                    cause=f"{starting.owner}/{starting.repo} is at: {starting.phase}",
+                    fix="Update again when it serves, or stop it",
+                ),
+            )
         try:
             await asyncio.to_thread(write_request, request)
         except OSError as e:
@@ -242,6 +263,54 @@ def create_app(
             if st is None:
                 raise HTTPException(404, f"No benchmark run {run_id} on this node")
             return st
+
+    if serve is not None:
+
+        def serve_request(body: dict) -> ServeStart | JSONResponse:
+            try:
+                return ServeStart.model_validate(body)
+            except ValidationError as e:
+                return problem(422, Problem(message="Invalid serve request", cause=str(e), fix=""))
+
+        @app.get("/api/v1/serve", dependencies=[Depends(auth)])
+        async def serve_info(port: Annotated[int | None, Query(ge=1, le=65535)] = None) -> NodeServeInfo:
+            return await serve.info(port)
+
+        @app.post("/api/v1/serve/plan", dependencies=[Depends(auth)], response_model=None)
+        async def serve_plan(body: Annotated[dict, Body()]) -> dict | JSONResponse:
+            req = serve_request(body)
+            if isinstance(req, JSONResponse):
+                return req
+            try:
+                return {"steps": await serve.plan(req)}
+            except Rejected as e:
+                return problem(e.status, e.problem)
+
+        @app.post("/api/v1/serve", dependencies=[Depends(auth)], status_code=202, response_model=None)
+        async def serve_start(body: Annotated[dict, Body()]) -> NodeServeState | JSONResponse:
+            req = serve_request(body)
+            if isinstance(req, JSONResponse):
+                return req
+            try:
+                return await serve.start(req)
+            except Rejected as e:
+                return problem(e.status, e.problem)
+
+        @app.post(
+            "/api/v1/serve/{serve_id}/stop",
+            dependencies=[Depends(auth)],
+            status_code=202,
+            response_model=None,
+        )
+        async def serve_stop(serve_id: str) -> NodeServeState | JSONResponse:
+            if not SERVE_ID.fullmatch(serve_id):
+                return problem(
+                    422, Problem(message="Invalid serve id", cause=repr(serve_id[:80]), fix="Use 0-9 and a-z")
+                )
+            try:
+                return await serve.stop(serve_id)
+            except Rejected as e:
+                return problem(e.status, e.problem)
 
     @app.websocket("/api/v1/stream")
     async def stream(ws: WebSocket) -> None:
