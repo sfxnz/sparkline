@@ -47,6 +47,7 @@ from .config import ConsoleConfig
 from .demo import DemoSource, demo_history
 from .demo_bench import DemoBench, seed_history
 from .demo_fleets import FLEETS
+from .demo_serve import DemoCatalog, DemoServe
 from .fit import (
     REPO_ID_FORM,
     FitRequest,
@@ -62,6 +63,10 @@ from .hub import Hub
 from .nodes import AgentClient, AuthRejected, NodeSource, classify
 from .notify import Notifier, NotifierStopped
 from .prometheus import render
+from .recipes import GitHubCatalog, Origins, ServeError
+from .serve import AgentServeBackend, ServeManager
+from .serve_routes import serve_router
+from .serve_store import ServeStore
 from .store import SESSION_TTL_S, Store
 
 log = logging.getLogger("sparkline.console.app")
@@ -164,6 +169,7 @@ def create_app(
     demo_speed: float = 1.0,
     demo_empty_bench: bool = False,
     fleet: str = "dgx",
+    origins: Origins | None = None,  # where GitHub and Hugging Face answer; tests pass their fakes
 ) -> FastAPI:
     data_dir.mkdir(parents=True, exist_ok=True)
     store = Store(data_dir / "console.sqlite")
@@ -189,6 +195,13 @@ def create_app(
         bench = BenchManager(cluster, bench_store, DemoBench(cluster))
     else:
         bench = BenchManager(cluster, bench_store, AgentBackend(cluster, cfg.agent_token))
+    serve: ServeManager | None = None
+    if cfg.recipes and demo:
+        invented = DemoCatalog()
+        serve = ServeManager(cluster, ServeStore(store.db), DemoServe(cluster, invented), invented, bench)
+    elif cfg.recipes:
+        agents, github = AgentServeBackend(cluster, cfg.agent_token), GitHubCatalog(cfg.recipe_owner, origins)
+        serve = ServeManager(cluster, ServeStore(store.db), agents, github, bench)
     auth_enabled = bool(cfg.token) or not demo
     token = cfg.token.encode()
     metrics_token = cfg.metrics_token.encode()
@@ -201,9 +214,13 @@ def create_app(
         notifier.start()
         await cluster.start()
         await bench.start()
+        if serve:
+            await serve.open()
         try:
             yield
         finally:
+            if serve:
+                await serve.close()
             await bench.stop()
             await cluster.stop()
             await notifier.stop()
@@ -224,6 +241,7 @@ def create_app(
     app.state.hub = hub
     app.state.store = store
     app.state.bench = bench
+    app.state.serve = serve
 
     # -- errors as {"problem": {...}} ----------------------------------------------------------------
     @app.exception_handler(ProblemError)
@@ -231,7 +249,8 @@ def create_app(
         return problem_response(exc.status, exc.problem)
 
     @app.exception_handler(BenchError)
-    async def _bench(_req: Request, exc: BenchError) -> JSONResponse:
+    @app.exception_handler(ServeError)
+    async def _refused(_req: Request, exc: BenchError | ServeError) -> JSONResponse:
         return problem_response(exc.status, exc.problem)
 
     @app.exception_handler(RequestValidationError)
@@ -633,6 +652,7 @@ def create_app(
         return FitResponse(estimate=est, nodes=fits)
 
     app.include_router(bench_router(bench, Auth))
+    app.include_router(serve_router(serve, Auth))
 
     @app.get("/metrics", dependencies=[Depends(require_scrape_auth)])
     async def metrics() -> Response:
