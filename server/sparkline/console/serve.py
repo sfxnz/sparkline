@@ -183,7 +183,9 @@ class AgentServeBackend:
             return None
         if r.status_code not in (200, 202):
             raise self._refused(node, "stop the recipe", r)
-        return self._parse(node, lambda: NodeServeState.model_validate(r.json()))
+        st = self._parse(node, lambda: NodeServeState.model_validate(r.json()))
+        # The agent answers "stopped" only for a serve it holds nothing of, so without recipe, rank or port.
+        return None if st.status == "stopped" else st
 
 
 # ---------------------------------------------------------------------------------------------------------

@@ -129,7 +129,10 @@ def add_serve(app: FastAPI, token: str, node_id: str) -> None:
         app.state.serve_stops.append((time.time(), serve_id))
         st = app.state.serve_current
         if st is None or st["serve_id"] != serve_id:
-            return JSONResponse({"problem": {"message": "No such serve", "cause": "", "fix": ""}}, 404)
+            # As sparkline-agent answers for an id the node holds nothing of: "stopped", and nothing else.
+            unknown = {"owner": "", "repo": "", "sha": "", "rank": 0, "port": 0}
+            stopped = {"serve_id": serve_id, "node_id": node_id, "status": "stopped", "phase": "Stopped"}
+            return JSONResponse(unknown | stopped, status_code=202)
         if st["status"] in ("starting", "serving"):
             app.state.serve_task.cancel()
             st.update(status="stopping", phase="Stopping")

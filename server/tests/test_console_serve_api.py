@@ -467,6 +467,11 @@ def test_a_stop_during_the_start_never_starts_the_head(env):
     ended = until(http, serve["id"], "stopped")
     assert not starts(env, "n1") and [sid for _, sid in stops(env, "n2")] == [serve["id"]]
     assert {s["status"] for s in ended["nodes"].values()} == {"stopped"}
+    # The head had nothing to stop, and its answer says nothing of the recipe: the serve keeps what it was.
+    assert {n: (s["repo"], s["rank"], s["port"]) for n, s in ended["nodes"].items()} == {
+        "n1": (TWO, 0, 8000),
+        "n2": (TWO, 1, 8000),
+    }
 
 
 def test_a_node_that_fails_stops_every_rank_and_the_serve_fails_with_its_problem(env):
