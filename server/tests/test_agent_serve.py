@@ -375,6 +375,22 @@ def test_info_says_what_the_node_offers(node: Node) -> None:
         assert c.get(f"/api/v1/serve?port={node.port}", headers=AUTH).json()["port_in_use"] is False
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every directory")
+def test_a_cache_the_agent_cannot_see_is_still_planned(node: Node) -> None:
+    private = node.data / "home"
+    hf = private / "hf"
+    hf.mkdir(parents=True)
+    private.chmod(0)
+    try:
+        with node.agent(hf_cache=str(hf)) as c:
+            r = c.post("/api/v1/serve/plan", json=ask("preview"), headers=AUTH)
+            download = next(s["argv"] for s in r.json()["steps"] if s["kind"] == "download")
+            assert f"{hf}:/hf" in download and "--user" not in download
+            assert c.get("/api/v1/serve", headers=AUTH).json()["hf_cache_free_bytes"] is None
+    finally:
+        private.chmod(0o700)
+
+
 # -----------------------------------------------------------------------------------------------------
 # Refusals
 

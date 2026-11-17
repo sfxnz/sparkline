@@ -287,8 +287,9 @@ class ServeRunner:
                     await self._refresh()
             except Failed as e:
                 enabled = e.problem
-            with contextlib.suppress(OSError):
-                free = shutil.disk_usage(self._hf_dir()).free
+            if self._hf_owner():
+                with contextlib.suppress(OSError):
+                    free = shutil.disk_usage(self.hf_cache).free
         return NodeServeInfo(
             enabled=enabled,
             owners=self.owners,
@@ -446,23 +447,11 @@ class ServeRunner:
         """The recipe's manifest at the requested commit, fetched if it is not here yet, and this node's
         steps for it."""
         checkout = await self._checkout(req)
-        try:
-            hf = os.stat(self._hf_dir())
-        except OSError as e:
-            raise Rejected(
-                500,
-                Problem(
-                    message=f"{self.node_id} cannot use its Hugging Face cache directory",
-                    cause=str(e),
-                    fix=f"Check `serve_hf_cache` in agent.toml on {self.node_id}: the directory must exist, "
-                    "or the agent must be able to create it",
-                ),
-            ) from None
         paths = HostPaths(
             hf_cache=self.hf_cache,
             cache=str(self.root / "cache" / req.repo),
             checkout=str(checkout),
-            hf_cache_owner=f"{hf.st_uid}:{hf.st_gid}",
+            hf_cache_owner=self._hf_owner(),
         )
         labels = Labels(
             serve_id=req.serve_id, node_id=self.node_id, owner=req.owner, repo=req.repo, sha=req.sha
@@ -488,9 +477,16 @@ class ServeRunner:
             _inside(checkout, rel)
         return m, steps
 
-    def _hf_dir(self) -> str:
-        os.makedirs(self.hf_cache, exist_ok=True)
-        return self.hf_cache
+    def _hf_owner(self) -> str | None:
+        """Who owns the Hugging Face cache, so a download leaves its files theirs. None when the agent
+        cannot see the directory, such as an operator's cache under a private home: Docker mounts it all the
+        same, and the download then runs as the image's own user, as the model server does."""
+        try:
+            os.makedirs(self.hf_cache, exist_ok=True)
+            hf = os.stat(self.hf_cache)
+        except OSError:
+            return None
+        return f"{hf.st_uid}:{hf.st_gid}"
 
     async def _checkout(self, req: ServeStart) -> Path:
         """The recipe repository at the requested commit. It is unpacked beside its place and renamed into
