@@ -4,17 +4,12 @@
 // "stubbed console" tests answer the REST routes and the stream from this file, so every state is exact and axe
 // runs on each one in both themes. They ran and passed when this file was written.
 //
-// The "demo console" test drives the same flow against the demo's simulated recipes and serve. It was NOT RUN when
-// this file was written: the demo's recipe simulation was being built on another branch, and the console on this
-// one had no /api/v1/recipes. It therefore names no demo recipe: it serves the first one the demo lists as servable
-// whose preflight passes, and reads names, commit, head and port from the console's own answers.
+// The same flow against the demo's simulated recipes and serve is in bench.spec.ts, in the chain of flows that start
+// runs on the shared demo: a recipe's start is refused while a benchmark runs on its nodes.
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
 
 interface Problem { message: string; cause: string; fix: string }
-interface Recipe { owner: string; repo: string; name: string | null; servable: Problem | null }
-interface Preflight { sha: string; ok: boolean }
-interface Serve { id: string; name: string; head: string; port: number; status: string }
 
 async function axeViolations(page: Page) {
   // A route change fades the page in and dialogs fade in: measure contrast on the final colours.
@@ -206,48 +201,4 @@ test('stubbed console: g then r opens the recipes page, and the feature being of
   await expect(page.getByText('recipes = true')).toBeVisible();
   await expect(page.getByRole('article')).toHaveCount(0);
   expect(await axeViolations(page)).toEqual([]);
-});
-
-// ------------------------------------------------------------------------------------------------ demo console
-
-test('demo console: a listed recipe is served from its dialog, reaches serving, and is stopped', async ({ page }) => {
-  test.setTimeout(240_000);
-  const get = async <T>(path: string): Promise<T> => {
-    const res = await page.request.get(path);
-    expect(res.ok(), `GET ${path} answered ${res.status()}`).toBe(true);
-    return (await res.json()) as T;
-  };
-  const { recipes } = await get<{ recipes: Recipe[] }>('/api/v1/recipes');
-  let picked: { recipe: Recipe; pre: Preflight } | null = null;
-  for (const r of recipes.filter((x) => x.servable === null)) {
-    const pre = await get<Preflight>(`/api/v1/recipes/${encodeURIComponent(r.repo)}/preflight`);
-    if (pre.ok) {
-      picked = { recipe: r, pre };
-      break;
-    }
-  }
-  if (!picked) throw new Error('the demo lists no servable recipe whose preflight passes');
-  const name = picked.recipe.name ?? picked.recipe.repo;
-
-  await page.goto('/recipes');
-  await expect(page.getByRole('navigation', { name: 'Main' }).getByRole('link', { name: /^spark1/ })).toBeVisible({ timeout: 15_000 });
-  await page.getByRole('button', { name: `Serve ${name}`, exact: true }).click();
-  const dialog = page.getByRole('dialog', { name: `Serve ${name}`, exact: true });
-  await expect(dialog).toContainText(picked.pre.sha.slice(0, 7));
-  await dialog.getByRole('button', { name: 'Start serving' }).click();
-  await expect(dialog).toBeHidden();
-
-  const started = (await get<Serve[]>('/api/v1/serves'))[0];
-  if (!started) throw new Error('the console lists no serve after the start');
-  const panel = page.getByRole('region', { name: started.name, exact: true });
-  await expect(panel).toBeVisible();
-  // The demo plays the start time-compressed; the address appears once the head answers.
-  // The host is the one the console reaches the head on, so only the port is known here.
-  await expect(panel.getByText(new RegExp(`^http://[^/\\s]+:${started.port}/v1$`))).toBeVisible({ timeout: 120_000 });
-  await expect(panel.getByText('Serving', { exact: true }).first()).toBeVisible();
-
-  await panel.getByRole('button', { name: `Stop ${started.name}` }).click();
-  await page.getByRole('dialog', { name: `Stop ${started.name}?` }).getByRole('button', { name: 'Stop serving' }).click();
-  await expect(panel.getByText(/^Stopped/).first()).toBeVisible({ timeout: 60_000 });
-  await expect(panel.getByRole('button', { name: /Stop/ })).toHaveCount(0);
 });
