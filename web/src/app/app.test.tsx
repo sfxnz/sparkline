@@ -8,9 +8,11 @@ import type { ClusterState, Event, NodeInfo, NodeState, Sample } from '../lib/ty
 import { announcer } from '../design/components/LiveAnnouncer';
 import { useCluster } from '../store/cluster';
 import { useEvents } from '../store/events';
+import { useServes } from '../store/serve';
 import { liveStore } from '../store/live';
 import { dispatch } from '../store/session';
 import { useUi } from '../store/ui';
+import { serve } from '../views/recipes/fixtures';
 import { CommandPalette } from './CommandPalette';
 import { connectionLabel } from './ConnectionIndicator';
 import { problemCopy } from './ConnectionProblem';
@@ -45,7 +47,10 @@ describe('connection copy', () => {
     expect(pageTitle('/')).toBe('Overview');
     expect(pageTitle('/node/spark2/gpu')).toBe('spark2');
     expect(pageTitle('/benchmarks/compare')).toBe('Benchmarks');
+    expect(pageTitle('/fit')).toBe('Will it fit?');
     expect(documentTitle('/fit')).toBe('Will it fit? · Sparkline');
+    expect(pageTitle('/recipes')).toBe('Recipes');
+    expect(documentTitle('/recipes')).toBe('Recipes · Sparkline');
     expect(documentTitle('/alerts')).toBe('Alerts · Sparkline');
     expect(documentTitle('/node/spark2/gpu')).toBe('GPU · spark2 · Sparkline'); // each tab its own title
     expect(documentTitle('/node/spark2/thermals')).toBe('Thermals & Power · spark2 · Sparkline');
@@ -72,6 +77,11 @@ describe('message dispatch', () => {
     expect(spy).toHaveBeenCalledTimes(1);
     expect(spy).toHaveBeenCalledWith('Critical: t2', 'critical');
     spy.mockRestore();
+  });
+  it('routes a serve into its store', () => {
+    dispatch({ type: 'serve', serve: serve({ status: 'serving' }) });
+    expect(useServes.getState().serves.sv1?.status).toBe('serving');
+    useServes.setState({ serves: {} });
   });
 });
 
@@ -114,6 +124,22 @@ describe('CommandPalette', () => {
     expect(screen.getAllByRole('option')[0]).toHaveTextContent('Will it fit?');
     await user.keyboard('{Enter}');
     expect(loc.history.at(-1)).toBe('/fit');
+  });
+
+  it('goes to the recipes page', async () => {
+    const user = userEvent.setup();
+    useCluster.getState().setHello(cluster);
+    const loc = memoryLocation({ path: '/', record: true });
+    render(
+      <Router hook={loc.hook}>
+        <CommandPalette />
+      </Router>,
+    );
+    act(() => { useUi.getState().setPalette(true); });
+    await user.type(screen.getByRole('combobox', { name: /Search views/ }), 'recipes');
+    expect(screen.getAllByRole('option').find((o) => o.getAttribute('aria-selected') === 'true')).toHaveTextContent('Recipes');
+    await user.keyboard('{Enter}');
+    expect(loc.history.at(-1)).toBe('/recipes');
   });
 
   it('finds metrics and individual benchmarks by name, and nothing unrelated', async () => {

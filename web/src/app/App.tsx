@@ -36,6 +36,7 @@ function useGlobalShortcuts() {
       { keys: 'g o', run: go(paths.overview) },
       { keys: 'g a', run: go(paths.alerts) },
       { keys: 'g b', run: go(paths.benchmarks) },
+      { keys: 'g r', run: go(paths.recipes) },
       { keys: 'g s', run: go(paths.settings) },
       { keys: 'w', run: go(paths.wall) },
       { keys: 't', run: () => { if (!dialogOpen()) usePrefs.getState().cycleTheme(); } },

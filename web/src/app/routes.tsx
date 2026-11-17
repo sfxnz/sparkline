@@ -20,6 +20,7 @@ export const paths = {
   alerts: '/alerts',
   benchmarks: '/benchmarks',
   fit: '/fit',
+  recipes: '/recipes',
   settings: '/settings',
   wall: '/wall',
   login: '/login',
@@ -28,6 +29,7 @@ export const paths = {
 /** The benchmark suite is its own chunk. So are the pages the first paint never needs (the startup bundle stays
  *  lean: overview, node shell and the stream plumbing). */
 export const Benchmarks = lazy(() => import('../views/Benchmarks'));
+export const Recipes = lazy(() => import('../views/Recipes'));
 export const Alerts = lazy(() => import('../views/Alerts'));
 export const Fit = lazy(() => import('../views/Fit'));
 export const Settings = lazy(() => import('../views/Settings'));
@@ -42,6 +44,7 @@ export function pageTitle(location: string): string {
   if (location.startsWith('/alerts')) return 'Alerts';
   if (location.startsWith('/benchmarks')) return 'Benchmarks';
   if (location.startsWith('/fit')) return 'Will it fit?';
+  if (location.startsWith('/recipes')) return 'Recipes';
   if (location.startsWith('/settings')) return 'Settings';
   return 'Sparkline';
 }
