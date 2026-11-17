@@ -28,6 +28,7 @@ from ..common.schema import (
     GpuInfo,
     GpuSample,
     MemSample,
+    ModelServerSample,
     NetIfInfo,
     NetSample,
     NodeInfo,
@@ -38,7 +39,7 @@ from ..common.schema import (
     Unsupported,
 )
 from .cluster import VERSION
-from .demo import BenchWindow, Smooth, _clamp, _episode, _h, bench_load
+from .demo import BenchWindow, Smooth, _clamp, _episode, _h, bench_load, served
 
 GIB = 1 << 30
 MEM_TOTAL = 263_617_544 * 1024
@@ -95,6 +96,7 @@ class WorkstationModel:
         self._cum: dict[tuple[str, int], list[float]] = {}
         self.bench_windows: list[BenchWindow] = []
         self.disk_windows: list[list[float]] = []
+        self.serving: list[ModelServerSample] = []
 
     def scen(self, t: float) -> float:
         return (t - self.t0) * self.speed
@@ -368,7 +370,7 @@ class WorkstationModel:
             temps=temps,
             cpu_temp_c=cpu_temp,
             procs=self._procs(t, gpus, b) if procs else None,
-            llm=[],
+            llm=served(self.serving, t),
         )
 
     def _procs(self, t: float, gpus: list[GpuSample], b: float) -> list[ProcSample]:
