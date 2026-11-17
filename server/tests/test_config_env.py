@@ -51,6 +51,46 @@ def test_agent_config_path_from_env(tmp_path):
         load_agent(None, {}, {"SPARKLINE_CONFIG": str(tmp_path / "missing.toml")})
 
 
+def test_agent_serving_is_off_until_the_file_or_the_drop_ins_variable_turns_it_on(tmp_path):
+    p = tmp_path / "agent.toml"
+    p.write_text('data_dir = "/data"\n')
+    cfg = load_agent(str(p))
+    assert (cfg.serve, cfg.serve_owners, cfg.hf_token) == (False, ["sfxnz"], "")
+    assert cfg.hf_cache_dir == "/data/serve/hf-cache"
+    cfg = load_agent(str(p), {}, {"SPARKLINE_SERVE": "1", "SPARKLINE_HF_TOKEN": "from-env"})
+    assert (cfg.serve, cfg.hf_token) == (True, "from-env")
+    p.write_text(
+        'serve = true\nserve_owners = ["example-org"]\nserve_hf_cache = "/models/hf"\nhf_token = "t"\n'
+    )
+    cfg = load_agent(str(p), {}, {"SPARKLINE_SERVE": "", "SPARKLINE_HF_TOKEN": ""})
+    assert (cfg.serve, cfg.serve_owners, cfg.hf_cache_dir, cfg.hf_token) == (
+        True,
+        ["example-org"],
+        "/models/hf",
+        "t",
+    )
+    assert "from-env" not in repr(load_agent(str(p), {}, {"SPARKLINE_HF_TOKEN": "from-env"}))
+
+
+@pytest.mark.parametrize(
+    ("line", "env", "error"),
+    [
+        ('serve = "yes"', {}, "serve must be true or false"),
+        ('serve_owners = "sfxnz"', {}, "serve_owners must be a list"),
+        ('serve_owners = ["sfxnz/recipes"]', {}, "serve_owners must be a list"),
+        ('serve_hf_cache = "models/hf"', {}, "serve_hf_cache must be an absolute path"),
+        ('serve_hf_cache = "/models:ro"', {}, "serve_hf_cache must be an absolute path"),
+        ('hf_token = "two words"', {}, "hf_token must be printable ASCII"),
+        ("", {"SPARKLINE_SERVE": "yes"}, "SPARKLINE_SERVE must be 1"),
+    ],
+)
+def test_agent_serving_keys_are_validated(tmp_path, line, env, error):
+    p = tmp_path / "agent.toml"
+    p.write_text(line + "\n")
+    with pytest.raises(ValueError, match=error):
+        load_agent(str(p), {}, env)
+
+
 def test_console_env_beats_file(tmp_path):
     p = tmp_path / "console.toml"
     p.write_text(

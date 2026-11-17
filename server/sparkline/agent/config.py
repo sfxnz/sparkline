@@ -14,6 +14,7 @@ DEFAULT_PATH = "/etc/sparkline/agent.toml"
 DEFAULT_BENCH_IMAGE = "nvcr.io/nvidia/pytorch:26.07-py3"
 _IMAGE_RE = re.compile(r"^[A-Za-z0-9][\w.\-/:@]{0,254}$")
 _HEADER_SAFE = re.compile(r"^[\x20-\x7e]+$")
+_GITHUB_OWNER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
 
 
 def default_data_dir() -> str:
@@ -49,6 +50,10 @@ class AgentConfig:
     bench_payload_device: str = "cuda"  # "cpu": code-path smoke test of GPU payloads
     model_server_discovery: bool = True  # false: look only at the servers listed under [[model_servers]]
     model_servers: list[dict] = field(default_factory=list)  # [{port, api_key?}], read through targets()
+    serve: bool = False  # run recipes on this node; install.sh agent --enable-serving turns it on
+    serve_owners: list[str] = field(default_factory=lambda: ["sfxnz"])  # GitHub owners whose recipes it runs
+    serve_hf_cache: str = ""  # the Hugging Face cache recipes use; default <data_dir>/serve/hf-cache
+    hf_token: str = field(default="", repr=False)  # for gated models; it stays on this node
 
     def validate(self) -> None:
         if not 250 <= self.interval_ms <= 5000:
@@ -65,6 +70,21 @@ class AgentConfig:
             raise ValueError(f"bench_payload_device must be cuda or cpu (got {self.bench_payload_device!r})")
         if not isinstance(self.model_server_discovery, bool):
             raise ValueError("model_server_discovery must be true or false")
+        if not isinstance(self.serve, bool):
+            raise ValueError("serve must be true or false")
+        if not isinstance(self.serve_owners, list) or not all(
+            isinstance(o, str) and _GITHUB_OWNER.match(o) for o in self.serve_owners
+        ):
+            raise ValueError('serve_owners must be a list of GitHub user or organisation names, ["sfxnz"]')
+        # A colon would split the `-v host:container` the cache is mounted with.
+        if not isinstance(self.serve_hf_cache, str) or (
+            self.serve_hf_cache and (not os.path.isabs(self.serve_hf_cache) or ":" in self.serve_hf_cache)
+        ):
+            raise ValueError("serve_hf_cache must be an absolute path with no colon")
+        if not isinstance(self.hf_token, str) or (
+            self.hf_token and not re.fullmatch(r"[\x21-\x7e]+", self.hf_token)
+        ):
+            raise ValueError("hf_token must be printable ASCII text with no space")
         self.targets()
 
     def targets(self) -> list[Target]:
@@ -90,6 +110,10 @@ class AgentConfig:
     def bench_dir(self) -> str:
         return self.bench_work_dir or os.path.join(self.data_dir, "bench-work")
 
+    @property
+    def hf_cache_dir(self) -> str:
+        return self.serve_hf_cache or os.path.join(self.data_dir, "serve", "hf-cache")
+
 
 def env_overrides(env: Mapping[str, str]) -> dict:
     """Config values from ``SPARKLINE_*`` variables (empty ones count as unset). The agent's token is the
@@ -100,6 +124,8 @@ def env_overrides(env: Mapping[str, str]) -> dict:
         "bind": ("SPARKLINE_BIND",),
         "port": ("SPARKLINE_PORT",),
         "data_dir": ("SPARKLINE_DATA_DIR",),
+        "hf_token": ("SPARKLINE_HF_TOKEN",),
+        "serve": ("SPARKLINE_SERVE",),
     }.items():
         name = next((n for n in names if env.get(n)), None)
         if name is not None:
@@ -109,6 +135,11 @@ def env_overrides(env: Mapping[str, str]) -> dict:
             out["port"] = int(out["port"])
         except ValueError:
             raise ValueError(f"SPARKLINE_PORT must be a port number (got {out['port']!r})") from None
+    if "serve" in out:
+        # The variable can only turn serving on: the serving drop-in of install.sh sets it.
+        if out["serve"] != "1":
+            raise ValueError(f"SPARKLINE_SERVE must be 1 (got {out['serve']!r})")
+        out["serve"] = True
     return out
 
 
