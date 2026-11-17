@@ -143,6 +143,10 @@ The concurrency-stream and tool-calling screenshots show its simulated runs: no 
 - **Model servers.** Each node's summary lists the model servers running on it, found with no setup: up or
   down, the loaded model, requests running and waiting, tokens per second, time to first token, KV cache use
   and memory held. See [Model servers](#model-servers).
+- **Recipes.** The Recipes page lists the model-serving recipes published under one GitHub account and
+  serves one on your Sparks from a single button. Before anything starts it shows the exact `docker`
+  commands and checks the nodes, memory, port and model access. Stop removes what was started. See
+  [Recipes](#recipes).
 - **Unified memory.** The headline memory story, because the CPU and GPU share it: used, available,
   GPU-allocated, process memory, page cache, shared, kernel, swap and PSI pressure.
 - **CPU.** A per-core heatmap with the 10 Cortex-X925 performance cores and the 10 Cortex-A725 efficiency
@@ -277,6 +281,7 @@ access to PyPI for the Python dependencies.
 git clone https://github.com/sfxnz/sparkline.git && cd sparkline
 sudo ./install.sh agent                       # monitor-only
 sudo ./install.sh agent --enable-benchmarks   # also allow benchmarks (see Security model)
+sudo ./install.sh agent --enable-serving      # also let the console serve recipes (see Recipes)
 ```
 
 The installer:
@@ -432,6 +437,10 @@ Restart the service after editing: `sudo systemctl restart sparkline-agent` (or 
 | `bench_image` | `nvcr.io/nvidia/pytorch:26.07-py3` | Container image for GPU benchmarks. It must already be pulled. |
 | `bench_work_dir` | `<data_dir>/bench-work` | Scratch for benchmark files. Keep it on the NVMe drive. Outside the data dir, it also needs a `ReadWritePaths=` drop-in. |
 | `bench_payload_device` | `"cuda"` | `"cpu"` runs the GPU payloads on the CPU at tiny sizes: a code-path smoke test whose results are flagged and never compared. |
+| `serve` | `false` | Let the console serve recipes on this node. `install.sh agent --enable-serving` turns it on through a systemd drop-in, so leave the key out of the file. See [Recipes](#recipes). |
+| `serve_owners` | `["sfxnz"]` | The GitHub accounts whose recipes this node runs. It refuses a recipe from any other account. |
+| `serve_hf_cache` | `<data_dir>/serve/hf-cache` | The Hugging Face cache that recipes download into and read from. Set it to the absolute path of a cache the node already has (often `.cache/huggingface` in a home directory) to reuse its weights. |
+| `hf_token` | `""` | A Hugging Face token for gated models. It stays on this node. The console learns only whether it is set. |
 
 Agent flags: `--config`, `--bind`, `--port`, `--interval-ms`, `--data-dir`, `--token`, `--node-id`,
 `--allow-public`, `--log-level`. Prefer the config file or the environment to `--token`, because the
@@ -446,6 +455,8 @@ process list shows command-line arguments to every user.
 | `token` | `""` | What you type on the sign-in screen, at least 16 characters. Required except in `--demo` (and with no token, the demo has no sign-in). Changing it and restarting signs every browser out. |
 | `agent_token` | `""` | Must equal `token` in every node's `agent.toml` (at least 16 characters). |
 | `metrics_token` | `""` | Opens `GET /metrics` and nothing else (at least 16 characters). Give it to Prometheus instead of `token`. Empty: only `token` opens `/metrics`. See [Prometheus](#prometheus). |
+| `recipes` | `true` | List recipes and allow serving them. `false` turns the Recipes page off and stops the console's requests to GitHub and Hugging Face. See [Recipes](#recipes). |
+| `recipe_owner` | `"sfxnz"` | The GitHub account whose recipes are listed. |
 | `data_dir` | `/var/lib/sparkline` if writable, else `~/.local/share/sparkline` | `console.sqlite`: events, settings, benchmark results, sessions. `--demo` uses a `demo/` subdirectory, so simulated data never mixes with real data. |
 | `web_dist` | `<repo>/web/dist` | The built web app. The installer sets `/opt/sparkline/web/dist`. |
 | `[[nodes]]` | none | One table per agent: `id = "spark1"`, `url = "http://192.168.1.11:9750"`. |
@@ -543,6 +554,8 @@ edited only in `console.toml`.
 | `SPARKLINE_BIND` | `bind` | `bind` |
 | `SPARKLINE_PORT` | `port` | `port` |
 | `SPARKLINE_DATA_DIR` | `data_dir` | `data_dir` |
+| `SPARKLINE_SERVE` | `serve`, on with the value `1` | |
+| `SPARKLINE_HF_TOKEN` | `hf_token` | |
 
 Empty values count as unset. `install.sh` also reads `SPARKLINE_AGENT_TOKEN`.
 
@@ -601,7 +614,8 @@ Sparkline is built for a trusted LAN. It has no TLS of its own.
 - **No shell execution.** No endpoint runs commands. Benchmarks are a fixed registry, and every parameter is
   validated (enums, bounded numbers, pattern-checked strings, LAN-only endpoint URLs). Commands are built
   as argument lists, never through a shell. Each job runs in its own process group. Cancelling it sends
-  SIGTERM, then SIGKILL after 5 s, removes its container and deletes its scratch files.
+  SIGTERM, then SIGKILL after 5 s, removes its container and deletes its scratch files. Serving a recipe
+  keeps this rule: the agent builds each `docker` command itself and runs no script from a recipe.
 - **The docker group is root-equivalent.** GPU benchmarks start containers through the Docker socket, so
   `--enable-benchmarks` adds the agent to the `docker` group. Its unit gets a drop-in,
   `/etc/systemd/system/sparkline-agent.service.d/10-benchmarks.conf`. Anyone who controls a process in the
@@ -609,6 +623,25 @@ Sparkline is built for a trusted LAN. It has no TLS of its own.
   Without the flag the agent is monitor-only: GPU benchmarks report Docker as unavailable, the host-side
   benchmarks (CPU, storage, RDMA, LLM inference, tool-calling evaluation) report the agent as CPU-capped, and
   container names in the process table fall back to short container ids.
+- **Serving recipes is opt-in on each node, and a recipe cannot run a command.** `--enable-serving` adds the
+  agent to the `docker` group through its own drop-in, `20-serving.conf`, with the trade-off above. Nothing
+  in the console can turn it on. A recipe is a `sparkline.toml` file that declares an image, model weights
+  and container arguments ([docs/serve-manifest.md](docs/serve-manifest.md)). The agent builds every command
+  from that file in one fixed shape: no `--privileged`, no host path named by the recipe, no Docker socket,
+  no host PID namespace. A pulled image must carry a digest. Weights are pinned to a commit hash.
+- **What a signed-in person can do with recipes.** The console has one token and no roles, so anyone signed
+  in can start and stop a recipe on the nodes that opted in. A start names a recipe from the list and the
+  commit the dialog showed, and nothing in it reaches a command line. The console refuses a commit that is
+  no longer the head of the recipe's default branch. A node runs recipes only from the accounts in its own
+  `serve_owners`.
+- **What a recipe can still do.** Its image runs as root inside its container, with the GPU, the host
+  network and a writable Hugging Face cache. Whoever can push to a recipe repository of an account in
+  `serve_owners` chooses that image. Read the commit and the commands in the dialog before you start a
+  recipe, and list only accounts that you trust.
+- **The console asks GitHub and Hugging Face.** With `recipes = true` the console sends requests with no
+  credentials to `api.github.com`, `raw.githubusercontent.com` and `huggingface.co`. It contacts no other
+  host for recipes and follows no redirect. A node that serves fetches the recipe from
+  `codeload.github.com`, and Docker pulls the image and downloads the weights.
 - **Remote updates install only the latest release.** `POST /api/v1/update` on an agent needs the agent
   token and takes no parameters. The agent only creates `/var/lib/sparkline-agent/update-request`, and the
   root `sparkline-update.service` it starts runs `sparkline update --this-host`: the latest GitHub release,
@@ -744,6 +777,60 @@ agent reads it: `GET /v1/models`, `/metrics` and `/health` neither wake its mode
 timer (checked against llama.cpp build 12464). Its metrics carry no sleep state, so a sleeping llama.cpp
 server reads Ready. llama.cpp adds a request's tokens to its counters when the request finishes, so
 Generation reads 0 during a long completion and jumps when it ends.
+
+## Recipes
+
+A recipe is a public GitHub repository that describes how to serve one model on DGX Spark. The Recipes page
+lists the recipes of one GitHub account (`recipe_owner` in `console.toml`) and serves one on your nodes. The
+list comes from GitHub each time, so a recipe published tomorrow appears without a Sparkline update.
+
+**Turn serving on.** A node serves recipes only after you opt it in:
+
+```sh
+sudo ./install.sh agent --enable-serving
+```
+
+Pass every `--enable-` flag that the node should keep. The installer removes the ones you leave out.
+Serving needs Docker with the NVIDIA Container Toolkit, and internet access for the recipe, the image and
+the weights. Two optional keys in `agent.toml` matter on most nodes:
+
+- `serve_hf_cache` points at the Hugging Face cache to use. Set it to the cache the node already has, and a
+  recipe whose weights are there starts without a download.
+- `hf_token` is needed only for a gated model.
+
+**Serve a recipe.**
+
+1. Open **Recipes**, or press `g` then `r`.
+2. Select **Serve** on a recipe.
+3. Read the dialog. It shows the commit that will run, which node gets which rank, the checks, and the exact
+   commands for each node.
+4. Select **Start serving**.
+
+The page shows each phase as it happens: the image, the weights, the container, and the wait for the model
+to load. When the server answers, the page shows its address. The server also appears in the node's
+[model servers](#model-servers) panel.
+
+**What is checked before the start.** A failed check names the node, the cause and the fix.
+
+| Check | It stops the start when |
+|---|---|
+| Nodes | fewer nodes are online and opted in than the recipe needs |
+| Serving | a node did not opt in, its agent is too old, Docker does not answer, or the node does not accept the recipe's account |
+| Interconnect | the recipe needs two nodes and they lack a direct link with an IPv4 address and an RDMA device on each side |
+| Memory | a node has less available memory than the recipe states |
+| Port | something already listens on the recipe's port on the head node |
+| Busy | a node already serves a recipe or runs a benchmark |
+| Model access | Hugging Face says a model is gated and the node has no `hf_token` |
+| Disk | never. A node with less free disk than the recipe states gets a warning |
+
+**Stop.** **Stop** removes the containers that Sparkline started for that serve, on every node. The image
+and the weights stay on disk. A served model keeps running when the agent or the console restarts, and the
+page finds it again.
+
+**A recipe marked "Not servable yet"** has no `sparkline.toml` in its repository, or an invalid one. The
+card says which. [docs/serve-manifest.md](docs/serve-manifest.md) is the reference for that file.
+
+Sparkline does not set up the link between two nodes, and it starts one recipe on a node at a time.
 
 ## Prometheus
 
@@ -922,7 +1009,7 @@ the same dialog.
 |---|---|
 | ⌘K / Ctrl+K | Command palette: jump to nodes, metrics, benchmarks and actions |
 | `?` | Show keyboard shortcuts |
-| `g` then `o` / `a` / `b` / `s` | Go to Overview / Alerts / Benchmarks / Settings |
+| `g` then `o` / `a` / `b` / `r` / `s` | Go to Overview / Alerts / Benchmarks / Recipes / Settings |
 | `1` to `9` | Jump to node 1 to 9 |
 | `w` | Wall mode |
 | `t` | Cycle the theme |
@@ -1034,6 +1121,9 @@ One Python package (`server/`, package `sparkline`) provides both commands, `spa
   Requests and its number of streams, with or without the sweep. Runs with Requests below Concurrency
   therefore aren't compared with runs made before that, which sent fewer requests at once; set a new baseline
   for such a configuration.
+- A recipe is servable only when its repository has a `sparkline.toml`. A recipe uses one or two nodes, and a
+  node serves one recipe at a time. The console needs internet access to list recipes, and every node that
+  serves needs it too.
 - Agents run on the host, not in containers: they need NVML, `/proc` and sysfs of the machine they measure.
 - `install.sh` targets systemd-based Linux (DGX OS / Ubuntu 24.04) and needs PyPI access at install time.
 - Sparkline is built and tested on DGX Spark (GB10, aarch64). The agent also runs on other Linux machines, with or

@@ -7,6 +7,26 @@ version. [docs/RELEASING.md](docs/RELEASING.md) says how to cut a release.
 
 ## [Unreleased]
 
+### Upgrading
+
+Serving recipes is off on every node until you reinstall its agent with `--enable-serving`. The console asks
+GitHub for the recipe list when someone opens the Recipes page. Set `recipes = false` in `console.toml` to
+turn the page and those requests off.
+
+### Added
+
+- **Recipes.** The new Recipes page lists the model-serving recipes published under one GitHub account
+  (`recipe_owner`, default `sfxnz`) and serves one on your Sparks from a single button. A recipe is servable
+  when its repository has a `sparkline.toml` that declares its image, weights and container arguments
+  (`docs/serve-manifest.md`). The dialog shows the commit, the exact `docker` commands for each node, and the
+  checks: enough opted-in nodes, an interconnect for a two-node recipe, memory, a free port, model access
+  and disk. Each node's agent then pulls or builds the image, downloads the weights and starts its own rank,
+  and the page shows each phase and the log tail. **Stop** removes what was started. A served model appears
+  in the model servers panel. Sparkline runs no script from a recipe: see "Security model" in the README.
+  New: `install.sh agent --enable-serving`, the `serve_owners`, `serve_hf_cache` and `hf_token` keys in
+  `agent.toml`, the `recipes` and `recipe_owner` keys in `console.toml`, the `/api/v1/recipes` and
+  `/api/v1/serves` routes on the console, and `/api/v1/serve` on the agent.
+
 ## [0.2.0] - 2026-11-18
 
 ### Upgrading
