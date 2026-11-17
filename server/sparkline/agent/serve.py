@@ -142,6 +142,10 @@ class Failed(Exception):
         self.problem = problem
 
 
+class Unremoved(Failed):
+    """Docker answered and the serve's containers are still there. Asking again is the operator's call."""
+
+
 def _phase(status: ServeStatus, step: Step | None, steps: list[Step]) -> str:
     """What the page shows: the step a start is at, else the status."""
     if step is None:
@@ -187,6 +191,7 @@ class _Serve:
     state: NodeServeState
     steps: list[Step]
     task: asyncio.Task[None] | None = None  # what drives it now: the start and the watch, or the stop
+    unremoved: bool = False  # the last stop left its containers: the next stop says so, then tries again
 
 
 def _private(ip: str) -> bool:
@@ -369,6 +374,8 @@ class ServeRunner:
             if serve is None or serve.state.serve_id != serve_id:
                 try:
                     await self._take_down(serve_id)  # whatever else carries the id goes all the same
+                except Unremoved as e:
+                    raise Rejected(500, e.problem) from None
                 except Failed as e:
                     raise Rejected(503, e.problem) from None
                 return NodeServeState(
@@ -382,13 +389,16 @@ class ServeRunner:
                     status="stopped",
                     phase=_phase("stopped", None, []),
                 )
+            # A caller that repeats the stop until it ends must see that the last one failed.
+            answer = serve.state.model_copy(deep=True) if serve.unremoved else None
             if serve.state.status != "stopping":
                 driver = serve.task
+                serve.unremoved = False
                 self._to(serve, "stopping")
                 if driver is not None:
                     driver.cancel()  # once only: a second one would land in its cleanup
                 serve.task = asyncio.create_task(self._stop(serve, driver))
-            return serve.state.model_copy(deep=True)
+            return answer or serve.state.model_copy(deep=True)
 
     async def resume(self) -> None:
         """At agent start-up: find the serve an earlier agent process left on this node. Removes nothing."""
@@ -689,6 +699,7 @@ class ServeRunner:
         try:
             await self._take_down(serve.state.serve_id)
         except Failed as e:
+            serve.unremoved = isinstance(e, Unremoved)
             self._to(serve, "failed", error=e.problem)
             return
         self._to(serve, "stopped")
@@ -774,7 +785,7 @@ class ServeRunner:
         await self._exec(["docker", "rm", "-f", *names], timeout=60)
         left = " ".join(c.name for c in await self._ps(serve_id))
         if left:
-            raise Failed(
+            raise Unremoved(
                 Problem(
                     message=f"The model server could not be removed on {self.node_id}",
                     cause=f"Docker still lists {left}",

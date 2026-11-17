@@ -821,6 +821,16 @@ def test_a_container_docker_cannot_remove_is_reported_not_called_stopped(node: N
         assert failed["error"]["message"] == "The model server could not be removed on n1"
         assert failed["error"]["fix"] == f"Run `docker rm -f {RUN_NAME}` on n1"
         assert current(c)["status"] == "failed"
+        # The next stop answers with that failure, so a caller that repeats the stop ends, and tries again.
+        again = c.post("/api/v1/serve/s1/stop", headers=AUTH).json()
+        assert (again["status"], again["error"]) == ("failed", failed["error"])
+        until(lambda: len(node.calls("rm")) == 2)
+        node.edit(lambda s: s["containers"][0].update(stuck=False))
+        until(lambda: current(c)["status"] == "failed")
+        c.post("/api/v1/serve/s1/stop", headers=AUTH)
+        c.post("/api/v1/serve/s1/stop", headers=AUTH)
+        until(lambda: current(c) is None)
+        assert node.containers() == []
 
 
 # -----------------------------------------------------------------------------------------------------
