@@ -522,6 +522,109 @@ export interface BenchCompare {
   metrics: BenchCompareMetric[];
 }
 
+// --- Serving recipes (common/schema.py "Serving recipes"; the console <-> agent types never reach the browser) ---
+
+export type ServeStatus = 'starting' | 'serving' | 'stopping' | 'stopped' | 'failed';
+
+/** One node's part of a serve (nested in Serve.nodes). */
+export interface NodeServeState {
+  serve_id: string;
+  owner: string;
+  repo: string;
+  sha: string;
+  node_id: string;
+  /** 0 is the head. */
+  rank: number;
+  port: number;
+  status: ServeStatus;
+  phase: string;
+  started_ts: number | null;
+  finished_ts: number | null;
+  error: Problem | null;
+  log_tail: string[];
+}
+
+/** One per repository that looks like a recipe. */
+export interface Recipe {
+  owner: string;
+  repo: string;
+  description: string;
+  url: string;
+  pushed_ts: number | null;
+  default_branch: string;
+  nodes: number | null;
+  /** null: it can be served. Otherwise why not, with the fix. */
+  servable: Problem | null;
+  name: string | null;
+  port: number | null;
+  min_available_gib: number | null;
+  models: string[];
+  image: string | null;
+}
+
+/** GET /api/v1/recipes */
+export interface RecipesView {
+  owner: string;
+  fetched_ts: number | null;
+  recipes: Recipe[];
+  /** Why the list could not be fetched; `recipes` is then the last list the console had. */
+  problem: Problem | null;
+}
+
+export interface Check {
+  id: string;
+  node: string | null;
+  ok: boolean;
+  /** A failed check that is not blocking is a warning. */
+  blocking: boolean;
+  problem: Problem | null;
+}
+
+export interface PlannedStep {
+  kind: string;
+  /** The exact command; empty for "ready". */
+  argv: string[];
+}
+
+/** GET /api/v1/recipes/{repo}/preflight: what a start of the recipe's head commit would do, and whether it may. */
+export interface Preflight {
+  recipe: Recipe;
+  sha: string;
+  commit_message: string;
+  commit_ts: number;
+  /** Node id -> rank. */
+  assignments: Record<string, number>;
+  /** Node id -> its steps. */
+  steps: Record<string, PlannedStep[]>;
+  checks: Check[];
+  /** No blocking check failed. */
+  ok: boolean;
+}
+
+/** Browser -> console: POST /api/v1/serves. `sha` is the commit the dialog showed. */
+export interface ServeCreate {
+  repo: string;
+  sha: string;
+  confirm: true;
+}
+
+export interface Serve {
+  id: string;
+  owner: string;
+  repo: string;
+  sha: string;
+  name: string;
+  port: number;
+  /** Node id of rank 0. */
+  head: string;
+  status: ServeStatus;
+  phase: string;
+  created_ts: number;
+  finished_ts: number | null;
+  nodes: Record<string, NodeServeState>;
+  error: Problem | null;
+}
+
 // --- WebSocket messages (console -> browser) ---------------------------------------------------
 
 export interface HelloMessage {
@@ -545,6 +648,10 @@ export interface BenchMessage {
   type: 'bench';
   run: BenchRun;
 }
+export interface ServeMessage {
+  type: 'serve';
+  serve: Serve;
+}
 /** Console settings changed (PUT /api/v1/settings), so every open tab picks them up. */
 export interface SettingsMessage {
   type: 'settings';
@@ -561,6 +668,7 @@ export type WsMessage =
   | NodeStatusMessage
   | EventMessage
   | BenchMessage
+  | ServeMessage
   | SettingsMessage
   | PingMessage;
 

@@ -9,6 +9,7 @@ import { useConnection } from './connection';
 import { MAX_EVENTS, mergeEvents, useEvents } from './events';
 import { historyCache, seedLive } from './history';
 import { liveStore } from './live';
+import { useServes } from './serve';
 
 export async function checkAuth(): Promise<AuthResult> {
   try {
@@ -46,6 +47,9 @@ export function dispatch(msg: WsMessage): void {
       break;
     case 'bench':
       useBench.getState().upsert(msg.run);
+      break;
+    case 'serve':
+      useServes.getState().upsert([msg.serve]);
       break;
     case 'settings':
       useCluster.getState().setSettings(msg.settings);
