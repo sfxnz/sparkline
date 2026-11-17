@@ -31,6 +31,8 @@ args = ["{model.0}", "--revision", "{revision.0}", "--host", "0.0.0.0", "--port"
 ## Rules for the whole file
 
 - The file is TOML, at most 64 KiB.
+- The repository archive at the commit is at most 200 MiB, packed and unpacked, and holds at most 20,000
+  files. A node refuses a larger one.
 - An unknown key is an error. So is a value of the wrong type.
 - A recipe with an invalid file is listed in the console as not servable, with the key and the reason.
 
@@ -65,7 +67,7 @@ serves. A later Dockerfile can use an earlier tag in its `FROM` line.
 |---|---|---|---|
 | `dockerfile` | string | yes | The path of the Dockerfile inside the repository. |
 | `context` | string | no | The path of the build context inside the repository. The default is `.`. |
-| `tag` | string | yes | The local image tag, such as `my-recipe:1.0`. Lowercase, with no digest. |
+| `tag` | string | yes | The local image tag, such as `my-recipe:1.0`. Lowercase, with no `/` (so no registry or path) and no digest. |
 | `args` | table | no | Build arguments, as `NAME = "value"`. |
 
 A node refuses a build when an image with the same tag already exists and a different recipe, or a person,

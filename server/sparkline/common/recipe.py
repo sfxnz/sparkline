@@ -83,8 +83,9 @@ PinnedRef = Annotated[
 LocalTag = Annotated[
     str,
     _checked(
-        "must be a local image tag such as `my-recipe:1.0`: a lowercase name, an optional `:tag`, no digest",
-        _matches(r"[a-z0-9][a-z0-9._/-]*(:\w[\w.-]{0,127})?"),
+        "must be a local image tag such as `my-recipe:1.0`: a lowercase name with no `/`, so no registry or "
+        "path, an optional `:tag`, no digest",
+        _matches(r"[a-z0-9][a-z0-9._-]*(:\w[\w.-]{0,127})?"),
     ),
 ]
 Sha = Annotated[
@@ -457,6 +458,9 @@ def plan(m: Manifest, facts: NodeFacts, paths: HostPaths, labels: Labels, hf_tok
     args, env = _args_and_env(m, facts)
     ours = ["--label", f"sparkline.serve={labels.serve_id}", "--label", f"sparkline.node={labels.node_id}"]
     recipe = ["--label", f"sparkline.serve.recipe={labels.owner}/{labels.repo}@{labels.sha}"]
+    # A container takes its image's labels for every key the command leaves out, and the image is the
+    # recipe's. So a download helper sets every label the agent reads, empty where it has no value.
+    helper = [*ours, *(x for k in ("recipe", "rank", "port") for x in ("--label", f"sparkline.serve.{k}="))]
     # The name alone: docker copies the value from the agent's environment, so it is in no command line.
     token = ["-e", "HF_TOKEN"] if hf_token else []
     steps: list[Step] = []
@@ -475,7 +479,7 @@ def plan(m: Manifest, facts: NodeFacts, paths: HostPaths, labels: Labels, hf_tok
         steps.append(Pull(ref=downloader, argv=["docker", "pull", downloader]))
     user = ["--user", paths.hf_cache_owner, "-e", "HOME=/tmp"] if paths.hf_cache_owner else []
     for model in m.models:
-        argv = ["docker", "run", "--rm", "--name", f"sparkline-serve-{labels.serve_id}-dl", *ours, *user]
+        argv = ["docker", "run", "--rm", "--name", f"sparkline-serve-{labels.serve_id}-dl", *helper, *user]
         argv += ["--network", "host", "-e", "HF_HOME=/hf", *token, "-v", f"{paths.hf_cache}:/hf"]
         argv += ["--entrypoint", "hf", downloader, "download", model.repo, "--revision", model.revision]
         for pattern in model.include:

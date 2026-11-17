@@ -125,6 +125,8 @@ def test_a_single_node_recipe_pulls_downloads_runs_and_waits_for_the_api():
             argv=[
                 *["docker", "run", "--rm", "--name", "sparkline-serve-s1-dl"],
                 *["--label", "sparkline.serve=s1", "--label", "sparkline.node=spark1"],
+                *["--label", "sparkline.serve.recipe=", "--label", "sparkline.serve.rank="],
+                *["--label", "sparkline.serve.port="],
                 *["--network", "host", "-e", "HF_HOME=/hf", "-v", "/srv/hf:/hf", "--entrypoint", "hf"],
                 *[IMAGE, "download", "Qwen/Qwen3-8B", "--revision", REV],
             ],
@@ -168,6 +170,18 @@ def two_node_run(rank: int, env: list[str], args: list[str]) -> Run:
     )
 
 
+def test_every_container_sets_every_label_itself_so_the_recipes_image_supplies_none():
+    def keys(argv: list[str]) -> set[str]:
+        return {argv[i + 1].split("=", 1)[0] for i, a in enumerate(argv) if a == "--label"}
+
+    for m in (parse(ONE_NODE), parse(TWO_NODES)):
+        facts = SOLO if m.nodes == 1 else HEAD
+        containers = [
+            s.argv for s in plan(m, facts, PATHS, LABELS, hf_token=False) if s.argv[:2] == ["docker", "run"]
+        ]
+        assert len(containers) >= 2 and len({frozenset(keys(argv)) for argv in containers}) == 1
+
+
 def test_a_two_node_recipe_builds_and_downloads_on_each_node_and_runs_its_own_rank():
     m = parse(TWO_NODES)
     paths = PATHS.model_copy(update={"hf_cache_owner": "1000:1000"})
@@ -175,6 +189,8 @@ def test_a_two_node_recipe_builds_and_downloads_on_each_node_and_runs_its_own_ra
     download = [
         *["docker", "run", "--rm", "--name", "sparkline-serve-s1-dl"],
         *["--label", "sparkline.serve=s1", "--label", "sparkline.node=spark1"],
+        *["--label", "sparkline.serve.recipe=", "--label", "sparkline.serve.rank="],
+        *["--label", "sparkline.serve.port="],
         *["--user", "1000:1000", "-e", "HOME=/tmp"],
         *["--network", "host", "-e", "HF_HOME=/hf", "-e", "HF_TOKEN", "-v", "/srv/hf:/hf"],
         *["--entrypoint", "hf", HF_IMAGE, "download"],
@@ -342,6 +358,11 @@ REFUSED = {
         "no digest",
     ),
     "a build tag in capitals": (swap("tf-serve:1.2.5", "TF:1", TWO_NODES), "image.build[1].tag", "lowercase"),
+    "a build tag with a registry or a path": (
+        swap("tf-serve:1.2.5", "nvcr.io/nvidia/pytorch:26.07-py3", TWO_NODES),
+        "image.build[1].tag",
+        "no registry or path",
+    ),
     "an absolute Dockerfile": (
         swap('"Dockerfile"', '"/etc/Dockerfile"', TWO_NODES),
         "image.build[1].dockerfile",
