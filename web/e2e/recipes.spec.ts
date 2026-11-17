@@ -155,7 +155,7 @@ for (const scheme of ['light', 'dark'] as const) {
 
     await dialog.getByRole('button', { name: 'Start serving' }).click();
     await expect(dialog).toBeHidden();
-    expect(posts).toEqual([{ path: '/api/v1/serves', body: { repo: QUARTZ.repo, sha: SHA, confirm: true } }]);
+    expect(posts).toEqual([{ path: '/api/v1/serves', body: { repo: QUARTZ.repo, sha: SHA, assignments: { spark1: 0, spark2: 1 }, confirm: true } }]);
 
     // Progress arrives over the stream.
     const panel = page.getByRole('region', { name: 'Quartz 70B', exact: true });
