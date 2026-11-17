@@ -592,13 +592,14 @@ BenchRun.model_rebuild()
 
 
 # ---------------------------------------------------------------------------
-# WebSocket messages (console -> browser; agent -> console uses "hello"/"sample"/"bench"/"ping")
+# WebSocket messages (console -> browser; agent -> console uses "hello"/"sample"/"bench"/"serve"/"ping")
 # ---------------------------------------------------------------------------
 # {"type": "hello", "cluster": ClusterState}   (console) / {"type": "hello", "info": NodeInfo}   (agent)
 # {"type": "sample", "node_id": str, "sample": Sample}
 # {"type": "node_status", "node": NodeState}
 # {"type": "event", "event": Event}
 # {"type": "bench", "run": BenchRun}   (console); agent: {"type":"bench","node_id":..,"run":NodeBenchState}
+# {"type": "serve", "node_id": str, "serve": NodeServeState}   (agent)
 # {"type": "settings", "settings": ConsoleSettings}   (after PUT /api/v1/settings, so every open tab updates)
 # {"type": "ping", "ts": float}
 
