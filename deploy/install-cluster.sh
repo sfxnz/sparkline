@@ -4,6 +4,7 @@
 #
 #   ./deploy/install-cluster.sh                 # peer = ssh host "spark2"; asks for sudo here and on the peer
 #   ./deploy/install-cluster.sh --peer spark2 --no-benchmarks --dry-run
+#   ./deploy/install-cluster.sh --enable-serving  # also let the console serve recipes on both nodes
 #
 # Run it as your normal user (it calls sudo itself). Safe to re-run: install.sh never overwrites config.
 
@@ -13,15 +14,18 @@ set -euo pipefail
 
 PEER=spark2
 BENCH=1
+SERVE=0
 DRY_RUN=0
 YES=0
 
 usage() {
-	sed -n '2,8p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+	sed -n '2,9p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 	cat <<'EOF'
 Options:
   --peer HOST        ssh host of the other node (default spark2; must work with key auth)
   --no-benchmarks    install monitor-only agents (no docker group, CPU/memory caps kept)
+  --enable-serving   let the console serve recipes on both nodes (docker group). Off unless given, so
+                     pass it on every re-run to keep it on
   --dry-run          show what install.sh would do on each node, change nothing (still copies the
                      installer to ~/.cache/sparkline-install on the peer, so it can run there)
   -y, --yes          don't ask for confirmation
@@ -32,6 +36,7 @@ while [[ $# -gt 0 ]]; do
 	case $1 in
 	--peer) [[ -n ${2:-} ]] || { echo "--peer needs a value" >&2; exit 1; }; PEER=$2; shift ;;
 	--no-benchmarks) BENCH=0 ;;
+	--enable-serving) SERVE=1 ;;
 	--dry-run) DRY_RUN=1 ;;
 	-y | --yes) YES=1 ;;
 	-h | --help) usage; exit 0 ;;
@@ -74,6 +79,7 @@ flags=(--yes)
 [[ $DRY_RUN == 1 ]] && flags=(--dry-run)
 agent_flags=("${flags[@]}")
 [[ $BENCH == 1 ]] && agent_flags+=(--enable-benchmarks)
+[[ $SERVE == 1 ]] && agent_flags+=(--enable-serving)
 SUDO=(sudo)
 [[ $DRY_RUN == 1 ]] && SUDO=()
 
@@ -81,6 +87,7 @@ if [[ $DRY_RUN == 0 && $YES == 0 ]]; then
 	echo
 	echo "This installs sparkline-agent on $LOCAL_ID and $PEER_ID and the console on $LOCAL_ID (http://$LOCAL_LAN:9700)."
 	[[ $BENCH == 1 ]] && echo "Benchmarks are enabled: the agents join the docker group, which is root-equivalent (--no-benchmarks to skip)."
+	[[ $SERVE == 1 ]] && echo "Serving is enabled: the agents join the docker group, which is root-equivalent, and run the recipes the console starts."
 	read -rp "Continue? [y/N] " answer
 	[[ $answer == [yY]* ]] || die "cancelled"
 fi
