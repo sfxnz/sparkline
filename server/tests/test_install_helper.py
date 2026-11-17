@@ -28,6 +28,41 @@ def test_agent_install_puts_the_helper_units_under_the_prefix(tmp_path: Path) ->
     assert "systemctl daemon-reload, enable and (re)start sparkline-update.path" in out
 
 
+def test_enable_serving_installs_the_drop_in_that_is_the_opt_in(tmp_path: Path) -> None:
+    dropin = tmp_path / "etc/systemd/system/sparkline-agent.service.d/20-serving.conf"
+    r = subprocess.run(
+        ["bash", str(REPO / "deploy/install.sh"), "agent", "--enable-serving", "--dry-run", "--yes"]
+        + ["--destdir", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert f"+ install {UNITS / 'sparkline-agent-serving.conf'} -> {dropin} (mode 0644)" in r.stdout
+    assert "--enable-serving gives the sparkline service user access to the Docker socket" in r.stderr
+    assert "equivalent to root" in r.stderr
+    assert "serve = " not in r.stdout  # nothing in agent.toml: the drop-in alone turns serving on
+    service = (UNITS / "sparkline-agent-serving.conf").read_text().split("[Service]")[1]
+    assert "\nEnvironment=SPARKLINE_SERVE=1\n" in service and "\nSupplementaryGroups=docker\n" in service
+
+
+def test_an_install_without_enable_serving_removes_the_drop_in(tmp_path: Path) -> None:
+    dropin = tmp_path / "etc/systemd/system/sparkline-agent.service.d/20-serving.conf"
+    assert "20-serving.conf" not in install_sh("agent", "--destdir", str(tmp_path))
+    dropin.parent.mkdir(parents=True)
+    dropin.write_text("[Service]\n")
+    assert f"+ rm -f {dropin}" in install_sh("agent", "--destdir", str(tmp_path))
+    assert f"+ rm -f {dropin}" not in install_sh("agent", "--enable-serving", "--destdir", str(tmp_path))
+
+
+def test_enable_serving_is_an_agent_flag(tmp_path: Path) -> None:
+    r = subprocess.run(
+        ["bash", str(REPO / "deploy/install.sh"), "console", "--enable-serving", "--dry-run"],
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 1 and "--enable-serving only applies to agent" in r.stderr
+
+
 def test_console_install_has_no_helper(tmp_path: Path) -> None:
     out = install_sh("console", "--destdir", str(tmp_path), "--nodes", "n1=http://192.0.2.11:9750")
     assert "sparkline-update" not in out
