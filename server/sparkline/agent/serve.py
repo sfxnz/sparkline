@@ -8,7 +8,9 @@ files mounted read-only).
 Truth lives in Docker. Every container carries ``sparkline.serve=<serve id>`` and ``sparkline.node=<node
 id>``, and the one that serves also carries the recipe, its rank and its port. The serve this runner reports
 is rebuilt from those labels, so a serve outlives the agent that started it, and none is removed at agent
-start-up. The benchmark sweep filters on ``sparkline.bench`` and never sees these containers.
+start-up. The benchmark sweep filters on ``sparkline.bench`` and never sees these containers. A serve that
+failed stays the node's serve, with its reason, until it is stopped; one that left no container does not
+keep the next start out.
 
 State changes are published as {"type":"serve","node_id":..,"serve":NodeServeState}: at once when the status
 or the phase changes, at most twice per second otherwise.
@@ -67,7 +69,7 @@ log = logging.getLogger(__name__)
 
 GITHUB = "https://codeload.github.com"
 CHECKOUT_MAX_BYTES = 200 * 2**20  # of the downloaded archive
-FETCH_TIMEOUT_S = 120.0
+FETCH_TIMEOUT_S = 15.0  # the console waits 30 s for a plan or a start, and a recipe repository is small
 LOG_TAIL = 50
 PUBLISH_MIN_S = 0.5
 STOP_GRACE_S = 60  # what `docker stop` gives the model server before it kills it
@@ -267,7 +269,6 @@ class ServeRunner:
             )
         )
         self._lock = asyncio.Lock()  # one start, stop or look at Docker at a time
-        self._fetching = asyncio.Lock()
         self._serve: _Serve | None = None
         self._last_pub = 0.0
         self._pending: asyncio.TimerHandle | None = None
@@ -318,7 +319,8 @@ class ServeRunner:
                     ),
                 )
             containers = await self._look()
-            if self._serve is not None:
+            # A failed serve that left nothing on the node gives way to the next one.
+            if self._serve is not None and (self._serve.state.status != "failed" or containers):
                 st = self._serve.state
                 raise Rejected(
                     409,
@@ -495,16 +497,16 @@ class ServeRunner:
         it, so a directory with a checkout's name is always a whole one, and is reused."""
         checkouts = self.root / "checkouts"
         dest = checkouts / f"{req.repo}-{req.sha}"
-        async with self._fetching:
-            if dest.is_dir():
-                return dest
-            checkouts.mkdir(parents=True, exist_ok=True)
-            tmp = Path(tempfile.mkdtemp(dir=checkouts, prefix=".fetch-"))
+        if dest.is_dir():
+            return dest
+        checkouts.mkdir(parents=True, exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(dir=checkouts, prefix=".fetch-"))
+        try:
+            await self._download(req, tmp / "repo.tar.gz")
             try:
-                await self._download(req, tmp / "repo.tar.gz")
-                try:
-                    await asyncio.to_thread(_extract, tmp / "repo.tar.gz", tmp / "tree", dest)
-                except (tarfile.TarError, OSError, ValueError) as e:
+                await asyncio.to_thread(_extract, tmp / "repo.tar.gz", tmp / "tree", dest)
+            except (tarfile.TarError, OSError, ValueError) as e:
+                if not dest.is_dir():  # else another request fetched the same commit meanwhile
                     raise Rejected(
                         422,
                         Problem(
@@ -514,8 +516,8 @@ class ServeRunner:
                             "symbolic link that leads out of it, and push",
                         ),
                     ) from None
-            finally:
-                await asyncio.to_thread(shutil.rmtree, tmp, True)
+        finally:
+            await asyncio.to_thread(shutil.rmtree, tmp, True)
         return dest
 
     async def _download(self, req: ServeStart, to: Path) -> None:
@@ -536,7 +538,7 @@ class ServeRunner:
             # No redirect is followed, and trust_env=False keeps a proxy or a .netrc login out of the request.
             async with (
                 asyncio.timeout(FETCH_TIMEOUT_S),
-                httpx.AsyncClient(follow_redirects=False, trust_env=False, timeout=30) as http,
+                httpx.AsyncClient(follow_redirects=False, trust_env=False, timeout=FETCH_TIMEOUT_S) as http,
                 http.stream("GET", url, headers={"User-Agent": f"sparkline/{AGENT_VERSION}"}) as r,
             ):
                 if r.status_code != 200:
@@ -555,7 +557,9 @@ class ServeRunner:
                                 ),
                             )
                         f.write(chunk)
-        except (httpx.HTTPError, TimeoutError) as e:
+        except (TimeoutError, httpx.TimeoutException):
+            raise unfetched(f"{url} did not arrive within {FETCH_TIMEOUT_S:.0f} s") from None
+        except httpx.HTTPError as e:
             raise unfetched(f"{url}: {e or type(e).__name__}") from None
 
     # -- the lifecycle ---------------------------------------------------------------------------------
@@ -593,8 +597,7 @@ class ServeRunner:
                     cause=f"{type(e).__name__}: {e}",
                     fix="This is a bug in the agent. `journalctl -u sparkline-agent` has the details",
                 )
-            self._to(serve, "failed", error=problem)
-            self._serve = None  # nothing of it is left on the node
+            self._to(serve, "failed", error=problem)  # and it stays the node's serve until it is stopped
             return
         self._to(serve, "serving")
         await self._watch(serve)
@@ -719,12 +722,12 @@ class ServeRunner:
             return []
         containers = await self._ps()
         found = next(((c, st) for c in containers if (st := c.serve(self.node_id)) is not None), None)
-        if serve is not None and (found is None or found[1].serve_id != serve.state.serve_id):
-            if serve.state.status == "serving":
+        if found is None or (serve is not None and found[1].serve_id != serve.state.serve_id):
+            if serve is not None and serve.state.status == "serving":
                 self._to(serve, "failed", error=self._exited(None, []))
-            self._serve = serve = None
+            serve = None
         if found is None:
-            return containers
+            return containers  # a failed serve stays, so that its reason can be read until it is stopped
         c, state = found
         if serve is None:
             serve = self._serve = _Serve(state, [])
@@ -741,7 +744,7 @@ class ServeRunner:
         label = f"sparkline.serve={serve_id}" if serve_id else "sparkline.serve"
         argv = ["docker", "ps", "-a", "--filter", f"label={label}"]
         argv += ["--filter", f"label=sparkline.node={self.node_id}", "--format", _PS_FORMAT]
-        rc, lines = await self._exec(argv, timeout=30)
+        rc, lines = await self._exec(argv, timeout=10)
         if rc != 0:
             raise Failed(
                 Problem(

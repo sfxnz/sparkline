@@ -84,12 +84,15 @@ class FakeGitHub:
     def __init__(self) -> None:
         self.archives: dict[str, bytes] = {}
         self.redirects: dict[str, str] = {}
+        self.stalled = threading.Event()  # set: no request is answered until it is cleared
         self.requests: list[tuple[str, dict[str, str]]] = []
         github = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 github.requests.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
+                while github.stalled.is_set():
+                    time.sleep(0.02)
                 body = github.archives.get(self.path)
                 if self.path in github.redirects:
                     self.send_response(302)
@@ -252,6 +255,7 @@ def node(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Node]:
     n = Node(tmp_path, monkeypatch)
     n.github.publish(manifest(n.port))
     yield n
+    n.github.stalled.clear()
     n.github.server.shutdown()
     n.github.server.server_close()
 
@@ -322,6 +326,18 @@ def test_a_single_node_start_runs_the_planned_commands_and_reaches_serving(node:
         "Serving",
     ]
     assert node.containers() == [RUN_NAME]  # the agent went away, the model server stays
+
+
+def test_a_plan_is_never_a_serve_and_never_blocks_one(node: Node) -> None:
+    with node.agent() as c:
+        r = c.post("/api/v1/serve/plan", json=ask("preview"), headers=AUTH)
+        assert [s["kind"] for s in r.json()["steps"]] == ["pull", "download", "run", "ready"]
+        assert "sparkline.serve=preview" in r.json()["steps"][2]["argv"]
+        assert current(c) is None and node.containers() == []
+        node.serving(c)
+        assert c.post("/api/v1/serve/plan", json=ask("preview"), headers=AUTH).status_code == 200
+        assert current(c)["serve_id"] == "s1"
+    assert len(node.calls("pull")) == 1
 
 
 def test_a_worker_rank_serves_once_its_container_runs(node: Node) -> None:
@@ -446,7 +462,8 @@ def test_one_serve_per_node(node: Node) -> None:
 def test_a_start_is_refused_while_another_starts(node: Node) -> None:
     node.edit(lambda s: s.update(hang=["pull"]))
     with node.agent() as c:
-        assert c.post("/api/v1/serve", json=ask(), headers=AUTH).status_code == 202
+        r = c.post("/api/v1/serve", json=ask(), headers=AUTH)  # answered while the pull has yet to end
+        assert r.status_code == 202 and r.json()["phase"] == "Pulling image"
         problem = refused(c.post("/api/v1/serve", json=ask("s2"), headers=AUTH), 409)
         assert problem["cause"] == f"{OWNER}/{REPO} (serve s1) is starting"
 
@@ -510,6 +527,20 @@ def test_a_commit_github_does_not_have_is_refused(node: Node) -> None:
             and "HTTP 404" in problem["cause"]
         )
     assert not list((node.data / "serve" / "checkouts").iterdir())  # no half checkout stays
+
+
+def test_a_fetch_that_stalls_is_given_up_with_the_reason(node: Node, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(serve_mod, "FETCH_TIMEOUT_S", 0.3)
+    node.github.stalled.set()
+    with node.agent() as c:
+        began = time.monotonic()
+        for path in ("/api/v1/serve/plan", "/api/v1/serve"):
+            problem = refused(c.post(path, json=ask(), headers=AUTH), 502)
+            assert problem["message"] == f"n1 cannot fetch {OWNER}/{REPO} from GitHub"
+            assert problem["cause"].endswith(f"/{OWNER}/{REPO}/tar.gz/{SHA} did not arrive within 0 s")
+        assert time.monotonic() - began < 5 and current(c) is None
+        node.github.stalled.clear()
+        assert c.post("/api/v1/serve/plan", json=ask(), headers=AUTH).status_code == 200
 
 
 def test_a_redirect_is_not_followed(node: Node) -> None:
@@ -616,9 +647,25 @@ def test_a_failed_step_says_what_to_do_and_ends_the_start(
         failed = node.published("failed")
         assert failed["error"]["message"] == message and fix_names in failed["error"]["fix"]
         assert output in failed["error"]["cause"] and failed["log_tail"][-2:] == ["first line", output]
-        assert failed["finished_ts"] and current(c) is None
+        assert failed["finished_ts"] and node.containers() == []
+        assert current(c) == failed  # the reason can still be read after a missed stream message
         assert c.post("/api/v1/serve", json=ask("s2"), headers=AUTH).status_code == 202  # the node is free
+        assert current(c)["serve_id"] == "s2"
     assert node.containers() == []
+
+
+def test_a_failed_start_stays_the_nodes_serve_until_it_is_stopped(node: Node) -> None:
+    node.edit(lambda s: s.update(fail={"pull": ["manifest unknown"]}))
+    with node.agent() as c:
+        assert c.post("/api/v1/serve", json=ask(), headers=AUTH).status_code == 202
+        failed = node.published("failed")
+        for _ in range(2):
+            assert current(c) == failed
+        assert c.post("/api/v1/serve/s1/stop", headers=AUTH).status_code == 202
+        node.published("stopped")
+        assert current(c) is None
+        assert c.post("/api/v1/serve/s1/stop", headers=AUTH).json()["status"] == "stopped"
+    assert node.changes() == [["pull", IMAGE]]
 
 
 @pytest.mark.parametrize(
@@ -639,7 +686,7 @@ def test_a_container_that_exits_while_loading_fails_the_start_with_its_log(
         failed = node.published("failed")
         assert failed["error"]["message"] == message
         assert failed["error"]["cause"] == f"{status}: {logs[-1]}" and failed["log_tail"] == logs
-        assert current(c) is None
+        assert current(c) == failed
     assert node.containers() == [] and node.calls("rm") == [["rm", "-f", RUN_NAME]]
 
 
@@ -709,7 +756,10 @@ def test_a_serving_container_removed_by_hand_is_noticed(node: Node) -> None:
         node.edit(lambda s: s["containers"].clear())
         failed = node.published("failed")
         assert failed["error"]["message"] == "The model server's container is gone from n1"
-        assert current(c) is None
+        assert current(c) == failed
+        assert (
+            c.post("/api/v1/serve", json=ask("s2"), headers=AUTH).status_code == 202
+        )  # nothing is left of it
 
 
 # -----------------------------------------------------------------------------------------------------
