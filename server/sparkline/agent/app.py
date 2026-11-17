@@ -245,6 +245,17 @@ def create_app(
                     {"problem": {"message": "Invalid benchmark request", "cause": str(e), "fix": ""}},
                     status_code=422,
                 )
+            starting = serve.current if serve is not None else None
+            if starting is not None and starting.status == "starting":
+                # The two would compete for the node's memory. A recipe that already serves can be measured.
+                return problem(
+                    409,
+                    Problem(
+                        message=f"A recipe is starting on {starting.node_id}",
+                        cause=f"{starting.repo} is at {starting.phase}",
+                        fix="Run the benchmark when it serves, or stop it on the Recipes page",
+                    ),
+                )
             try:
                 return await bench.start(req)
             except Rejected as e:

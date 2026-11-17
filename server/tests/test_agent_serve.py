@@ -502,6 +502,21 @@ def test_a_leftover_serve_container_refuses_a_start_and_names_the_fix(node: Node
         node.serving(c)
 
 
+def test_a_benchmark_is_refused_while_a_recipe_starts_and_runs_once_it_serves(node: Node) -> None:
+    node.edit(lambda s: s.update(hang=["pull"]))
+    run = {"run_id": "r1", "bench_id": "cpu-throughput", "params": {"seconds_per_test": 1}}
+    with node.agent(bench_jobs={"cpu-throughput": fake("hang")}) as c:
+        assert c.post("/api/v1/serve", json=ask(), headers=AUTH).status_code == 202
+        problem = refused(c.post("/api/v1/bench/runs", json=run, headers=AUTH), 409)
+        assert problem["message"] == "A recipe is starting on n1"
+        c.post("/api/v1/serve/s1/stop", headers=AUTH)
+        node.published("stopped")
+        node.edit(lambda s: s.update(hang=[]))
+        node.serving(c, serve_id="s2")
+        assert c.post("/api/v1/bench/runs", json=run, headers=AUTH).status_code == 202
+        c.post("/api/v1/bench/runs/r1/cancel", headers=AUTH)
+
+
 def test_a_start_is_refused_while_a_benchmark_runs(node: Node) -> None:
     with node.agent(bench_jobs={"cpu-throughput": fake("hang")}) as c:
         run = {"run_id": "r1", "bench_id": "cpu-throughput", "params": {"seconds_per_test": 1}}
@@ -575,6 +590,35 @@ def test_an_archive_over_the_size_cap_is_refused(node: Node, monkeypatch: pytest
         problem = refused(c.post("/api/v1/serve/plan", json=ask(), headers=AUTH), 422)
         assert problem["message"] == f"The archive of {OWNER}/{REPO} is too large"
     assert not list((node.data / "serve" / "checkouts").iterdir())
+
+
+def test_an_archive_that_unpacks_over_the_size_cap_is_refused_and_nothing_is_kept(
+    node: Node, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    node.github.publish({"sparkline.toml": manifest(node.port), "zeros": "\0" * 2**20})
+    monkeypatch.setattr(serve_mod, "CHECKOUT_MAX_BYTES", 2**19)  # the archive itself is a few KiB
+    with node.agent() as c:
+        problem = refused(c.post("/api/v1/serve/plan", json=ask(), headers=AUTH), 422)
+        assert problem["cause"] == "the archive unpacks to more than 0 MiB"
+    assert not list((node.data / "serve" / "checkouts").iterdir())
+
+
+def test_a_checkout_nothing_used_for_a_day_is_removed_and_the_serves_own_is_kept(node: Node) -> None:
+    checkouts = node.data / "serve" / "checkouts"
+    old = time.time() - 2 * 86400
+    with node.agent() as c:
+        node.serving(c)
+        node.github.publish(manifest(node.port), sha="d" * 40)
+        assert (
+            c.post("/api/v1/serve/plan", json=ask("preview", sha="d" * 40), headers=AUTH).status_code == 200
+        )
+        for d in checkouts.iterdir():
+            os.utime(d, (old, old))
+        node.github.publish(manifest(node.port), sha="e" * 40)
+        assert (
+            c.post("/api/v1/serve/plan", json=ask("preview", sha="e" * 40), headers=AUTH).status_code == 200
+        )
+    assert sorted(d.name for d in checkouts.iterdir()) == sorted([f"{REPO}-{SHA}", f"{REPO}-{'e' * 40}"])
 
 
 @pytest.mark.parametrize(
@@ -840,7 +884,7 @@ def test_a_container_docker_cannot_remove_is_reported_not_called_stopped(node: N
 def test_a_restarted_agent_finds_its_serve_again_and_removes_nothing(node: Node) -> None:
     with node.agent() as c:
         before = node.serving(c)
-    with node.agent() as c:
+    with listening(node.port), node.agent() as c:
         found = current(c)
         assert found["status"] == "serving"
         for key in ("serve_id", "owner", "repo", "sha", "node_id", "rank", "port"):
@@ -856,6 +900,16 @@ def test_a_restarted_agent_finds_its_serve_again_and_removes_nothing(node: Node)
         assert c.post("/api/v1/serve/s1/stop", headers=AUTH).status_code == 202
         node.published("stopped")
     assert node.containers() == []
+
+
+def test_an_agent_that_died_while_the_model_loaded_waits_for_it_again(node: Node) -> None:
+    with node.agent() as c:
+        node.serving(c)
+    with node.agent() as c:  # nothing answers on the port: the model had not loaded when the agent went away
+        assert (current(c)["status"], current(c)["phase"]) == ("starting", "Loading model")
+        with listening(node.port):
+            node.published("serving")
+        assert node.calls("stop", "rm") == [] and node.containers() == [RUN_NAME]
 
 
 def test_an_agent_that_stops_during_a_start_leaves_no_half_started_serve(node: Node) -> None:

@@ -68,7 +68,9 @@ from .info import AGENT_VERSION
 log = logging.getLogger(__name__)
 
 GITHUB = "https://codeload.github.com"
-CHECKOUT_MAX_BYTES = 200 * 2**20  # of the downloaded archive
+CHECKOUT_MAX_BYTES = 200 * 2**20  # of the downloaded archive, and again of what it unpacks to
+CHECKOUT_MAX_FILES = 20_000
+CHECKOUT_KEEP_S = 86400.0  # an unused checkout is removed after a day
 FETCH_TIMEOUT_S = 15.0  # the console waits 30 s for a plan or a start, and a recipe repository is small
 LOG_TAIL = 50
 PUBLISH_MIN_S = 0.5
@@ -223,11 +225,26 @@ def _inside(checkout: Path, rel: str) -> Path:
 def _extract(tarball: Path, scratch: Path, dest: Path) -> None:
     """Unpack a GitHub archive, which holds one directory, and move that directory to ``dest``."""
     with tarfile.open(tarball) as tar:
+        members = tar.getmembers()
+        if len(members) > CHECKOUT_MAX_FILES:
+            raise ValueError(f"the archive holds more than {CHECKOUT_MAX_FILES} files")
+        if sum(m.size for m in members) > CHECKOUT_MAX_BYTES:
+            raise ValueError(f"the archive unpacks to more than {CHECKOUT_MAX_BYTES // 2**20} MiB")
         tar.extractall(scratch, filter="data")  # refuses absolute paths, "..", devices, links out of scratch
     tops = list(scratch.iterdir())
     if len(tops) != 1 or tops[0].is_symlink() or not tops[0].is_dir():
         raise ValueError("the archive does not hold exactly one directory")
     tops[0].rename(dest)
+
+
+def _prune(checkouts: Path, keep: set[str]) -> None:
+    """Remove the checkouts, and the leftovers of a fetch that never ended, that nothing used for a day.
+    ``keep`` names the ones a container on this node was started from: its mounted files are in there."""
+    cutoff = time.time() - CHECKOUT_KEEP_S
+    for d in checkouts.iterdir():
+        with contextlib.suppress(OSError):
+            if d.name not in keep and d.stat().st_mtime < cutoff:
+                shutil.rmtree(d, ignore_errors=True)
 
 
 class ServeRunner:
@@ -504,8 +521,12 @@ class ServeRunner:
         checkouts = self.root / "checkouts"
         dest = checkouts / f"{req.repo}-{req.sha}"
         if dest.is_dir():
+            os.utime(dest)  # in use: it outlives the checkouts that are not
             return dest
         checkouts.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(Failed):  # Docker did not answer: what is in use is unknown, remove nothing
+            held = {f"{m[2]}-{m[3]}" for c in await self._ps() if (m := _RECIPE.fullmatch(c.recipe))}
+            await asyncio.to_thread(_prune, checkouts, held | {dest.name})
         tmp = Path(tempfile.mkdtemp(dir=checkouts, prefix=".fetch-"))
         try:
             await self._download(req, tmp / "repo.tar.gz")
@@ -685,6 +706,23 @@ class ServeRunner:
                 )
             ) from None
 
+    async def _loading(self, st: NodeServeState) -> Ready | None:
+        """The wait a head container found running still needs: its API does not answer yet. None when it
+        answers, on a worker rank, and when the recipe's checkout is gone, so nothing says where to ask."""
+        if st.rank != 0:
+            return None
+        try:
+            with open(self.root / "checkouts" / f"{st.repo}-{st.sha}" / "sparkline.toml", "rb") as f:
+                m = parse_manifest(f.read(MAX_MANIFEST_BYTES + 1))
+        except (OSError, RecipeError):
+            return None
+        step = Ready(port=m.port, path=m.ready_path, timeout_s=m.start_timeout_min * 60)
+        with contextlib.suppress(httpx.HTTPError):
+            async with httpx.AsyncClient(trust_env=False, timeout=5) as http:
+                if (await http.get(f"http://127.0.0.1:{step.port}{step.path}")).status_code == 200:
+                    return None
+        return step
+
     async def _watch(self, serve: _Serve) -> None:
         """While it serves, notice its container exiting or going away."""
         while serve.state.status == "serving":
@@ -739,7 +777,11 @@ class ServeRunner:
         if serve is None:
             serve = self._serve = _Serve(state, [])
             if c.state == "running":
-                serve.task = asyncio.create_task(self._watch(serve))
+                loading = await self._loading(state)
+                if loading is not None:  # the agent went away while the model loaded: wait for it again
+                    serve.steps = [loading]
+                    state.status, state.phase = "starting", _phase("starting", loading, serve.steps)
+                serve.task = asyncio.create_task(self._drive(serve) if loading else self._watch(serve))
                 self._changed(serve, immediate=True)
         if serve.state.status == "serving" and c.state != "running":
             await self._tail(serve, c.name)
