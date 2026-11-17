@@ -355,8 +355,9 @@ class GitHubCatalog:
     # -- one recipe, at its head commit -----------------------------------------------------------
     async def head(self, recipe: Recipe) -> Head:
         repo = recipe.repo
+        # HEAD, not the branch name in the list: the list is cached, and the default branch can change.
         # per_page bounds the commit's file list, which nothing here reads.
-        path = f"/repos/{self.owner}/{repo}/commits/{recipe.default_branch}?per_page=1"
+        path = f"/repos/{self.owner}/{repo}/commits/HEAD?per_page=1"
         gone = Problem(
             message=f"GitHub no longer has {self.owner}/{repo} at {recipe.default_branch}",
             cause="The repository or its default branch was renamed or removed after the list was fetched",

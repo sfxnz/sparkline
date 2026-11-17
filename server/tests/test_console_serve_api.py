@@ -203,6 +203,8 @@ def test_preflight_shows_the_head_commit_the_node_and_the_commands_that_node_pla
         "facts": {"rank": 0, "nodes": 1, "head_ip": None, "node_ip": None, "iface": None, "hca": None},
     }
     assert not starts(env, "n1"), "a preflight starts nothing"
+    commits = [p for p in env["hub"].paths() if f"/{ONE}/commits/" in p]
+    assert commits and all("/commits/HEAD" in p for p in commits), "the default branch as it is now"
 
 
 def test_a_two_node_recipe_takes_the_pair_joined_by_an_interconnect_and_tells_each_its_facts(env):
