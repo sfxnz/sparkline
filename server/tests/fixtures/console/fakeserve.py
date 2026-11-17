@@ -31,6 +31,7 @@ def serve_defaults() -> dict[str, Any]:
         "start_s": 0.4,  # seconds from the start to "serving"
         "fail": False,  # fail at the end of the start instead
         "stop_s": 0.0,  # seconds of "stopping" before "stopped"
+        "stuck": False,  # Docker cannot remove the container: a stop ends "failed"
         "stream": True,  # push "serve" messages on the stream (else only GET reveals the state)
     }
 
@@ -138,6 +139,9 @@ def add_serve(app: FastAPI, token: str, node_id: str) -> None:
             st.update(status="stopping", phase="Stopping")
             app.state.serve_stopped_at = time.time() + app.state.serve["stop_s"]
         if st["status"] == "stopping" and time.time() >= app.state.serve_stopped_at:
-            st.update(status="stopped", phase="Stopped", finished_ts=time.time())
+            if app.state.serve["stuck"]:
+                st.update(status="failed", phase="Failed", error=PROBLEM, finished_ts=time.time())
+            else:
+                st.update(status="stopped", phase="Stopped", finished_ts=time.time())
             push()
         return JSONResponse(st, status_code=202)

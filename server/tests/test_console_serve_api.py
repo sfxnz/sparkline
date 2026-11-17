@@ -108,7 +108,7 @@ def env(tmp_path_factory, hub, fast_polls):
     console = ServerThread(app, CONSOLE).start()
     http = httpx.Client(base_url=f"http://127.0.0.1:{CONSOLE}", headers=BROWSER, timeout=15)
     wait_for(lambda: online(http), 10, "online")
-    yield {"apps": apps, "http": http, "hub": hub}
+    yield {"apps": apps, "http": http, "hub": hub, "console": app}
     http.close()
     console.stop()
     for t in threads:
@@ -262,8 +262,18 @@ def test_too_little_free_memory_blocks(env):
     assert check["problem"]["cause"] == "The recipe needs 64 GiB available on each node, and n1 has 30 GiB"
 
 
-def test_a_port_in_use_on_the_head_blocks(env):
+def test_a_one_node_recipe_goes_to_the_first_node_that_could_start_it_now(env):
     env["apps"]["n1"].state.serve["port_in_use"] = True
+    pre = preflight(env, ONE)
+    assert pre["ok"] is True and pre["assignments"] == {"n2": 0}
+    busy = {"serve_id": "0other", "owner": OWNER, "repo": "Other", "sha": "a" * 40, "node_id": "spark2"}
+    env["apps"]["n2"].state.serve_current = busy | {"rank": 0, "port": 8000, "status": "serving"}
+    assert preflight(env, ONE)["assignments"] == {"n3": 0}
+
+
+def test_a_port_in_use_on_the_head_blocks(env):
+    for a in env["apps"].values():
+        a.state.serve["port_in_use"] = True
     pre = preflight(env, ONE)
     [(key, check)] = failures(pre).items()
     assert key == ("port", "n1") and check["blocking"] and pre["ok"] is False
@@ -272,14 +282,16 @@ def test_a_port_in_use_on_the_head_blocks(env):
 
 def test_a_node_that_already_serves_or_runs_a_benchmark_blocks(env):
     other = {"serve_id": "0other", "owner": OWNER, "repo": "Other", "sha": "a" * 40, "node_id": "spark1"}
-    env["apps"]["n1"].state.serve_current = other | {"rank": 0, "port": 8000, "status": "serving"}
+    for a in env["apps"].values():
+        a.state.serve_current = other | {"rank": 0, "port": 8000, "status": "serving"}
     [(key, check)] = failures(preflight(env, ONE)).items()
     assert key == ("busy", "n1") and check["blocking"]
     assert check["problem"]["message"] == "n1 is already serving Other"
 
-    env["apps"]["n1"].state.serve_current = None
-    env["apps"]["n1"].state.bench["duration"] = 20.0
-    body = {"bench_id": "gpu-matmul", "nodes": ["n1"], "params": {}, "confirm": True}
+    for a in env["apps"].values():
+        a.state.serve_current = None
+        a.state.bench["duration"] = 20.0
+    body = {"bench_id": "gpu-matmul", "nodes": ["n1", "n2", "n3"], "params": {}, "confirm": True}
     run = env["http"].post("/api/v1/bench/runs", json=body).json()
     try:
         [(key, check)] = failures(preflight(env, ONE)).items()
@@ -375,6 +387,8 @@ def test_one_node_serve_starts_serves_and_stops(env):
     }
     assert serves(http)[0]["id"] == serve["id"]
 
+    for other in ("n2", "n3"):
+        env["apps"][other].state.serve["port_in_use"] = True
     second = start(env, ONE)
     assert second.status_code == 409 and second.json()["problem"]["message"].startswith(
         "n1 is already serving"
@@ -485,6 +499,36 @@ def test_a_node_that_fails_stops_every_rank_and_the_serve_fails_with_its_problem
     warned = [e for e in http.get("/api/v1/events?limit=5").json() if e["severity"] == "warning"]
     assert warned[0]["title"] == "Recipe failed: Two Sparks on n1, n2"
     assert PROBLEM["message"] in warned[0]["detail"]
+
+
+def test_a_node_that_does_not_answer_a_stop_does_not_hold_up_the_other(env, monkeypatch):
+    http, backend = env["http"], env["console"].state.serve.backend
+    serve = start(env, TWO).json()
+    until(http, serve["id"], "serving", 15)
+    reach, away = backend.stop, True
+
+    async def stop(node: str, serve_id: str):
+        if node == "n1" and away:
+            raise serve_mod.ServeError(
+                503, serve_mod.Problem(message="n1 is unreachable", cause="down", fix="wait")
+            )
+        return await reach(node, serve_id)
+
+    monkeypatch.setattr(backend, "stop", stop)
+    http.post(f"/api/v1/serves/{serve['id']}/stop")
+    wait_for(lambda: stops(env, "n2"), 10, "the worker to be asked")
+    assert next(s for s in serves(http) if s["id"] == serve["id"])["status"] == "stopping"
+    away = False
+    until(http, serve["id"], "stopped")
+
+
+def test_a_container_that_cannot_be_removed_ends_the_stop_with_the_nodes_problem(env):
+    http = env["http"]
+    serve = start(env, ONE).json()
+    until(http, serve["id"], "serving")
+    env["apps"]["n1"].state.serve["stuck"] = True
+    http.post(f"/api/v1/serves/{serve['id']}/stop")
+    assert until(http, serve["id"], "failed")["error"] == PROBLEM
 
 
 def test_a_refused_start_stops_what_was_started_and_fails_the_serve(env):

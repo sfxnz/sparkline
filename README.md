@@ -803,7 +803,7 @@ the weights. Two optional keys in `agent.toml` matter on most nodes:
 1. Open **Recipes**, or press `g` then `r`.
 2. Select **Serve** on a recipe.
 3. Read the dialog. It shows the commit that will run, which node gets which rank, the checks, and the exact
-   commands for each node.
+   commands for each node. Sparkline picks the first nodes that could start the recipe now.
 4. Select **Start serving**.
 
 The page shows each phase as it happens: the image, the weights, the container, and the wait for the model

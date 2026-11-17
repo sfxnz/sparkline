@@ -245,10 +245,24 @@ def _link(
     return None
 
 
+def _free(f: Facts, node: str) -> bool:
+    """Whether a usable node could start the recipe now: idle, the port free, enough memory."""
+    info, have = f.serve[node], f.available.get(node)
+    return (
+        isinstance(info, NodeServeInfo)
+        and node not in f.taken
+        and (info.current is None or info.current.status in TERMINAL)
+        and not info.port_in_use
+        and have is not None
+        and have >= f.manifest.min_available_gib * GIB
+    )
+
+
 def choose(f: Facts) -> tuple[list[str], dict[str, NodeFacts]]:
-    """The nodes that run the recipe, by rank, and each one's facts. Usable nodes in config order; rank 0 is
-    the head. Two nodes are the first pair joined by an interconnect, else the first two, without facts."""
-    usable = [n for n in f.cluster if unusable(f, n) is None]
+    """The nodes that run the recipe, by rank, and each one's facts. Usable nodes that could start it now
+    come first, then config order; rank 0 is the head. Two nodes are the first pair joined by an
+    interconnect, else the first two, without facts."""
+    usable = sorted((n for n in f.cluster if unusable(f, n) is None), key=lambda n: not _free(f, n))
     want = f.manifest.nodes
     if want == 1 or len(usable) < 2:
         chosen = usable[:1] if want == 1 else usable
@@ -810,25 +824,28 @@ class ServeManager:
         act.task = self._spawn(self._stop_all(act))
 
     async def _stop_all(self, act: _Active) -> None:
-        """Rank 0 first. Every node is asked, started or not: a start whose answer was lost may have run."""
+        """Rank 0 first. Every node is asked, started or not: a start whose answer was lost may have run.
+        A node that does not answer is asked again, and never holds up the others."""
         serve = act.serve
-        for node in sorted(serve.nodes, key=lambda n: serve.nodes[n].rank):
-            while True:
+        pending = sorted(serve.nodes, key=lambda n: serve.nodes[n].rank)
+        while pending:
+            for node in list(pending):
                 try:
                     st = await self.backend.stop(node, serve.id)
                 except ServeError as e:
                     if e.status == 503:  # unreachable is not stopped: the container outlives the connection
-                        await asyncio.sleep(POLL_S)
                         continue
                     self._node_failed(act, node, e.problem)
-                    break
+                    pending.remove(node)
+                    continue
                 if st is None:
                     st = serve.nodes[node].model_copy(
                         update={"status": "stopped", "finished_ts": time.time()}
                     )
                 self.on_node_state(node, st)
                 if st.status in TERMINAL:
-                    break
+                    pending.remove(node)
+            if pending:
                 await asyncio.sleep(STOP_POLL_S)
         self.active.pop(serve.id, None)
         if act.flush:

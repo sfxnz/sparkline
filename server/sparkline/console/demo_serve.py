@@ -91,7 +91,7 @@ RECIPES: dict[str, tuple[str, float, str | None]] = {
     "Demo-Titan-400B-NVFP4-dgx-spark": (
         "Invented for the demo: needs more free memory than a demo node has, so its checks block it.",
         9,
-        _manifest("Demo Titan 400B NVFP4", 1, 8030, 112, "Titan-400B-NVFP4"),
+        _manifest("Demo Titan 400B NVFP4", 1, 8030, 240, "Titan-400B-NVFP4"),
     ),
     "Demo-Draft-12B-dgx-spark": (
         "Invented for the demo: a recipe that has no sparkline.toml yet.",
