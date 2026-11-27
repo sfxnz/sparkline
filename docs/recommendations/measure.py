@@ -174,7 +174,11 @@ class Client:
                     msg = json.loads(line[5:])
                     usage = msg.get("usage") or usage
                     delta = (msg.get("choices") or [{}])[0].get("delta") or {}
-                    text = (delta.get("content") or "") + (delta.get("reasoning_content") or "")
+                    text = (
+                        (delta.get("content") or "")
+                        + (delta.get("reasoning_content") or "")
+                        + (delta.get("reasoning") or "")
+                    )
                     if text:
                         last = time.monotonic()
                         first = first or last
@@ -289,9 +293,9 @@ def main() -> int:
     try:
         for i in range(a.arms):
             state = a.found if i % 2 == 0 else other
-            t0 = start + i * a.arm_s
-            end = t0 + a.arm_s
             switch(state)
+            t0 = time.time()
+            end = t0 + a.arm_s
             print(f"arm {i + 1}/{a.arms}: {a.setting} {state}", flush=True)
             arm = {"arm": i + 1, "state": state, "t0": t0, "t1": end}
             if drive:
