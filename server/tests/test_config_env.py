@@ -175,6 +175,9 @@ def test_agent_cli_precedence(tmp_path, monkeypatch, no_server):
         def start(self):
             captured["started"] = True
 
+        def start(self):
+            captured["started"] = True
+
         def close(self):
             captured["closed"] = True
 

@@ -20,6 +20,7 @@ export const paths = {
   alerts: '/alerts',
   benchmarks: '/benchmarks',
   recommendations: '/recommendations',
+  fit: '/fit',
   settings: '/settings',
   wall: '/wall',
   login: '/login',
@@ -30,6 +31,7 @@ export const paths = {
 export const Benchmarks = lazy(() => import('../views/Benchmarks'));
 export const Recommendations = lazy(() => import('../views/Recommendations'));
 export const Alerts = lazy(() => import('../views/Alerts'));
+export const Fit = lazy(() => import('../views/Fit'));
 export const Settings = lazy(() => import('../views/Settings'));
 export const Wall = lazy(() => import('../views/Wall'));
 export const Login = lazy(() => import('./Login').then((m) => ({ default: m.Login })));
@@ -42,6 +44,7 @@ export function pageTitle(location: string): string {
   if (location.startsWith('/alerts')) return 'Alerts';
   if (location.startsWith('/benchmarks')) return 'Benchmarks';
   if (location.startsWith('/recommendations')) return 'Recommendations';
+  if (location.startsWith('/fit')) return 'Will it fit?';
   if (location.startsWith('/settings')) return 'Settings';
   return 'Sparkline';
 }
