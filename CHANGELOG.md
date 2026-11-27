@@ -30,7 +30,7 @@ version. [docs/RELEASING.md](docs/RELEASING.md) says how to cut a release.
   nothing about tries and has no **Retry**: the one in the toolbar reconnects. The node's first reading
   arrives on the card in place.
 - **Getting started.** The overview of a new install carries a short guide: connect your nodes, get told
-  when something breaks, model servers, Prometheus and benchmarks. Each row opens the real page and shows
+  when something breaks, model servers, Prometheus, benchmarks and Will it fit?. Each row opens the real page and shows
   what the cluster already has. A row is ticked once you have opened it, or when the cluster already has
   the thing. "Connect your nodes" is ticked when every node has answered. Once you open a row the guide
   becomes one line, and **Dismiss** puts it away for every browser, because the console remembers it and not

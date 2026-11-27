@@ -71,6 +71,7 @@ describe('a row is done when the person has opened it or the cluster’s own sta
     const shown = ctx({ servers: [{ node: 'spark1', name: 'm' }], notifyChannels: 1, benchRuns: 1 });
     for (const id of ['connect-nodes', 'notifications', 'model-servers', 'benchmarks']) expect(row(id, shown).done, id).toBe(true);
     expect(row('prometheus', shown).done).toBe(false);
+    expect(row('fit', shown).done).toBe(false);
   });
 
   it('connect-nodes: done when every node has reported; until then it says who is missing and links to their fix', () => {
@@ -109,6 +110,11 @@ describe('a row is done when the person has opened it or the cluster’s own sta
     expect(row('benchmarks', ctx()).done).toBe(false);
     expect(row('benchmarks', ctx({ benchRuns: 1 })).done).toBe(true);
     expect(row('benchmarks', ctx({ seen: new Set(['benchmarks']) })).done).toBe(true);
+  });
+
+  it('fit: nothing to derive, so done once opened', () => {
+    expect(row('fit', ctx())).toMatchObject({ done: false, to: '/fit' });
+    expect(row('fit', ctx({ seen: new Set(['fit']) })).done).toBe(true);
   });
 
   it('counts what is done and names the next row, which moves on as rows are opened', () => {

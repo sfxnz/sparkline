@@ -6,7 +6,7 @@
 // One rule says what is done, for every row: the person has opened it, or the cluster's own state shows it (a
 // channel exists, a server was found, a run exists). So a row never stays unticked after the person has been to its
 // page, and it is ticked on arrival where the cluster already has the thing. The one exception is marked `stateOnly`.
-import { Bell, ChartLine, Gauge, Layers, Server, type LucideIcon } from 'lucide-react';
+import { Bell, ChartLine, Gauge, Layers, Scale, Server, type LucideIcon } from 'lucide-react';
 import { paths } from '../../app/routes';
 import { isNewNode, needsSetup } from '../../lib/onboarding';
 import type { NodeState } from '../../lib/types';
@@ -124,6 +124,14 @@ export const GUIDE_ITEMS: readonly GuideItem[] = [
     done: ({ benchRuns }) => (benchRuns ?? 0) > 0,
     blurb: 'Measure tokens per second on a node and compare runs side by side.',
     to: () => paths.benchmarks,
+  },
+  {
+    id: 'fit',
+    group: 'try',
+    title: 'Will it fit?',
+    icon: Scale,
+    blurb: 'Check whether a model fits each node’s free memory before you download it.',
+    to: () => paths.fit,
   },
 ];
 
