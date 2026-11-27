@@ -122,9 +122,9 @@ for (const scheme of ['light', 'dark'] as const) {
     await page.goto('/');
     const nav = page.getByRole('navigation', { name: 'Main' });
     await expect(nav.getByRole('link', { name: /^spark1/ })).toBeVisible();
-    // The sidebar lists Recipes straight after Benchmarks.
+    // The sidebar lists Recipes straight after Will it fit?.
     const links = await nav.getByRole('link').allTextContents();
-    expect(links.indexOf('Recipes')).toBe(links.indexOf('Benchmarks') + 1);
+    expect(links.indexOf('Recipes')).toBe(links.indexOf('Will it fit?') + 1);
     await nav.getByRole('link', { name: 'Recipes' }).click();
     await expect(page).toHaveTitle('Recipes · Sparkline');
     await expect(page.getByRole('heading', { level: 1, name: 'Recipes' })).toBeVisible();
