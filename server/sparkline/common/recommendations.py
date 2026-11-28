@@ -9,7 +9,7 @@ attributed. Sources are pages that were opened and read in full.
 
 from __future__ import annotations
 
-from .schema import Recommendation, RecSource
+from .schema import RecMeasurement, RecMetric, Recommendation, RecSource
 
 GPU_CLOCK_CAP_MHZ = 2200
 CPU_PCORE_CAP_MHZ = 3000
@@ -102,7 +102,25 @@ CATALOG: list[Recommendation] = [
                 title="NVIDIA forum: maxeffort's power readings with and without a cap", url=FAN_THREAD
             ),
         ],
-        measurement=None,
+        measurement=RecMeasurement(
+            date="2026-11-27",
+            machine="NVIDIA DGX Spark (GB10), kernel 7.0.0-1019-nvidia, driver 580.178.04",
+            method=(
+                "Four alternating 8-minute arms (capped 2200 MHz, uncapped, capped, uncapped) serving "
+                "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4 on vLLM (6 single-stream decode reps, "
+                "6,035-token cold prefill, 4-stream soak; tail means over the last 120 s; 0 failed requests)."
+            ),
+            results=[
+                RecMetric(label="Hottest thermal zone (tail mean)", before=78.7, after=70.1, unit="°C"),
+                RecMetric(label="GPU temperature (tail mean)", before=69.3, after=59.5, unit="°C"),
+                RecMetric(label="GPU power (tail mean)", before=44.9, after=27.1, unit="W"),
+                RecMetric(label="Peak GPU SM clock", before=2509.0, after=2184.0, unit="MHz"),
+                RecMetric(label="Single-stream decode", before=108.9, after=109.3, unit="tok/s"),
+                RecMetric(label="Cold prefill (6,035 tokens)", before=6167.0, after=5808.0, unit="tok/s"),
+                RecMetric(label="4-stream soak decode", before=213.3, after=212.8, unit="tok/s"),
+            ],
+            doc="docs/recommendations/gpu-clock-cap.md",
+        ),
         apply=[
             f"sudo nvidia-smi -lgc 0,{GPU_CLOCK_CAP_MHZ}",
             *boot_unit(
@@ -163,7 +181,27 @@ CATALOG: list[Recommendation] = [
                 url=STABILITY_THREAD,
             ),
         ],
-        measurement=None,
+        measurement=RecMeasurement(
+            date="2026-11-28",
+            machine=(
+                "NVIDIA DGX Spark (GB10), kernel 7.0.0-1019-nvidia, "
+                "driver 580.178.04 (GPU capped at 2200 MHz)"
+            ),
+            method=(
+                "Four alternating 8-minute arms (uncapped 3900 MHz, capped 3000 MHz, uncapped, capped) "
+                "serving nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4 on vLLM (6 single-stream decode "
+                "reps, 6,035-token cold prefill, 4-stream soak; tail means over the last 120 s; 0 failed "
+                "requests)."
+            ),
+            results=[
+                RecMetric(label="Hottest thermal zone (tail mean)", before=73.5, after=65.2, unit="°C"),
+                RecMetric(label="Peak P-core frequency", before=3900.0, after=3000.0, unit="MHz"),
+                RecMetric(label="Single-stream decode", before=108.1, after=109.1, unit="tok/s"),
+                RecMetric(label="Cold prefill (6,035 tokens)", before=5846.0, after=5815.0, unit="tok/s"),
+                RecMetric(label="4-stream soak decode", before=213.2, after=213.0, unit="tok/s"),
+            ],
+            doc="docs/recommendations/cpu-pcore-cap.md",
+        ),
         apply=[
             f"sudo cpupower -c 5-9,15-19 frequency-set -u {CPU_PCORE_CAP_MHZ}MHz",
             *boot_unit(
@@ -225,7 +263,19 @@ CATALOG: list[Recommendation] = [
             ),
             OPTIMIZE_THREAD,
         ],
-        measurement=None,
+        measurement=RecMeasurement(
+            date="2026-11-28",
+            machine="NVIDIA DGX Spark (GB10), kernel 7.0.0-1019-nvidia, driver 580.178.04",
+            method=(
+                "Four alternating 2-minute idle arms (gdm stopped, gdm login screen running, gdm stopped, "
+                "gdm login screen running; no signed-in desktop session)."
+            ),
+            results=[
+                RecMetric(label="Desktop cgroup memory", before=253.5, after=0.0, unit="MB"),
+                RecMetric(label="Available memory (tail mean)", before=114.95, after=115.15, unit="GiB"),
+            ],
+            doc="docs/recommendations/headless-boot.md",
+        ),
         apply=["sudo systemctl set-default multi-user.target"],
         undo=["sudo systemctl set-default graphical.target"],
         one_click=True,

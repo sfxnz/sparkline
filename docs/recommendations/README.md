@@ -15,14 +15,15 @@ The tab shows the before and after numbers of a measured entry and links to that
 other entry as "Not measured by Sparkline yet". A test fails when an entry has a measurement and no evidence
 file.
 
-In 0.3.0 no entry is measured. All four are community claims with their sources.
+Three of the four 0.3.0 entries have been measured on a real DGX Spark (`gpu-clock-cap`, `cpu-pcore-cap`, and
+`headless-boot`). Display Reserved Memory remains unmeasured because changing it requires a firmware reboot.
 
-| Entry | State |
-|---|---|
-| `gpu-clock-cap` | Not measured |
-| `cpu-pcore-cap` | Not measured |
-| `headless-boot` | Not measured |
-| `display-reserved-memory` | Not measured. A measurement needs a reboot |
+| Entry | State | Evidence |
+|---|---|---|
+| `gpu-clock-cap` | Measured (2026-11-27) | [`gpu-clock-cap.md`](gpu-clock-cap.md) |
+| `cpu-pcore-cap` | Measured (2026-11-28) | [`cpu-pcore-cap.md`](cpu-pcore-cap.md) |
+| `headless-boot` | Measured (2026-11-28, idle GDM login screen) | [`headless-boot.md`](headless-boot.md) |
+| `display-reserved-memory` | Not measured. A measurement needs a reboot | — |
 
 ## Measure a recommendation
 

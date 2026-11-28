@@ -8,6 +8,7 @@ interface Rec {
   id: string;
   title: string;
   one_click: boolean;
+  verified: boolean;
   apply: string[];
 }
 interface View {
@@ -52,7 +53,7 @@ test('apply a recommendation on one node, see it applied, and undo it', async ({
   const card = page.getByRole('region', { name: rec.title, exact: true });
   const row = card.getByRole('list', { name: `${rec.title}: your nodes` }).getByRole('listitem').filter({ hasText: node });
   await expect(row.getByText('Recommended', { exact: true })).toBeVisible();
-  await expect(card.getByText('Not measured by Sparkline yet: community claim')).toBeVisible();
+  await expect(card.getByText(rec.verified ? 'Measured on a DGX Spark' : 'Not measured by Sparkline yet: community claim')).toBeVisible();
 
   await row.getByRole('button', { name: `Apply ${rec.title} on ${node}` }).click();
   const confirm = page.getByRole('dialog', { name: `Apply “${rec.title}” on ${node}?` });

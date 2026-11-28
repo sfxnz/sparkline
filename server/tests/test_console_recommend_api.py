@@ -92,7 +92,8 @@ def test_the_view_holds_the_catalog_and_each_nodes_answer_or_why_it_has_none(env
     assert r.status_code == 200, r.text
     view = RecommendationsView.model_validate(r.json())
     assert view.catalog == CATALOG
-    assert [c["verified"] for c in r.json()["catalog"]] == [False] * len(CATALOG)
+    assert [c["verified"] for c in r.json()["catalog"]] == [rec.measurement is not None for rec in CATALOG]
+    assert [c["verified"] for c in r.json()["catalog"]] == [True, True, True, False]
     assert list(view.nodes) == ["n1", "old", "ghost"]
     n1 = view.nodes["n1"]
     assert n1 is not None and n1.one_click is None

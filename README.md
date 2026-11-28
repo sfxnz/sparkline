@@ -943,8 +943,9 @@ four.
 | Set Display Reserved Memory to Auto | A firmware setting, then a reboot | No. The page shows the exact steps | Yes |
 
 Each setting shows its sources, the benefit and the cost that owners report, how to undo it, and what could
-go wrong. **No setting in 0.3.0 has been measured by Sparkline.** The page says so on every card, and shows
-the numbers only as owners' reports.
+go wrong. The three one-click settings carry Sparkline's measurements on a real DGX Spark alongside their
+evidence files; Display Reserved Memory remains an unmeasured community claim because measuring it requires
+a firmware reboot.
 [docs/recommendations/README.md](docs/recommendations/README.md) says what counts as a measurement and how to
 make one.
 

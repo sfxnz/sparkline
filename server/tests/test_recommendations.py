@@ -55,7 +55,7 @@ def test_a_measured_entry_has_its_evidence_file():
 
 
 def test_verified_is_derived_from_the_measurement_and_cannot_be_typed():
-    claim = CATALOG[0]
+    claim = next(r for r in CATALOG if r.measurement is None)
     assert claim.measurement is None and claim.model_dump()["verified"] is False
     typed = Recommendation.model_validate({**claim.model_dump(), "verified": True})
     assert typed.verified is False
