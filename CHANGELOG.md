@@ -9,6 +9,16 @@ version. [docs/RELEASING.md](docs/RELEASING.md) says how to cut a release.
 
 ### Added
 
+- **Recommendations.** A new page lists four settings that DGX Spark owners recommend (a GPU clock cap, a
+  performance-core cap, booting without the desktop, and the firmware's Display Reserved Memory), each with
+  its sources, cost, undo and risks. Every node's agent reports whether each setting is applied, through
+  `GET /api/v1/recommendations`. The three one-click settings include real DGX Spark measurements with
+  evidence files in `docs/recommendations/`; Display Reserved Memory remains an unmeasured community claim
+  because measuring it requires a firmware reboot. See [Recommendations](README.md#recommendations).
+- **One-click settings, on nodes that opt in.** `install.sh agent --enable-tune` installs a root helper that
+  can apply and undo three of those settings from a fixed list, and applies them again at boot. The agent
+  stays unprivileged. `POST /api/v1/recommendations/{id}/apply` and `/undo` on the console need
+  `confirm: true`. See [Security model](README.md#security-model).
 - **One Spark is two commands.** `sudo ./install.sh console` with no `--nodes` shows the agent installed on
   the same host. It reads the node id, the address and the agent token from that agent's config, so there
   is nothing to edit.
