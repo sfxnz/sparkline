@@ -7,7 +7,7 @@ import { ConfirmDialog } from '../../design/components/Dialog';
 import { Panel } from '../../design/components/Panel';
 import { ProblemState } from '../../design/components/ProblemState';
 import { StatusPill } from '../../design/components/StatusPill';
-import { useCopy } from '../../design/useCopy';
+import { useCopy } from '../../design/copy';
 import { useNow } from '../../design/useNow';
 import { problemOf, recipesApi } from '../../lib/api';
 import { formatAgo } from '../../lib/format';

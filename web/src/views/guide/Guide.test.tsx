@@ -82,6 +82,8 @@ describe('the guide follows the console', () => {
     expect(within(p).getByText('Connect your nodes').closest('.guide-tile')).toHaveTextContent(/Connect your nodes\s*\(done\)/);
     expect(within(p).queryByRole('link', { name: /Connect your nodes/ })).toBeNull();
     expect(within(p).getByRole('link', { name: /^Will it fit\?/ })).toHaveAttribute('href', '/fit');
+    expect(within(p).getByRole('link', { name: /^Recommendations/ })).toHaveAttribute('href', '/recommendations');
+    expect(within(p).getByRole('link', { name: /^Recipes/ })).toHaveAttribute('href', '/recipes');
     expect(within(p).getAllByRole('link')).toHaveLength(ROWS - 1);
     expect(within(p).getByRole('img', { name: `1 of ${ROWS} done` })).toBeInTheDocument();
     await waitFor(() => { expect(fetch).toHaveBeenCalledWith('/api/v1/notify/channels', expect.anything()); });

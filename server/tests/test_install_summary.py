@@ -162,7 +162,12 @@ def test_an_agent_where_a_console_is_installed_ends_without_the_console_command(
 
 def test_no_next_steps_leaves_only_the_facts(host: Host) -> None:
     lines = ending(host.install("agent", *AGENT, "--no-next-steps"))
-    assert [line.split(":")[0] for line in lines] == ["    Listening on", "    Benchmarks"]
+    assert [line.split(":")[0] for line in lines] == [
+        "    Listening on",
+        "    Benchmarks",
+        "    Settings",
+        "    Serving",
+    ]
 
 
 def test_on_a_terminal_the_console_ends_with_a_sign_in_link(host: Host) -> None:
@@ -238,7 +243,11 @@ def test_a_rerun_on_an_existing_install_stays_short(host: Host) -> None:
     host.install("console", *CONSOLE)
     assert ending(host.install_on_a_terminal("agent")) == [
         "    Listening on:  http://127.0.0.1:9829",
-        "    Benchmarks:    off (monitor-only). Re-run with --enable-benchmarks to allow them.",
+        "    Benchmarks:    off (monitor-only). Re-run with the same flags plus "
+        "--enable-benchmarks to allow them.",
+        "    Settings:     commands only. Re-run with the same flags plus "
+        "--enable-tune to apply recommendations from the console.",
+        "    Serving:      off. Re-run with --enable-serving to let the console serve recipes here.",
     ]
     rerun = host.install_on_a_terminal("console")
     assert ending(rerun) == [

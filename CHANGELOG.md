@@ -7,11 +7,24 @@ version. [docs/RELEASING.md](docs/RELEASING.md) says how to cut a release.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-28
+
 ### Upgrading
 
-Serving recipes is off on every node until you reinstall its agent with `--enable-serving`. The console asks
-GitHub for the recipe list when someone opens the Recipes page. Set `recipes = false` in `console.toml` to
-turn the page and those requests off.
+Run `sudo sparkline update` on the console host. It updates the console first and then every node, keeping each
+node's `--enable-benchmarks`, `--enable-tune` and `--enable-serving` choices. No config edit is required.
+
+- **One-click settings** (`--enable-tune`) and **serving recipes** (`--enable-serving`) stay off on every node
+  until you reinstall that node's agent with the flag (keeping `--enable-benchmarks` if the node runs
+  benchmarks).
+- **The Recipes page** asks GitHub (`recipe_owner`, default `sfxnz`) for its recipe list when someone opens
+  the page, and reads `sparkline.toml` and the head commit on preflight or start. Set `recipes = false` in
+  `console.toml` to turn the page and those requests off.
+- **Getting started** appears only on new installs (`onboarding.started` is unset on existing consoles).
+
+To go back to 0.2.0, remove `recipes` and `recipe_owner` from `console.toml`, and `serve`, `serve_owners`,
+`serve_hf_cache` and `hf_token` from `agent.toml` (0.2.0 refuses unknown config keys), and re-run
+`install.sh agent` without `--enable-tune` or `--enable-serving` before downgrading if you enabled them.
 
 ### Added
 
@@ -57,7 +70,7 @@ turn the page and those requests off.
   nothing about tries and has no **Retry**: the one in the toolbar reconnects. The node's first reading
   arrives on the card in place.
 - **Getting started.** The overview of a new install carries a short guide: connect your nodes, get told
-  when something breaks, model servers, Prometheus, benchmarks and Will it fit?. Each row opens the real page and shows
+  when something breaks, model servers, Prometheus, benchmarks, Will it fit?, Recommendations and Recipes. Each row opens the real page and shows
   what the cluster already has. A row is ticked once you have opened it, or when the cluster already has
   the thing. "Connect your nodes" is ticked when every node has answered. Once you open a row the guide
   becomes one line, and **Dismiss** puts it away for every browser, because the console remembers it and not
@@ -369,7 +382,8 @@ gives the upgrade commands.
 - The web tests' copy of undici, which jsdom pulls in, moves from 8.11.2 to 8.12.3 and gets the security fixes
   of undici 8.12.2. The built web app does not include undici (#73).
 
-[Unreleased]: https://github.com/sfxnz/sparkline/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/sfxnz/sparkline/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/sfxnz/sparkline/releases/tag/v0.3.0
 [0.2.0]: https://github.com/sfxnz/sparkline/releases/tag/v0.2.0
 [0.1.2]: https://github.com/sfxnz/sparkline/releases/tag/v0.1.2
 [0.1.1]: https://github.com/sfxnz/sparkline/releases/tag/v0.1.1

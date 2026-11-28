@@ -72,6 +72,8 @@ describe('a row is done when the person has opened it or the cluster’s own sta
     for (const id of ['connect-nodes', 'notifications', 'model-servers', 'benchmarks']) expect(row(id, shown).done, id).toBe(true);
     expect(row('prometheus', shown).done).toBe(false);
     expect(row('fit', shown).done).toBe(false);
+    expect(row('recommendations', shown).done).toBe(false);
+    expect(row('recipes', shown).done).toBe(false);
   });
 
   it('connect-nodes: done when every node has reported; until then it says who is missing and links to their fix', () => {
@@ -115,6 +117,16 @@ describe('a row is done when the person has opened it or the cluster’s own sta
   it('fit: nothing to derive, so done once opened', () => {
     expect(row('fit', ctx())).toMatchObject({ done: false, to: '/fit' });
     expect(row('fit', ctx({ seen: new Set(['fit']) })).done).toBe(true);
+  });
+
+  it('recommendations: nothing to derive, so done once opened', () => {
+    expect(row('recommendations', ctx())).toMatchObject({ done: false, to: '/recommendations' });
+    expect(row('recommendations', ctx({ seen: new Set(['recommendations']) })).done).toBe(true);
+  });
+
+  it('recipes: nothing to derive, so done once opened', () => {
+    expect(row('recipes', ctx())).toMatchObject({ done: false, to: '/recipes' });
+    expect(row('recipes', ctx({ seen: new Set(['recipes']) })).done).toBe(true);
   });
 
   it('counts what is done and names the next row, which moves on as rows are opened', () => {

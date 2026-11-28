@@ -9,7 +9,7 @@ import { InlineCode } from '../../design/components/InlineCode';
 import { ProblemState } from '../../design/components/ProblemState';
 import { Skeleton } from '../../design/components/Skeleton';
 import { StatusPill, type Status } from '../../design/components/StatusPill';
-import { useCopy } from '../../design/useCopy';
+import { useCopy } from '../../design/copy';
 import { ApiError, problemOf, recipesApi } from '../../lib/api';
 import type { Check, PlannedStep, Preflight, Problem, Recipe, Serve } from '../../lib/types';
 import { useServes } from '../../store/serve';

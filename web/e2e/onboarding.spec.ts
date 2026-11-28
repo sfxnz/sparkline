@@ -263,6 +263,8 @@ test('a guide that finished itself comes back from Settings and from Search, and
   await everyRowTicked(page);
   await expect(guidePanel(page).getByRole('link', { name: /^Prometheus export/ })).toHaveAttribute('href', '/settings#prometheus');
   await expect(guidePanel(page).getByRole('link', { name: /^Will it fit\?/ })).toHaveAttribute('href', '/fit');
+  await expect(guidePanel(page).getByRole('link', { name: /^Recommendations/ })).toHaveAttribute('href', '/recommendations');
+  await expect(guidePanel(page).getByRole('link', { name: /^Recipes/ })).toHaveAttribute('href', '/recipes');
   // Another browser on the same console, which never asked for it, shows it in full too, and neither puts it away.
   const other = await browser.newContext();
   const second = await other.newPage();
