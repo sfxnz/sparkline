@@ -1,4 +1,4 @@
-import { Bell, Compass, Gauge, LayoutGrid, Lightbulb, Monitor, PanelLeftClose, PanelLeftOpen, Scale, Search, Server, Settings as SettingsIcon, type LucideIcon } from 'lucide-react';
+import { Bell, BookOpen, Compass, Gauge, LayoutGrid, Lightbulb, Monitor, PanelLeftClose, PanelLeftOpen, Scale, Search, Server, Settings as SettingsIcon, type LucideIcon } from 'lucide-react';
 import { m } from 'motion/react';
 import { Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, Route, Switch, useLocation } from 'wouter';
@@ -23,7 +23,7 @@ import Overview from '../views/Overview';
 import { ChartPanelSkeleton } from '../views/placeholders';
 import { ConnectionIndicator } from './ConnectionIndicator';
 import { ConnectionProblem } from './ConnectionProblem';
-import { Alerts, Benchmarks, Fit, Recommendations, Settings, pageTitle, paths } from './routes';
+import { Alerts, Benchmarks, Fit, Recipes, Recommendations, Settings, pageTitle, paths } from './routes';
 import './Shell.css';
 
 const RANGES: readonly Segment<TimeRange>[] = [
@@ -72,6 +72,7 @@ export function Shell() {
                     <Route path="/benchmarks/compare" component={Benchmarks} />
                     <Route path="/recommendations" component={Recommendations} />
                     <Route path="/fit" component={Fit} />
+                    <Route path="/recipes" component={Recipes} />
                     <Route path="/settings" component={Settings} />
                     <Route>
                       <EmptyState icon={Compass} title="Nothing here" action={<Link href="/" className="btn btn--secondary btn--md">Go to Overview</Link>}>
@@ -216,6 +217,7 @@ function Sidebar({ collapsed, canExpand, location }: { collapsed: boolean; canEx
               <NavItem href="/benchmarks" icon={Gauge} label="Benchmarks" active={location.startsWith('/benchmarks')} collapsed={collapsed} />
               <NavItem href="/recommendations" icon={Lightbulb} label="Recommendations" active={location.startsWith('/recommendations')} collapsed={collapsed} />
               <NavItem href="/fit" icon={Scale} label="Will it fit?" active={location.startsWith('/fit')} collapsed={collapsed} />
+              <NavItem href="/recipes" icon={BookOpen} label="Recipes" active={location.startsWith('/recipes')} collapsed={collapsed} />
               <NavItem href="/settings" icon={SettingsIcon} label="Settings" active={location.startsWith('/settings')} collapsed={collapsed} />
             </ul>
           </div>

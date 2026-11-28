@@ -157,6 +157,11 @@ class BenchWindow:
     gpu: int = 0
 
 
+def served(servers: list[ModelServerSample], t: float) -> list[ModelServerSample]:
+    """The model servers of the demo's serves (demo_serve) that were up at t."""
+    return [s.model_copy(update={"scraped_ts": t}) for s in servers if (s.started_ts or 0.0) <= t]
+
+
 def bench_load(windows: list[BenchWindow], t: float, gpu: int) -> tuple[float, float]:
     """(load, heat) of the demo benchmarks on GPU `gpu` at t: load is immediate, heat ramps up over ~45 s."""
     load = heat = 0.0
@@ -179,6 +184,7 @@ class DemoNode(Protocol):
     info: NodeInfo
     bench_windows: list[BenchWindow]
     disk_windows: list[list[float]]
+    serving: list[ModelServerSample]
 
     def link_state(self, t: float) -> str: ...
 
@@ -206,6 +212,7 @@ class DemoModel:
         self.bench_windows: list[BenchWindow] = []
         # Demo storage benchmark disk load [start, end, read B/s, write B/s], added to the NVMe telemetry.
         self.disk_windows: list[list[float]] = []
+        self.serving: list[ModelServerSample] = []  # the model servers of recipes served in the demo
 
     # -- scenario ------------------------------------------------------------------------------------
     calm_s = 0.0  # the script holds still for this many scenario seconds after t0 (--demo-first-run)
@@ -504,7 +511,7 @@ class DemoModel:
             temps=temps,
             procs=self._procs(t, gpu_mem, util, b) if procs else None,
             errors=errors,
-            llm=self._llm(t, b, active, gpu_mem),
+            llm=self._llm(t, b, active, gpu_mem) + served(self.serving, t),
         )
 
     def _llm(self, t: float, b: float, active: float, gpu_mem: int) -> list[ModelServerSample]:

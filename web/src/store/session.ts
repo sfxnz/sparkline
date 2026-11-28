@@ -11,6 +11,7 @@ import { useConnection } from './connection';
 import { MAX_EVENTS, mergeEvents, useEvents } from './events';
 import { historyCache, seedLive } from './history';
 import { liveStore } from './live';
+import { useServes } from './serve';
 
 /** What /auth/me last said about this console. `firstRun`: nobody has signed in to it yet. */
 export const useAuthInfo = create<{ firstRun: boolean }>()(() => ({ firstRun: false }));
@@ -52,6 +53,9 @@ export function dispatch(msg: WsMessage): void {
       break;
     case 'bench':
       useBench.getState().upsert(msg.run);
+      break;
+    case 'serve':
+      useServes.getState().upsert([msg.serve]);
       break;
     case 'settings':
       useCluster.getState().setSettings(msg.settings);

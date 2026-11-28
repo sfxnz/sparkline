@@ -1,4 +1,4 @@
-import { Activity, Bell, Blend, Compass, CornerDownLeft, Gauge, Keyboard, LayoutGrid, Lightbulb, Monitor, PanelLeft, Scale, Search, Server, Settings, SunMoon, type LucideIcon } from 'lucide-react';
+import { Activity, Bell, Blend, BookOpen, Compass, CornerDownLeft, Gauge, Keyboard, LayoutGrid, Lightbulb, Monitor, PanelLeft, Scale, Search, Server, Settings, SunMoon, type LucideIcon } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
 import { useLocation } from 'wouter';
 import { Dialog } from '../design/components/Dialog';
@@ -86,6 +86,7 @@ function useCommands(close: () => void, query: string): Command[] {
       { id: 'go-benchmarks', group: 'Go to', label: 'Benchmarks', keywords: 'bench runs results', icon: Gauge, hint: 'G B', run: go(paths.benchmarks) },
       { id: 'go-recommendations', group: 'Go to', label: 'Recommendations', keywords: 'community settings tune cooler quieter memory', icon: Lightbulb, run: go(paths.recommendations) },
       { id: 'go-fit', group: 'Go to', label: 'Will it fit?', keywords: 'model memory estimate context hugging face', icon: Scale, run: go(paths.fit) },
+      { id: 'go-recipes', group: 'Go to', label: 'Recipes', keywords: 'serve model github', icon: BookOpen, hint: 'G R', run: go(paths.recipes) },
       { id: 'go-settings', group: 'Go to', label: 'Settings', keywords: 'preferences energy rate', icon: Settings, hint: 'G S', run: go(paths.settings) },
     ];
     order.forEach((id, i) => {

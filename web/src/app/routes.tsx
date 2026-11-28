@@ -21,6 +21,7 @@ export const paths = {
   benchmarks: '/benchmarks',
   recommendations: '/recommendations',
   fit: '/fit',
+  recipes: '/recipes',
   settings: '/settings',
   wall: '/wall',
   login: '/login',
@@ -30,6 +31,7 @@ export const paths = {
  *  lean: overview, node shell and the stream plumbing). */
 export const Benchmarks = lazy(() => import('../views/Benchmarks'));
 export const Recommendations = lazy(() => import('../views/Recommendations'));
+export const Recipes = lazy(() => import('../views/Recipes'));
 export const Alerts = lazy(() => import('../views/Alerts'));
 export const Fit = lazy(() => import('../views/Fit'));
 export const Settings = lazy(() => import('../views/Settings'));
@@ -45,6 +47,7 @@ export function pageTitle(location: string): string {
   if (location.startsWith('/benchmarks')) return 'Benchmarks';
   if (location.startsWith('/recommendations')) return 'Recommendations';
   if (location.startsWith('/fit')) return 'Will it fit?';
+  if (location.startsWith('/recipes')) return 'Recipes';
   if (location.startsWith('/settings')) return 'Settings';
   return 'Sparkline';
 }

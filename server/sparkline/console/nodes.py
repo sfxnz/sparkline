@@ -28,6 +28,7 @@ from ..common.schema import (
     SCHEMA_VERSION,
     NodeBenchState,
     NodeInfo,
+    NodeServeState,
     NodeState,
     NodeStatus,
     Problem,
@@ -234,6 +235,7 @@ class NodeSource:
         self._wake = asyncio.Event()
         self._session_task: asyncio.Task | None = None
         self.on_bench: Callable[[str, NodeBenchState], None] | None = None  # set by the bench manager
+        self.on_serve: Callable[[str, NodeServeState], None] | None = None  # set by the serve manager
 
     # -- implemented by subclasses ------------------------------------------------------------------
     async def session(self) -> None:
@@ -275,6 +277,10 @@ class NodeSource:
     def got_bench(self, st: NodeBenchState) -> None:
         if self.on_bench is not None:
             self.on_bench(self.node_id, st)
+
+    def got_serve(self, st: NodeServeState) -> None:
+        if self.on_serve is not None:
+            self.on_serve(self.node_id, st)
 
     # -- status machine -----------------------------------------------------------------------------
     def set_status(self, status: NodeStatus, problem: Problem | None, next_retry_ts: float | None) -> None:
@@ -414,6 +420,8 @@ class AgentClient(NodeSource):
                         self.got_sample(Sample.model_validate(msg["sample"]))
                     elif kind == "bench":
                         self.got_bench(NodeBenchState.model_validate(msg["run"]))
+                    elif kind == "serve":
+                        self.got_serve(NodeServeState.model_validate(msg["serve"]))
                 except ValidationError as e:
                     log.warning("%s: invalid %s message skipped: %s", self.node_id, kind, e.errors()[:2])
             raise StreamClosed(f"code {ws.close_code}")

@@ -31,6 +31,7 @@ RELEASES_API = "https://api.github.com/repos/sfxnz/sparkline/releases"
 UNIT_DIR = Path("etc/systemd/system")
 BENCHMARKS_DROPIN = UNIT_DIR / "sparkline-agent.service.d/10-benchmarks.conf"
 TUNE_PATH_UNIT = UNIT_DIR / "sparkline-tune.path"
+SERVING_DROPIN = UNIT_DIR / "sparkline-agent.service.d/20-serving.conf"
 CONSOLE_CONFIG = Path("etc/sparkline/console.toml")
 NODE_TIMEOUT_S = 600.0  # a node downloads the release and rebuilds its venv, then restarts its agent
 POLL_S = 2.0
@@ -63,6 +64,7 @@ class Component:
     version: Version | None  # None: no sparkline dist-info in the prefix's venv
     benchmarks: bool = False
     tune: bool = False  # the root helper for one-click settings (install.sh agent --enable-tune)
+    serving: bool = False
 
 
 @dataclass(frozen=True)
@@ -116,7 +118,11 @@ def show(version: Version | None) -> str:
 
 
 def describe(c: Component) -> str:
-    extras = (", benchmarks on" if c.benchmarks else "") + (", one-click settings on" if c.tune else "")
+    extras = (
+        (", benchmarks on" if c.benchmarks else "")
+        + (", one-click settings on" if c.tune else "")
+        + (", serving on" if c.serving else "")
+    )
     return f"{c.mode} {show(c.version)} in {c.prefix}{extras}"
 
 
@@ -133,7 +139,9 @@ def detect(root: Path) -> list[Component]:
         prefix = Path(m[1])
         bench = mode == "agent" and (root / BENCHMARKS_DROPIN).is_file()
         tune = mode == "agent" and (root / TUNE_PATH_UNIT).is_file()
-        found.append(Component(mode, prefix, installed_version(root / prefix.relative_to("/")), bench, tune))
+        serving = mode == "agent" and (root / SERVING_DROPIN).is_file()
+        version = installed_version(root / prefix.relative_to("/"))
+        found.append(Component(mode, prefix, version, bench, tune, serving))
     return found
 
 
@@ -196,6 +204,8 @@ def plan(
             args.append("--enable-benchmarks")
         if c.tune:  # without it, install.sh agent undoes the applied settings and removes the root helper
             args.append("--enable-tune")
+        if c.serving:  # the same for the serving drop-in
+            args.append("--enable-serving")
         if root != Path("/"):
             args += ["--destdir", str(root)]
         if dry_run:

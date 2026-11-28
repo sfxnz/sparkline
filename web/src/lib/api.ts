@@ -1,5 +1,5 @@
 // REST client for the console. Same-origin (dev/preview proxy /api to the console); auth is an HttpOnly cookie.
-import type { AlertRule, AlertRulesStatus, BenchCompare, BenchCreate, BenchRun, BenchSpec, ConsoleSettings, Event, FitRequest, FitResponse, HistoryResponse, ModelFacts, NodeState, NotifyChannelStatus, Onboarding, OnboardingPatch, Problem, RecommendationsView, RunStatus } from './types';
+import type { AlertRule, AlertRulesStatus, BenchCompare, BenchCreate, BenchRun, BenchSpec, ConsoleSettings, Event, FitRequest, FitResponse, HistoryResponse, ModelFacts, NodeState, NotifyChannelStatus, Onboarding, OnboardingPatch, Preflight, Problem, RecipesView, RecommendationsView, RunStatus, Serve, ServeCreate } from './types';
 
 export type ApiErrorKind = 'unauthorized' | 'unreachable' | 'server' | 'client';
 
@@ -125,6 +125,17 @@ export const recommendApi = {
    *  page calls this only from its confirmation dialog. */
   change: (id: string, verb: 'apply' | 'undo', node: string) =>
     request<unknown>(`/api/v1/recommendations/${encodeURIComponent(id)}/${verb}`, json({ node, confirm: true })),
+};
+
+/** Serving recipes (used only by the lazy recipes chunk). */
+export const recipesApi = {
+  /** `refresh` asks the console to fetch the list from GitHub again instead of answering from its cache. */
+  list: (refresh = false) => request<RecipesView>(`/api/v1/recipes${refresh ? '?refresh=1' : ''}`),
+  preflight: (repo: string) => request<Preflight>(`/api/v1/recipes/${encodeURIComponent(repo)}/preflight`),
+  serves: () => request<Serve[]>('/api/v1/serves'),
+  /** `confirm` must be true: the console refuses otherwise. */
+  start: (body: ServeCreate) => request<Serve>('/api/v1/serves', json(body)),
+  stop: (id: string) => request<Serve>(`/api/v1/serves/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
 };
 
 /** Human-readable Problem for any failure: the console's own {problem} when present, else a sensible default. */

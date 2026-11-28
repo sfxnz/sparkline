@@ -49,6 +49,7 @@ from .config import ConsoleConfig
 from .demo import FIRST_RUN_CALM_S, DemoSource, demo_history, first_run_script
 from .demo_bench import DemoBench, seed_history
 from .demo_fleets import FLEETS
+from .demo_serve import DemoCatalog, DemoServe
 from .fit import (
     REPO_ID_FORM,
     FitRequest,
@@ -65,7 +66,11 @@ from .nodes import AgentClient, AuthRejected, NodeSource, classify
 from .notify import Notifier, NotifierStopped
 from .onboarding import OnboardingStore
 from .prometheus import render
+from .recipes import GitHubCatalog, Origins, ServeError
 from .recommend import AgentRecs, DemoRecs, RecBackend, recommend_router
+from .serve import AgentServeBackend, ServeManager
+from .serve_routes import serve_router
+from .serve_store import ServeStore
 from .store import SESSION_TTL_S, Store
 
 log = logging.getLogger("sparkline.console.app")
@@ -169,6 +174,7 @@ def create_app(
     demo_empty_bench: bool = False,
     fleet: str = "dgx",
     demo_first_run: bool = False,
+    origins: Origins | None = None,  # where GitHub and Hugging Face answer; tests pass their fakes
 ) -> FastAPI:
     data_dir.mkdir(parents=True, exist_ok=True)
     store = Store(data_dir / "console.sqlite")
@@ -214,6 +220,13 @@ def create_app(
         bench = BenchManager(cluster, bench_store, DemoBench(cluster))
     else:
         bench = BenchManager(cluster, bench_store, AgentBackend(cluster, cfg.agent_token))
+    serve: ServeManager | None = None
+    if cfg.recipes and demo:
+        invented = DemoCatalog()
+        serve = ServeManager(cluster, ServeStore(store.db), DemoServe(cluster, invented), invented, bench)
+    elif cfg.recipes:
+        agents, github = AgentServeBackend(cluster, cfg.agent_token), GitHubCatalog(cfg.recipe_owner, origins)
+        serve = ServeManager(cluster, ServeStore(store.db), agents, github, bench)
     token = cfg.token.encode()
     metrics_token = cfg.metrics_token.encode()
     login_attempts: dict[str, deque[float]] = {}
@@ -225,9 +238,13 @@ def create_app(
         notifier.start()
         await cluster.start()
         await bench.start()
+        if serve:
+            await serve.open()
         try:
             yield
         finally:
+            if serve:
+                await serve.close()
             await bench.stop()
             await cluster.stop()
             await notifier.stop()
@@ -248,6 +265,7 @@ def create_app(
     app.state.hub = hub
     app.state.store = store
     app.state.bench = bench
+    app.state.serve = serve
 
     # -- errors as {"problem": {...}} ----------------------------------------------------------------
     @app.exception_handler(ProblemError)
@@ -255,7 +273,8 @@ def create_app(
         return problem_response(exc.status, exc.problem)
 
     @app.exception_handler(BenchError)
-    async def _bench(_req: Request, exc: BenchError) -> JSONResponse:
+    @app.exception_handler(ServeError)
+    async def _refused(_req: Request, exc: BenchError | ServeError) -> JSONResponse:
         return problem_response(exc.status, exc.problem)
 
     @app.exception_handler(RequestValidationError)
@@ -669,6 +688,7 @@ def create_app(
     app.include_router(bench_router(bench, Auth))
     recs: RecBackend = DemoRecs(cluster) if demo else AgentRecs(cluster, cfg.agent_token, lambda: http["c"])
     app.include_router(recommend_router(cluster, recs, Auth))
+    app.include_router(serve_router(serve, Auth))
 
     @app.get("/metrics", dependencies=[Depends(require_scrape_auth)])
     async def metrics() -> Response:

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Sparkline installer. One command per node:
 #
-#   sudo ./deploy/install.sh agent [--enable-benchmarks] [--enable-tune]   # every DGX Spark
-#   sudo ./deploy/install.sh console                                     # shows the agent on this host, or:
+#   sudo ./deploy/install.sh agent [--enable-benchmarks] [--enable-tune] [--enable-serving]   # every DGX Spark
+#   sudo ./deploy/install.sh console                                                          # shows the agent on this host, or:
 #   sudo ./deploy/install.sh console --nodes spark1=http://192.168.1.11:9750,spark2=http://192.168.1.12:9750
 #   sudo ./deploy/install.sh uninstall [--purge]
 #
@@ -33,6 +33,8 @@ Options:
   --enable-tune         agent: allow one-click settings from the console's Recommendations tab. Installs a root
                         helper that applies and undoes three fixed settings when the agent asks: the GPU clock
                         cap, the CPU cap and the boot target. Without it the tab only shows the commands.
+  --enable-serving      agent: allow the console to serve recipes on this node. Adds the agent to the docker
+                        group (root-equivalent). Without it the agent refuses every serve request.
   --bind ADDR           Address written to a new config (default "auto": the private LAN IP of the default route).
   --port N              Port written to a new config (default 9750 agent, 9700 console).
   --prefix DIR          Install location for code and venv (default /opt/sparkline).
@@ -51,6 +53,7 @@ NODES=""
 AGENT_TOKEN=${SPARKLINE_AGENT_TOKEN:-}
 ENABLE_BENCH=0
 ENABLE_TUNE=0
+ENABLE_SERVE=0
 PEERS=""
 BIND=""
 PORT=""
@@ -78,6 +81,7 @@ while [[ $# -gt 0 ]]; do
 	--peers) need_arg "$@"; PEERS=$2; shift ;;
 	--enable-benchmarks) ENABLE_BENCH=1 ;;
 	--enable-tune) ENABLE_TUNE=1 ;;
+	--enable-serving) ENABLE_SERVE=1 ;;
 	--bind) need_arg "$@"; BIND=$2; shift ;;
 	--port) need_arg "$@"; PORT=$2; shift ;;
 	--prefix) need_arg "$@"; PREFIX=$2; shift ;;
@@ -105,6 +109,7 @@ fi
 [[ $MODE == console || -z $NODES ]] || die "--nodes only applies to console"
 [[ $MODE == agent || $ENABLE_BENCH == 0 ]] || die "--enable-benchmarks only applies to agent"
 [[ $MODE == agent || $ENABLE_TUNE == 0 ]] || die "--enable-tune only applies to agent"
+[[ $MODE == agent || $ENABLE_SERVE == 0 ]] || die "--enable-serving only applies to agent"
 [[ $MODE == agent || -z $PEERS ]] || die "--peers only applies to agent"
 [[ $MODE == agent || $NEXT_STEPS == 1 ]] || die "--no-next-steps only applies to agent"
 PEER_RE='[A-Za-z0-9_-]+=([0-9]{1,3}[.]){3}[0-9]{1,3}'
@@ -124,6 +129,7 @@ DROPIN=$DROPIN_DIR/10-benchmarks.conf
 TUNE_UNITS=(sparkline-tune.path sparkline-tune.service sparkline-tune-boot.service)
 TUNE_REQUESTS=$AGENT_DATA/tune-requests
 TUNE_STATE=/var/lib/sparkline-tune
+SERVE_DROPIN=$DROPIN_DIR/20-serving.conf
 BIN_DIR=/usr/local/bin
 COMMANDS=(sparkline sparkline-agent sparkline-capture)
 PY=${PYTHON:-python3}
@@ -609,6 +615,17 @@ install_units() {
 	else
 		info "no one-click settings (no --enable-tune)"
 	fi
+	# This drop-in is the opt-in: it sets SPARKLINE_SERVE=1 for the agent. Nothing is written to agent.toml.
+	dropin=$(p "$SERVE_DROPIN")
+	if [[ $ENABLE_SERVE == 1 ]]; then
+		info "serving enabled: docker group via $SERVE_DROPIN"
+		run mkdir -p "$(p "$DROPIN_DIR")"
+		install_unit "$REPO/deploy/systemd/sparkline-agent-serving.conf" "$dropin"
+	elif [[ -e $dropin ]]; then
+		info "serving not requested: removing $SERVE_DROPIN (the agent refuses serve requests)"
+		run rm -f "$dropin"
+		run rmdir --ignore-fail-on-non-empty "$(p "$DROPIN_DIR")"
+	fi
 }
 
 # Undo the settings applied from the Recommendations tab while the helper that can undo them is still
@@ -716,9 +733,28 @@ EOF
 	confirm "Install the root helper and allow one-click settings?"
 }
 
+serving_warning() {
+	[[ $ENABLE_SERVE == 1 ]] || return 0
+	cat >&2 <<'EOF'
+
+  --enable-serving gives the sparkline service user access to the Docker socket (the docker group).
+  Docker group membership is equivalent to root on this machine: whoever controls the agent process could
+  start a privileged container. The agent itself only starts the containers a recipe declares in its
+  sparkline.toml, in a fixed shape (never privileged, no host path of the recipe's choosing), for the
+  GitHub accounts in serve_owners, and its API needs the agent token. A recipe's image runs as root
+  inside its container, with host networking and a writable model cache.
+
+EOF
+	if ! getent group docker >/dev/null; then
+		die "--enable-serving needs Docker (no docker group on this machine). Install Docker and the NVIDIA Container Toolkit first."
+	fi
+	confirm "Give sparkline-agent the docker group and let the console serve recipes on this node?"
+}
+
 install_agent() {
 	benchmark_warning
 	tune_warning
+	serving_warning
 	check_platform
 	ensure_user
 	install_code
@@ -754,6 +790,11 @@ install_agent() {
 		info "Settings:     one-click enabled (root helper sparkline-tune)"
 	else
 		info "Settings:     commands only. Re-run with the same flags plus --enable-tune to apply recommendations from the console."
+	fi
+	if [[ $ENABLE_SERVE == 1 ]]; then
+		info "Serving:      enabled (docker group)"
+	else
+		info "Serving:      off. Re-run with --enable-serving to let the console serve recipes here."
 	fi
 	[[ $CONFIG_KEPT == 0 && $NEXT_STEPS == 1 ]] || return 0
 	staged_note

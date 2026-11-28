@@ -44,6 +44,10 @@ class ConsoleConfig(BaseModel):
     # Look up. False for sites with no internet: the facts are then entered by hand.
     hf_lookup: bool = True
     notify: list[NotifyConfig] = Field(default_factory=list)
+    # The Recipes page lists the public repositories of this GitHub account. false turns the page off, and
+    # with it every request the console makes to GitHub and Hugging Face.
+    recipes: bool = True
+    recipe_owner: str = Field(default="sfxnz", pattern=r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
 
     @field_validator("notify")
     @classmethod

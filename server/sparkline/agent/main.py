@@ -20,6 +20,7 @@ from .bench.specs import is_gb10
 from .config import load_config
 from .info import Collectors
 from .sampler import Sampler
+from .serve import ServeRunner
 from .sources import live
 from .store import Store
 
@@ -98,11 +99,23 @@ def main(argv: list[str] | None = None) -> int:
         )
         # Test seam: a staged root, as for sparkline update.
         root = Path(os.environ.get("SPARKLINE_UPDATE_ROOT") or "/")
+        serve = ServeRunner(
+            cfg.node_id,
+            lambda: info,
+            sampler.publish,
+            bench,
+            enabled=cfg.serve,
+            owners=cfg.serve_owners,
+            data_dir=cfg.data_dir,
+            hf_cache=cfg.hf_cache_dir,
+            hf_token=cfg.hf_token,
+        )
         app = create_app(
             sampler,
             lambda: info,
             cfg.token,
             bench=bench,
+            serve=serve,
             close=collectors.close,
             update_root=root,
             machine=recommend.Host(root, is_gb10(info), lambda: recommend.gpu_clock(sampler.latest)),
