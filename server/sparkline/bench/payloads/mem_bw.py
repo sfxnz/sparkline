@@ -12,6 +12,7 @@ import argparse
 import os
 import threading
 import time
+from threading import BrokenBarrierError, Lock
 
 import torch
 from benchlib import int_list, log, on_sigterm, progress, result
@@ -19,24 +20,31 @@ from benchlib import int_list, log, on_sigterm, progress, result
 SCALAR = 3.0
 
 
-def gpu_side(mib: int, iters: int) -> dict[str, float]:
+def gpu_side(mib: int, iters: int, dev: str = "cuda") -> dict[str, float]:
     n = mib * 2**20 // 4
-    a = torch.ones(n, device="cuda")
-    b = torch.full((n,), 2.0, device="cuda")
-    c = torch.full((n,), 0.5, device="cuda")
+    a = torch.ones(n, device=dev)
+    b = torch.full((n,), 2.0, device=dev)
+    c = torch.full((n,), 0.5, device=dev)
     ops = {"copy": (lambda: b.copy_(a), 2), "triad": (lambda: torch.add(b, c, alpha=SCALAR, out=a), 3)}
     out = {}
     for name, (fn, k) in ops.items():
         fn()
-        torch.cuda.synchronize()
+        if dev == "cuda":
+            torch.cuda.synchronize()
         best = float("inf")
         for _ in range(iters):
-            s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            s.record()
-            fn()
-            e.record()
-            e.synchronize()
-            best = min(best, s.elapsed_time(e) / 1000)
+            if dev == "cuda":
+                s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                s.record()
+                fn()
+                e.record()
+                e.synchronize()
+                dt = s.elapsed_time(e) / 1000
+            else:
+                t0 = time.perf_counter()
+                fn()
+                dt = time.perf_counter() - t0
+            best = min(best, dt)
         out[name] = k * n * 4 / best / 1e9
     return out
 
@@ -48,6 +56,7 @@ def cpu_side(cores: list[int], mib: int, iters: int) -> dict[str, float]:
     end = threading.Barrier(len(cores) + 1)
     state = {"op": ""}
     errors: list[str] = []
+    err_lock = Lock()
 
     def worker(core: int) -> None:
         try:
@@ -56,19 +65,32 @@ def cpu_side(cores: list[int], mib: int, iters: int) -> dict[str, float]:
             b = torch.full((per,), 2.0)
             c = torch.full((per,), 0.5)
         except Exception as e:  # report, but keep the barriers consistent
-            errors.append(f"core {core}: {e}")
+            with err_lock:
+                errors.append(f"core {core}: {e}")
             a = b = c = None
         while True:
-            start.wait()
+            try:
+                start.wait()
+            except BrokenBarrierError:
+                return
             op = state["op"]
             if op == "stop":
                 return
-            if a is not None:
-                if op == "copy":
-                    b.copy_(a)
-                else:
-                    torch.add(b, c, alpha=SCALAR, out=a)
-            end.wait()
+            try:
+                if a is not None:
+                    if op == "copy":
+                        b.copy_(a)
+                    else:
+                        torch.add(b, c, alpha=SCALAR, out=a)
+            except Exception as e:
+                with err_lock:
+                    errors.append(f"core {core} ({op}): {e}")
+                a = b = c = None
+            finally:
+                try:
+                    end.wait()
+                except BrokenBarrierError:
+                    return
 
     threads = [threading.Thread(target=worker, args=(core,), daemon=True) for core in cores]
     for t in threads:
@@ -120,16 +142,19 @@ def main() -> None:
     steps = (a.side in ("both", "gpu")) + (len(sets) if a.side in ("both", "cpu") else 0)
     done = 0
     if a.side in ("both", "gpu"):
-        if smoke:
+        if smoke and a.side == "both":
             log("GPU side skipped: CPU smoke run")
         else:
-            progress(0.0, f"GPU copy/triad, 3 x {a.gpu_mib} MiB")
-            g = gpu_side(a.gpu_mib, iters)
-            torch.cuda.empty_cache()
+            gpu_mib = 16 if smoke else a.gpu_mib
+            dev = "cpu" if smoke else "cuda"
+            progress(0.0, f"GPU copy/triad, 3 x {gpu_mib} MiB")
+            g = gpu_side(gpu_mib, iters, dev=dev)
+            if not smoke:
+                torch.cuda.empty_cache()
             ex = {
-                "array_mib": a.gpu_mib,
+                "array_mib": gpu_mib,
                 "iterations": iters,
-                "device": torch.cuda.get_device_name(0),
+                "device": "cpu" if smoke else torch.cuda.get_device_name(0),
                 **common,
             }
             result("gpu_copy_gbps", "GPU copy", round(g["copy"], 2), "GB/s", **ex)

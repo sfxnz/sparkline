@@ -30,10 +30,27 @@ import sys
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from benchlib import detail, fail, live, log, on_sigterm, progress, result
-from llm_inference import GENERIC_OWNERS, connect, get_json, http_error
+
+if TYPE_CHECKING:
+    from sparkline.bench.payloads.llm_common import (
+        connect,
+        endpoint_model,
+        http_error,
+        read_bounded_line,
+    )
+else:
+    try:
+        from llm_common import connect, endpoint_model, http_error, read_bounded_line
+    except ImportError:
+        from sparkline.bench.payloads.llm_common import (
+            connect,
+            endpoint_model,
+            http_error,
+            read_bounded_line,
+        )
 from tool_eval_bench import __version__
 from tool_eval_bench.api import run_benchmark
 from tool_eval_bench.cli.helpers import trial_safety_warnings
@@ -104,24 +121,10 @@ def finite(value: Any) -> Any:
     return value
 
 
-def endpoint_model(base: str, wanted: str) -> tuple[str, str]:
+def _endpoint_model(base: str, wanted: str) -> tuple[str, str]:
     """The model to test (the first served one when none is given) and the engine label, as llm_inference
     reports them."""
-    try:
-        models, headers = get_json(base, "/v1/models")
-    except (OSError, ValueError, http.client.HTTPException) as e:
-        fail(
-            "LLM endpoint unreachable",
-            f"{base}/v1/models: {e}",
-            "Check that the server is running and serves the OpenAI API at that address",
-        )
-    entries = models.get("data") or []
-    model = wanted or (entries[0]["id"] if entries else "")
-    if not model:
-        fail("No model to test", "/v1/models listed no models and none was given", "Set the model parameter")
-    owner = next((m.get("owned_by", "") for m in entries if m.get("id") == model), "")
-    engine = owner if owner.lower() not in GENERIC_OWNERS else headers.get("server", "")
-    return model, engine.split("/")[0] or "unknown engine"
+    return endpoint_model(base, wanted, log_it=False)
 
 
 def thinks(text: str) -> bool:
@@ -176,14 +179,20 @@ def check_tool_calling(base: str, model: str, thinking: bool) -> bool:
                 "Check the model name and the server logs",
             )
         deadline = time.monotonic() + 60
-        events, plain = 0, b""  # SSE events; the other lines, the whole answer when stream=true is ignored
+        events = 0
+        plain_chunks: list[bytes] = []  # bounded non-SSE lines when stream=true is ignored
+        plain_len = 0
+        plain_cap = 65536
         while time.monotonic() < deadline and len(text) < 2000 and not thinks(text):
-            line = r.readline()
+            line = read_bounded_line(r)
             if not line:
                 break
             line = line.strip()
             if not line.startswith(b"data:"):
-                plain += line
+                if plain_len < plain_cap:
+                    take = line[: plain_cap - plain_len]
+                    plain_chunks.append(take)
+                    plain_len += len(take)
                 continue
             events += 1
             data = line[5:].strip()
@@ -195,7 +204,7 @@ def check_tool_calling(base: str, model: str, thinking: bool) -> bool:
                     return thinks(text)
                 text += delta.get("content") or ""
         if not events:
-            text = plain_answer(plain)
+            text = plain_answer(b"".join(plain_chunks))
     # AttributeError, TypeError: a reply not in OpenAI's streaming format (tool-eval-bench can't read it)
     except (OSError, ValueError, AttributeError, TypeError, http.client.HTTPException) as e:
         fail(
@@ -714,7 +723,7 @@ def main() -> None:
     a = ap.parse_args()
     on_sigterm()
     progress(0.0, "Checking the endpoint")
-    model, engine = endpoint_model(a.base_url, a.model)
+    model, engine = _endpoint_model(a.base_url, a.model)
     log(f"tool-eval-bench {__version__}: model {model}, engine {engine}")
     progress(0.02, "Checking tool calling")
     warnings = []

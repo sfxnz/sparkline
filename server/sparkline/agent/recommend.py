@@ -84,7 +84,7 @@ class Host:
         except FileNotFoundError:
             return None
         except OSError as e:
-            raise Unreadable(f"Cannot read /{rel}: {e.strerror}") from None
+            raise Unreadable(f"Cannot read /{rel}: {e.strerror}") from e
 
     def number(self, rel: Path) -> int:
         try:
@@ -134,7 +134,13 @@ def foreign_clock_cap(h: Host) -> tuple[str, int | None] | None:
     for name in h.names(UNIT_DIR):
         if not name.endswith(".service"):
             continue
-        unit = (h.read(UNIT_DIR / name) or b"").decode(errors="replace")
+        try:
+            raw = h.read(UNIT_DIR / name)
+        except Unreadable as e:
+            if isinstance(e.__cause__, PermissionError):
+                continue  # skip root-only (0600) service units that an unprivileged agent cannot read
+            raise
+        unit = (raw or b"").decode(errors="replace")
         locks = [v for line in re.findall(r"^ExecStart=(.*)$", unit, re.MULTILINE) if (v := clock_lock(line))]
         if locks and h.systemctl("is-active", name) == "active":
             m = re.fullmatch(r"(?:\d+,)?(\d+)", locks[-1])
@@ -226,7 +232,7 @@ def request_dir(root: Path) -> Path | None:
     the path unit that install.sh agent --enable-tune installed under root, or None without that unit."""
     try:
         unit = (root / TUNE_PATH_UNIT).read_text()
-    except FileNotFoundError:
+    except OSError:
         return None
     m = re.search(r"^DirectoryNotEmpty=(/\S+)$", unit, re.MULTILINE)
     return root / m[1].lstrip("/") if m else None

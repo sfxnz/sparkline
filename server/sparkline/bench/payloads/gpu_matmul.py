@@ -56,7 +56,11 @@ def operands(dtype: str, n: int, dev: str, fp8_scaling: str):
             sa = torch.tensor(1.0, device=dev)
             sb = torch.tensor(1.0, device=dev)
         fn = lambda: torch._scaled_mm(a, b, scale_a=sa, scale_b=sb, out_dtype=torch.bfloat16)  # noqa: E731
-        fn()
+        try:
+            fn()
+            torch.cuda.synchronize()
+        except (RuntimeError, ValueError, TypeError, NotImplementedError) as e:
+            raise Unsupported(f"fp8: {_why(e)}") from None
         return fn, {}
     if not hasattr(torch, "float4_e2m1fn_x2"):
         raise Unsupported(f"PyTorch {torch.__version__} has no float4_e2m1fn_x2 dtype")

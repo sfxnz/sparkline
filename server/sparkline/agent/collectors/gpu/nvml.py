@@ -7,7 +7,7 @@ from typing import Any, ClassVar, NamedTuple
 
 from ....common.schema import GpuInfo, GpuSample, MemoryModel
 from ...sources import Sources
-from .. import GpuField, counter_delta
+from .. import GpuField, PeriodicCache, counter_delta
 from .backend import CannotOpen, Gap, NoDevice
 
 log = logging.getLogger(__name__)
@@ -130,7 +130,7 @@ class _Gpu:
         self.energy_base: float | None = None  # last NVML counter reading (J)
         self.energy_integ = 0.0  # GPU power integrated since that reading (J)
         self.energy_j: float | None = None  # last reported value
-        self.energy_t = -ENERGY_EVERY_S
+        self.energy_cache: PeriodicCache[float] = PeriodicCache(ENERGY_EVERY_S, jitter_s=0.0)
         self.prev_t: float | None = None
         self.last_proc_ts = 0
 
@@ -338,11 +338,15 @@ class Nvml:
         return self._procs
 
     def _update_energy(self, g: _Gpu, now: float, power_w: float | None) -> None:
-        if now - g.energy_t >= ENERGY_EVERY_S:
+        refreshed = False
+        if g.energy_cache.due(now):
             mj = self._read(g, "energy_j", self.nv.nvmlDeviceGetTotalEnergyConsumption)
-            if mj is not None:
-                g.energy_t, g.energy_base, g.energy_integ = now, mj / 1000, 0.0
-        elif g.energy_base is not None and power_w is not None and g.prev_t is not None:
+            joules = mj / 1000 if mj is not None else None
+            g.energy_cache.record(joules, now)
+            if joules is not None:
+                g.energy_base, g.energy_integ = joules, 0.0
+                refreshed = True
+        if not refreshed and g.energy_base is not None and power_w is not None and g.prev_t is not None:
             g.energy_integ += power_w * (now - g.prev_t)
         if g.energy_base is not None:
             g.energy_j = monotonic_energy(g.energy_j, g.energy_base + g.energy_integ)

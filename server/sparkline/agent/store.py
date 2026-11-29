@@ -97,8 +97,11 @@ class Rollup:
         out = None
         if self.bucket is not None and self.acc.d:
             out = (self.bucket, self.acc.result(), self.samples * self.interval_s)
-        self.bucket, self.acc, self.samples = None, Acc(), 0
+        self.reset()
         return out
+
+    def reset(self) -> None:
+        self.bucket, self.acc, self.samples = None, Acc(), 0
 
 
 def choose_resolution(
@@ -176,6 +179,7 @@ class Store:
     def _conn(self) -> sqlite3.Connection:
         if self.db is None:  # opened lazily on the store thread
             self.db = sqlite3.connect(self.path)
+            self.db.execute("PRAGMA busy_timeout=5000")
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA synchronous=NORMAL")
             for t in TABLES.values():
@@ -206,9 +210,10 @@ class Store:
         seconds each row's samples cover: the full width for a row an older agent wrote."""
         frm = (
             f"FROM {TABLES[res]} r LEFT JOIN {COVERED[res]} c ON c.ts = r.ts"
-            " WHERE r.ts >= ? AND r.ts <= ? ORDER BY r.ts"
+            " WHERE r.ts > ? AND r.ts <= ? ORDER BY r.ts"
         )
-        span = (int(t0), int(t1))
+        # Match every bucket [r.ts, r.ts + res) overlapping [t0, t1] while keeping the PK index on r.ts.
+        span = (t0 - res, t1)
         rows: list[tuple[float, dict]] = []
         weights: list[float] = []
         # A JSON path label ends at the first '"', escaped or not

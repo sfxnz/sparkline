@@ -10,6 +10,7 @@ import math
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from enum import StrEnum
 
 import psutil
 
@@ -24,6 +25,28 @@ log = logging.getLogger(__name__)
 QUEUE_SIZE = 32
 PRUNE_EVERY_S = 3600
 SELF_LOG_EVERY_S = 60
+
+
+class SamplerState(StrEnum):
+    INIT = "init"
+    WARMING = "warming"
+    RUNNING = "running"
+    STOPPING = "stopping"
+    STOPPED = "stopped"
+
+
+class LatestSample:
+    """Callable getter for ``Sampler.latest`` that also lets async callers await the next sample."""
+
+    def __init__(self, sampler: Sampler) -> None:
+        self._sampler = sampler
+
+    def __call__(self) -> Sample | None:
+        return self._sampler.latest
+
+    async def wait_next(self, last_ts: float | None, stop: asyncio.Event) -> Sample | None:
+        return await self._sampler.wait_next(last_ts, stop)
+
 
 _EMPTY: dict[str, list | None] = {"gpu": [], "net": [], "disk": [], "fs": [], "temps": [], "procs": None}
 
@@ -69,10 +92,13 @@ class Sampler:
         self.store = store
         self.retention = {10: retention_10s_days * 86400, 60: retention_60s_days * 86400}
         self.rollups = [Rollup(10, interval_ms / 1000), Rollup(60, interval_ms / 1000)]
+        self._tick_exec = ThreadPoolExecutor(1, thread_name_prefix="sampler")
         self._db = ThreadPoolExecutor(1, thread_name_prefix="store")
         self._last_good: dict[str, object] = {}
         self._procs_ts: float | None = None
         self._task: asyncio.Task | None = None
+        self.state: SamplerState = SamplerState.INIT
+        self._sample_ev: asyncio.Event | None = None
 
     # -- collection (runs in a worker thread) -------------------------------------------------------
     def tick(self) -> Sample:
@@ -136,33 +162,84 @@ class Sampler:
         """One tick: collect, record; returns the sample JSON."""
         return self._record(self.tick())
 
+    def _flush_rollups(self) -> None:
+        if self.store is None:
+            return
+        for r in self.rollups:
+            done = r.flush()
+            if done:
+                self._db.submit(self._safe, self.store.write, r.width, *done)
+
+    def _reset_rollups(self) -> None:
+        for r in self.rollups:
+            r.reset()
+
+    def latest_getter(self) -> LatestSample:
+        return LatestSample(self)
+
+    def _notify_sample(self) -> None:
+        ev = self._sample_ev
+        if ev is not None:
+            self._sample_ev = asyncio.Event()
+            ev.set()
+
+    async def wait_next(self, last_ts: float | None, stop: asyncio.Event) -> Sample | None:
+        """Wait until a sample newer than ``last_ts`` arrives or ``stop`` is set."""
+        s = self.latest
+        if s is not None and s.ts != last_ts:
+            return s
+        if stop.is_set():
+            return None
+        if self._sample_ev is None:
+            self._sample_ev = asyncio.Event()
+        sample_wait = asyncio.create_task(self._sample_ev.wait())
+        stop_wait = asyncio.create_task(stop.wait())
+        try:
+            await asyncio.wait({sample_wait, stop_wait}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for t in (sample_wait, stop_wait):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(sample_wait, stop_wait, return_exceptions=True)
+        return self.latest if not stop.is_set() else None
+
     # -- loop ------------------------------------------------------------------------------------------
     def start(self) -> None:
+        if self.state != SamplerState.INIT:
+            return
+        self.state = SamplerState.WARMING
         self._task = asyncio.get_running_loop().create_task(self.run())
 
     async def stop(self) -> None:
+        if self.state == SamplerState.STOPPED:
+            return
+        self.state = SamplerState.STOPPING
         if self._task:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
+            self._task = None
+        loop = asyncio.get_running_loop()
+        # Running flush on _tick_exec serialises behind any in-flight collect_once() before closing _db.
+        await loop.run_in_executor(self._tick_exec, self._flush_rollups)
+        await asyncio.to_thread(self._tick_exec.shutdown, True)
         if self.store is not None:
-            for r in self.rollups:
-                done = r.flush()
-                if done:
-                    self._db.submit(self._safe, self.store.write, r.width, *done)
             self._db.submit(self.store.close)
-        self._db.shutdown(wait=True)
+        await asyncio.to_thread(self._db.shutdown, True)
+        self.state = SamplerState.STOPPED
 
     async def run(self) -> None:
         interval = self.interval_ms / 1000
         loop = asyncio.get_running_loop()
+        self.state = SamplerState.WARMING
         # Warm-up tick, discarded: primes the delta collectors (CPU, net, disk, GPU violations, process CPU)
         # so the first recorded sample carries real rates instead of 0.0 for "no previous reading".
         try:
-            await asyncio.to_thread(self.tick)
+            await loop.run_in_executor(self._tick_exec, self.tick)
         except Exception:
             log.exception("warm-up tick failed")
         self.seq = 0
+        self.state = SamplerState.RUNNING
         next_t = loop.time() + interval
         last_prune = last_self = loop.time()
         me = psutil.Process()
@@ -171,14 +248,16 @@ class Sampler:
             self._db.submit(self._safe, self.store.prune, time.time(), self.retention)
         while True:
             try:
-                self._broadcast(await asyncio.to_thread(self.collect_once))
+                sample_json = await loop.run_in_executor(self._tick_exec, self.collect_once)
+                self._notify_sample()
+                self._broadcast(sample_json)
             except Exception:
                 log.exception("sampling tick failed")
             now = loop.time()
             if self.store is not None and now - last_prune > PRUNE_EVERY_S:
                 last_prune = now
                 self._db.submit(self._safe, self.store.prune, time.time(), self.retention)
-            if now - last_self > SELF_LOG_EVERY_S:
+            if now - last_self > SELF_LOG_EVERY_S and log.isEnabledFor(logging.DEBUG):
                 last_self = now
                 log.debug(
                     "self: cpu %.2f%% rss %.1f MiB, %d subscribers",
@@ -268,9 +347,14 @@ class Sampler:
         return out
 
     async def clear_history(self) -> None:
+        loop = asyncio.get_running_loop()
         self.ring.clear()
+        if self.state != SamplerState.STOPPED:
+            await loop.run_in_executor(self._tick_exec, self._reset_rollups)
+        else:
+            self._reset_rollups()
         if self.store is not None:
-            await asyncio.get_running_loop().run_in_executor(self._db, self.store.clear)
+            await loop.run_in_executor(self._db, self.store.clear)
 
 
 def _ring_rows(

@@ -12,6 +12,7 @@ driver forgets. `sparkline tune undo-all` is run by install.sh before it removes
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -135,10 +136,21 @@ def write_result(root: Path, rec_id: str, result: dict) -> None:
     results = root / RESULTS
     results.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=results, prefix=f".{rec_id}.")
-    with os.fdopen(fd, "w") as f:
-        json.dump(result, f)
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, results / f"{rec_id}.json")
+    try:
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(result, f)
+        except BaseException:
+            # If os.fdopen itself failed before taking ownership, close fd; otherwise with-block closed it.
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, results / f"{rec_id}.json")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def perform(root: Path, rec_id: str, verb: str, run: Run) -> bool:
@@ -180,7 +192,14 @@ def run_requests(root: Path, run: Run = run_command) -> int:
         return 1
     requests = []
     try:
-        for name in sorted(os.listdir(directory)):
+        entries: list[tuple[int, str]] = []
+        for name in os.listdir(directory):
+            try:
+                mtime = os.lstat(name, dir_fd=directory).st_mtime_ns
+            except OSError:
+                mtime = 0
+            entries.append((mtime, name))
+        for _, name in sorted(entries):
             try:
                 plain = take(directory, name)
             except OSError as e:

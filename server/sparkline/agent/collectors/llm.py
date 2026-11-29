@@ -19,11 +19,14 @@ import threading
 import time
 import traceback
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any, Protocol
 
 from ...common.schema import LoadedModel, ModelServerSample, ProcSample, ServerState, Unsupported
 from ..config import Target
+from ..docker_client import DOCKER_TTL_S
 from ..sources import HTTP_TIMEOUT_S, Http, HttpReply, NotHttp, Sources
 from . import Caps
 from .llm_find import (
@@ -36,7 +39,7 @@ from .llm_find import (
     parse_proc_net_tcp,
     published_ports,
 )
-from .procs import DOCKER_TTL_S, ProcsCollector
+from .procs import ProcsCollector
 from .prom import KNOWN_NAMESPACES, Series, Window, parse_exposition, pick_namespace, reduce_scrape
 
 log = logging.getLogger(__name__)
@@ -44,7 +47,12 @@ log = logging.getLogger(__name__)
 POLL_EVERY_S = 2.0
 FIND_EVERY_S = 5.0
 FORGET_AFTER_S = 600.0
+MODELS_REFRESH_S = 60.0
 IDENTIFY_TIMEOUTS_BEFORE_REJECT = 3
+IDENTIFY_BACKOFF_BASE_S = 60.0
+IDENTIFY_BACKOFF_MAX_S = 300.0
+CLOSE_JOIN_S = 0.5
+POLL_WORKERS = 4
 MODELS_MAX = 32
 TEXT_MAX = 128
 
@@ -220,8 +228,45 @@ class PrometheusAdapter:
             }
         )
 
+    def refresh_models(
+        self, http: Http, at: Listener, ident: Identity, auth: Mapping[str, str]
+    ) -> Identity | None:
+        """Re-read /v1/models on a tracked server so dynamically loaded/unloaded models stay fresh."""
+        try:
+            reply = http(_url(at, "/v1/models"), auth)
+        except (OSError, TimeoutError):
+            return None
+        if reply.status != 200:
+            return None
+        listed = _listed(reply)
+        if listed is None:
+            return None
+        _, models = listed
+        problem = None if ident.problem and ident.problem.startswith("Its model list") else ident.problem
+        if models == ident.models and problem == ident.problem:
+            return None
+        return Identity(ident.software, models, ident.metrics_path, problem)
+
 
 ADAPTERS: tuple[Adapter, ...] = (PrometheusAdapter(),)
+
+
+class PortPhase(StrEnum):
+    """Explicit per-port discovery/tracking lifecycle."""
+
+    IDENTIFYING = "identifying"
+    TRACKED = "tracked"
+    BACKOFF = "backoff"
+    REJECTED = "rejected"
+
+
+@dataclass
+class PortState:
+    at: Listener
+    phase: PortPhase = PortPhase.IDENTIFYING
+    timeouts: int = 0
+    next_try: float = 0.0
+    unread: Unread | None = None
 
 
 @dataclass
@@ -232,6 +277,7 @@ class Tracked:
     window: Window
     last: ModelServerSample
     down_since: float | None = None
+    models_at: float = 0.0
 
 
 def join(s: ModelServerSample, hints: Hints) -> ModelServerSample:
@@ -270,9 +316,9 @@ class ModelServerCollector:
         self._error: str | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._pool: ThreadPoolExecutor | None = None
         self._tracked: dict[int, Tracked] = {}
-        self._unread: dict[tuple[int, int | None], Unread] = {}
-        self._identify_timeouts: dict[tuple[int, int | None], int] = {}
+        self._ports: dict[int, PortState] = {}
         self._listening: dict[int, Listener] = {}
         self._published: dict[int, str] = {}
         self._found_at = self._docker_at = float("-inf")
@@ -307,8 +353,16 @@ class ModelServerCollector:
 
     def close(self) -> None:
         self._stop.set()
+        if self._pool is not None:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = None
         if self._thread is not None:
-            self._thread.join(timeout=HTTP_TIMEOUT_S + 1)
+            self._thread.join(timeout=CLOSE_JOIN_S)
+
+    def _executor(self) -> ThreadPoolExecutor:
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(max_workers=POLL_WORKERS, thread_name_prefix="llm-http")
+        return self._pool
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -322,26 +376,53 @@ class ModelServerCollector:
                 log.debug("model server poll failed: %s\n%s", type(e).__name__, where)
             self._stop.wait(max(0.0, POLL_EVERY_S - (time.monotonic() - started)))
 
+    def _poll_one(self, port: int, tr: Tracked, now: float) -> tuple[ModelServerSample | None, str | None]:
+        auth = self._auth.get(port, {})
+        if now - tr.models_at >= MODELS_REFRESH_S:
+            tr.models_at = now
+            refresh = getattr(tr.adapter, "refresh_models", None)
+            if refresh is not None:
+                refreshed = refresh(self._http, tr.at, tr.ident, auth)
+                if refreshed is not None:
+                    tr.ident = refreshed
+        try:
+            return tr.adapter.poll(self._http, tr.at, tr.ident, tr.window, auth, now), None
+        except TimeoutError:
+            return None, f"No answer within {HTTP_TIMEOUT_S:g} s"
+        except OSError:
+            return None, "The connection failed"
+
     def poll_round(self, now: float) -> None:
         hints = self._hints
         if now - self._found_at >= FIND_EVERY_S:
             self._found_at = now
             self._find(now, hints)
+        active = [
+            (port, tr) for port, tr in sorted(self._tracked.items()) if self._listening.get(port) == tr.at
+        ]
+        polled: dict[int, tuple[ModelServerSample | None, str | None]] = {}
+        if len(active) > 1:
+            pool = self._executor()
+            futs = {port: pool.submit(self._poll_one, port, tr, now) for port, tr in active}
+            for port, fut in futs.items():
+                polled[port] = fut.result()
+        elif active:
+            port, tr = active[0]
+            polled[port] = self._poll_one(port, tr, now)
         results = []
         for port, tr in sorted(self._tracked.items()):
-            if self._listening.get(port) != tr.at:
+            if port not in polled:
                 if unread := self._unread_at(port):
                     tr.last = tr.last.model_copy(update=unread.shown(port))
                 else:
                     self._down(tr, f"The server on port {port} stopped listening")
             else:
-                try:
-                    auth = self._auth.get(port, {})
-                    tr.last = tr.adapter.poll(self._http, tr.at, tr.ident, tr.window, auth, now)
-                except TimeoutError:
-                    self._down(tr, f"No answer within {HTTP_TIMEOUT_S:g} s")
-                except OSError:
-                    self._down(tr, "The connection failed")
+                sample, problem = polled[port]
+                if sample is not None:
+                    tr.last = sample
+                else:
+                    assert problem is not None
+                    self._down(tr, problem)
                 if container := self._published.get(port):
                     tr.last = tr.last.model_copy(update={"container": container})
             if tr.last.state != "down":
@@ -363,8 +444,9 @@ class ModelServerCollector:
         self._snapshot = tuple(sorted(results, key=lambda s: s.port))
 
     def _unread_at(self, port: int) -> Unread | None:
+        ps = self._ports.get(port)
         at = self._listening.get(port)
-        return self._unread.get((port, at.inode)) if at else None
+        return ps.unread if ps is not None and at is not None and ps.at == at else None
 
     @staticmethod
     def _down(tr: Tracked, problem: str) -> None:
@@ -398,43 +480,91 @@ class ModelServerCollector:
             self._discover,
         )
         self._listening = {li.port: li for li in found}
-        sockets = {(li.port, li.inode) for li in found}
-        self._unread = {key: unread for key, unread in self._unread.items() if key in sockets}
-        self._identify_timeouts = {key: n for key, n in self._identify_timeouts.items() if key in sockets}
+        self._ports = {
+            port: ps
+            for port, ps in self._ports.items()
+            if port in self._listening and ps.at == self._listening[port]
+        }
+        to_probe: list[tuple[PortState, ProcHint | None]] = []
         for at in found:
+            ps = self._ports.get(at.port)
+            if ps is None:
+                ps = self._ports[at.port] = PortState(at=at)
             tracked = self._tracked.get(at.port)
-            unread = self._unread.get((at.port, at.inode))
-            if (tracked is None or tracked.at != at) and not (unread and unread.settled):
-                self._identify(at, hints.by_port.get(at.port))
+            if tracked is not None and tracked.at == at:
+                ps.phase = PortPhase.TRACKED
+                continue
+            if ps.phase == PortPhase.IDENTIFYING or (ps.phase == PortPhase.BACKOFF and now >= ps.next_try):
+                to_probe.append((ps, hints.by_port.get(at.port)))
+        if len(to_probe) > 1:
+            pool = self._executor()
+            futs = [(ps, pool.submit(self._probe_port, ps.at, hint)) for ps, hint in to_probe]
+            for ps, fut in futs:
+                self._apply_probe(ps, fut.result(), now)
+        elif to_probe:
+            ps, hint = to_probe[0]
+            self._apply_probe(ps, self._probe_port(ps.at, hint), now)
 
-    def _identify(self, at: Listener, hint: ProcHint | None) -> None:
+    def _probe_port(
+        self, at: Listener, hint: ProcHint | None
+    ) -> tuple[str, Adapter | None, Identity | Unread | None]:
         auth = self._auth.get(at.port, {})
-        key = (at.port, at.inode)
-        self._unread.pop(key, None)
         unread = NOT_A_MODEL_SERVER
         for adapter in self._adapters:
             try:
                 got = adapter.identify(self._http, at, hint, auth)
             except NotHttp:
-                break
+                return "rejected", None, NOT_A_MODEL_SERVER
             except TimeoutError:
-                self._identify_timeouts[key] = self._identify_timeouts.get(key, 0) + 1
-                if self._identify_timeouts[key] < IDENTIFY_TIMEOUTS_BEFORE_REJECT:
-                    return
-                break
+                return "timeout", None, None
             except OSError:
                 # A port Docker publishes resets every connection until the server in its container
                 # listens, so a failed connection settles nothing and the socket is asked again.
-                self._identify_timeouts.pop(key, None)
-                return
+                return "reset", None, None
             if isinstance(got, Identity):
-                first = ModelServerSample(
-                    port=at.port, adapter=adapter.name, values={"up": 0.0}, state="down"
-                )
-                self._tracked[at.port] = Tracked(at, adapter, got, Window(), first)
-                return
+                return "tracked", adapter, got
             unread = got
             if not unread.settled:
-                self._identify_timeouts.pop(key, None)
-                break
-        self._unread[key] = unread
+                return "loading", None, unread
+        return "rejected", None, unread
+
+    def _apply_probe(
+        self,
+        ps: PortState,
+        outcome: tuple[str, Adapter | None, Identity | Unread | None],
+        now: float,
+    ) -> None:
+        kind, adapter, payload = outcome
+        if kind == "tracked":
+            assert adapter is not None and isinstance(payload, Identity)
+            first = ModelServerSample(port=ps.at.port, adapter=adapter.name, values={"up": 0.0}, state="down")
+            self._tracked[ps.at.port] = Tracked(ps.at, adapter, payload, Window(), first, models_at=now)
+            ps.phase = PortPhase.TRACKED
+            ps.timeouts = 0
+            ps.unread = None
+        elif kind == "loading":
+            assert isinstance(payload, Unread)
+            ps.phase = PortPhase.IDENTIFYING
+            ps.timeouts = 0
+            ps.unread = payload
+        elif kind == "reset":
+            ps.phase = PortPhase.IDENTIFYING
+            ps.timeouts = 0
+            ps.unread = None
+        elif kind == "timeout":
+            ps.timeouts += 1
+            if ps.timeouts < IDENTIFY_TIMEOUTS_BEFORE_REJECT:
+                ps.phase = PortPhase.IDENTIFYING
+                ps.unread = None
+            else:
+                delay = min(
+                    IDENTIFY_BACKOFF_MAX_S,
+                    IDENTIFY_BACKOFF_BASE_S * (2 ** (ps.timeouts - IDENTIFY_TIMEOUTS_BEFORE_REJECT)),
+                )
+                ps.phase = PortPhase.BACKOFF
+                ps.next_try = now + delay
+                ps.unread = NOT_A_MODEL_SERVER
+        else:
+            assert isinstance(payload, Unread)
+            ps.phase = PortPhase.REJECTED
+            ps.unread = payload

@@ -23,7 +23,14 @@ class Series(NamedTuple):
     value: float
 
 
-_LINE = re.compile(r"([A-Za-z_:][A-Za-z0-9_:]*)\s*(?:\{(.*)\})?\s+(\S+)(?:\s+-?\d+)?\s*$")
+_LINE = re.compile(
+    r"([A-Za-z_:][A-Za-z0-9_:]*)\s*"
+    r'(?:\{((?:[^}"]|"(?:[^"\\]|\\.)*")*)\})?'
+    r"\s+(\S+)"
+    r"(?:\s+-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)?"
+    r"(?:\s+#.*)?"
+    r"\s*$"
+)
 _LABEL = re.compile(r'\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"((?:[^"\\]|\\.)*)"\s*,?')
 _ESCAPE = re.compile(r"\\(.)")
 _UNESCAPED = {"n": "\n"}

@@ -46,6 +46,35 @@ def p99(lat: array) -> float:
     return s[min(len(s) - 1, int(len(s) * 0.99))] if s else 0.0
 
 
+def _pwrite_all(fd: int, buf: mmap.mmap, off: int) -> None:
+    size = len(buf)
+    done = 0
+    view = memoryview(buf)
+    try:
+        while done < size:
+            n = os.pwrite(fd, view[done:], off + done)
+            if n <= 0:
+                raise OSError("short pwrite (0 bytes written)")
+            done += n
+    finally:
+        view.release()
+
+
+def _preadv_all(fd: int, buf: mmap.mmap, off: int) -> int:
+    size = len(buf)
+    done = 0
+    view = memoryview(buf)
+    try:
+        while done < size:
+            n = os.preadv(fd, [view[done:]], off + done)
+            if n <= 0:
+                raise OSError("unexpected EOF during preadv")
+            done += n
+    finally:
+        view.release()
+    return done
+
+
 def seq_write(path: str, size: int) -> tuple[float, float, int, array, bool]:
     fd, direct = open_file(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
     buf = mmap.mmap(-1, SEQ_BS)
@@ -55,11 +84,12 @@ def seq_write(path: str, size: int) -> tuple[float, float, int, array, bool]:
         t0 = time.perf_counter()
         for off in range(0, size, SEQ_BS):
             t = time.perf_counter()
-            os.pwrite(fd, buf, off)
+            _pwrite_all(fd, buf, off)
             lat.append((time.perf_counter() - t) * 1e6)
         os.fsync(fd)
         elapsed = time.perf_counter() - t0
     finally:
+        buf.close()
         os.close(fd)
     return size, elapsed, size // SEQ_BS, lat, direct
 
@@ -74,7 +104,7 @@ def seq_read(path: str, size: int, runtime: float) -> tuple[float, float, int, a
         deadline = t0 + runtime
         while True:
             t = time.perf_counter()
-            n = os.preadv(fd, [buf], off)
+            n = _preadv_all(fd, buf, off)
             lat.append((time.perf_counter() - t) * 1e6)
             done, ops = done + n, ops + 1
             off = off + SEQ_BS if off + SEQ_BS < size else 0
@@ -82,16 +112,17 @@ def seq_read(path: str, size: int, runtime: float) -> tuple[float, float, int, a
                 break
         elapsed = time.perf_counter() - t0
     finally:
+        buf.close()
         os.close(fd)
     return done, elapsed, ops, lat, direct
 
 
-def _rand_worker(path: str, size: int, write: bool, i: int, go, stop_at, q) -> None:
+def _rand_worker(path: str, lat_path: str, size: int, write: bool, i: int, ready_q, go, stop_at, q) -> None:
     on_sigterm()
     try:
         fd, direct = open_file(path, os.O_RDWR if write else os.O_RDONLY)
     except OSError as e:
-        q.put((i, str(e)))
+        ready_q.put((i, str(e)))
         return
     rng = random.Random(1000 + i)
     blocks = size // RAND_BS
@@ -100,52 +131,96 @@ def _rand_worker(path: str, size: int, write: bool, i: int, go, stop_at, q) -> N
         buf.write(os.urandom(RAND_BS))
     lat, n = array("f"), 0
     try:
+        ready_q.put((i, None))
         go.wait()
         stop = stop_at.value
+        if stop <= 0:
+            return
         while True:
             off = rng.randrange(blocks) * RAND_BS
             t = time.perf_counter()
             if write:
-                os.pwrite(fd, buf, off)
+                _pwrite_all(fd, buf, off)
             else:
-                os.preadv(fd, [buf], off)
+                _preadv_all(fd, buf, off)
             lat.append((time.perf_counter() - t) * 1e6)
             n += 1
             if t >= stop:
                 break
-        q.put((i, (n, time.perf_counter(), direct, lat.tobytes())))
+        end_t = time.perf_counter()
+        with open(lat_path, "wb") as lf:
+            lat.tofile(lf)
+        q.put((i, (n, end_t, direct, lat_path)))
     except OSError as e:
         q.put((i, str(e)))
     finally:
+        buf.close()
         os.close(fd)
+
+
+def _stop_procs(procs: list) -> None:
+    for p in procs:
+        if p.is_alive():
+            p.terminate()
+    for p in procs:
+        p.join(2)
+    for p in procs:
+        if p.is_alive():
+            p.kill()
+            p.join(1)
 
 
 def rand_io(path: str, size: int, runtime: float, threads: int, write: bool):
     """QD1 4 KiB I/O from ``threads`` forked workers (one GIL each, so the GIL never queues the I/O
     or inflates its latency); the clock runs from the start signal to the last worker's last I/O."""
     ctx = mp.get_context("fork")
-    go, stop_at, q = ctx.Event(), ctx.Value("d", 0.0), ctx.Queue()
+    ready_q, go, stop_at, q = ctx.Queue(), ctx.Event(), ctx.Value("d", 0.0), ctx.Queue()
+    lat_paths = [f"{path}.lat.{i}" for i in range(threads)]
     procs = [
-        ctx.Process(target=_rand_worker, args=(path, size, write, i, go, stop_at, q), daemon=True)
+        ctx.Process(
+            target=_rand_worker,
+            args=(path, lat_paths[i], size, write, i, ready_q, go, stop_at, q),
+            daemon=True,
+        )
         for i in range(threads)
     ]
-    for p in procs:
-        p.start()
-    t0 = time.perf_counter()
-    stop_at.value = t0 + runtime  # CLOCK_MONOTONIC: one clock for every process
-    go.set()
     outs = []
     try:
+        for p in procs:
+            p.start()
         for _ in procs:
-            i, out = q.get(timeout=runtime + 30)
+            try:
+                i, err = ready_q.get(timeout=15)
+            except queue.Empty:
+                raise OSError("a random I/O worker failed to initialize") from None
+            if err is not None:
+                raise OSError(f"worker {i}: {err}")
+        t0 = time.perf_counter()
+        stop_at.value = t0 + runtime  # CLOCK_MONOTONIC: one clock for every process
+        go.set()
+        for _ in procs:
+            try:
+                i, out = q.get(timeout=runtime + 30)
+            except queue.Empty:
+                raise OSError("a random I/O worker exited without reporting") from None
             if isinstance(out, str):
                 raise OSError(f"worker {i}: {out}")
             outs.append(out)
-    except queue.Empty:
-        raise OSError("a random I/O worker exited without reporting") from None
-    finally:
         for p in procs:
             p.join(5)
+    except BaseException:
+        go.set()
+        _stop_procs(procs)
+        raise
+    finally:
+        _stop_procs(procs)
+        merged = array("f")
+        for o in outs:
+            with contextlib.suppress(OSError), open(o[3], "rb") as lf:
+                merged.frombytes(lf.read())
+        for lp in lat_paths:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(lp)
     elapsed = max(o[1] for o in outs) - t0
     if write:
         t = time.perf_counter()
@@ -156,9 +231,6 @@ def rand_io(path: str, size: int, runtime: float, threads: int, write: bool):
             os.close(fd)
         elapsed += time.perf_counter() - t
     ops = sum(o[0] for o in outs)
-    merged = array("f")
-    for o in outs:
-        merged.frombytes(o[3])
     return ops * RAND_BS, elapsed, ops, merged, all(o[2] for o in outs)
 
 

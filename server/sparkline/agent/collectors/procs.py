@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import pwd
 import re
-import socket
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from ...common.schema import ProcSample
+from ..docker_client import DOCKER_SOCK, DOCKER_TTL_S, docker_get
 from ..sources import RootFs, Sources
 from . import Caps
 
@@ -23,8 +22,19 @@ log = logging.getLogger(__name__)
 TOP_N = 10
 MAX_PROCS = 25
 CMDLINE_MAX = 300
-DOCKER_SOCK = "/var/run/docker.sock"
-DOCKER_TTL_S = 30.0
+__all__ = [
+    "DOCKER_SOCK",
+    "DOCKER_TTL_S",
+    "ProcsCollector",
+    "container_id",
+    "container_names",
+    "detect_model",
+    "docker_get",
+    "parse_pid_stat",
+    "redact_argv",
+    "scan_procs",
+    "select_top",
+]
 
 _CONTAINER_ID = re.compile(r"(?:docker-|cri-containerd-|crio-|/docker/|/kubepods[^\n]*/)([0-9a-f]{64})")
 _HF = re.compile(r"models--[^/\s]+?--([^/\s]+)")
@@ -47,6 +57,7 @@ _SECRET_TEXT = [
     (re.compile(r"(://[^:/@\s]+:)[^@\s]+@"), r"\1***@"),  # user:password@ in URLs
 ]
 REDACTED = "***"
+_CLI_FLAG = re.compile(r"^--[A-Za-z]|^-[A-Za-z]$")
 
 
 def redact_argv(argv: list[str]) -> list[str]:
@@ -54,7 +65,7 @@ def redact_argv(argv: list[str]) -> list[str]:
     out: list[str] = []
     hide_next = False
     for arg in argv:
-        if hide_next and not arg.startswith("-"):
+        if hide_next and not _CLI_FLAG.match(arg):
             out.append(REDACTED)
             hide_next = False
             continue
@@ -103,22 +114,6 @@ def select_top(rows: dict[int, dict]) -> list[int]:
     return out[:MAX_PROCS]
 
 
-def docker_get(path: str, sock_path: str = DOCKER_SOCK, timeout: float = 1.0) -> Any:
-    """Minimal HTTP/1.0 GET against the Docker Engine API over its unix socket."""
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(timeout)
-        s.connect(sock_path)
-        s.sendall(f"GET {path} HTTP/1.0\r\nHost: docker\r\n\r\n".encode())
-        chunks = []
-        while b := s.recv(65536):
-            chunks.append(b)
-    head, _, body = b"".join(chunks).partition(b"\r\n\r\n")
-    status = head.split(b"\r\n", 1)[0]
-    if b" 200 " not in status + b" ":
-        raise OSError(f"docker API {path}: {status.decode(errors='replace')}")
-    return json.loads(body)
-
-
 def container_names(containers: list[dict]) -> dict[str, str]:
     return {c["Id"]: (c.get("Names") or ["/" + c["Id"][:12]])[0].lstrip("/") for c in containers}
 
@@ -136,7 +131,9 @@ def scan_procs(fs: RootFs) -> dict[int, tuple[str, int, int, int]]:
     for d in fs.listdir("/proc"):
         if d.isdigit():
             try:
-                fd = os.open(fs.host_path(f"/proc/{d}/stat"), os.O_RDONLY)  # ~35% cheaper than open()
+                fd = os.open(
+                    fs.host_path(f"/proc/{d}/stat"), os.O_RDONLY | os.O_CLOEXEC
+                )  # ~35% cheaper than open()
                 try:
                     out[int(d)] = parse_pid_stat(os.read(fd, 4096))
                 finally:

@@ -482,15 +482,25 @@ def facts_of(src: Sources) -> Facts:
 
 
 def _session_facts(facts: Facts) -> Facts:
-    me = pwd.getpwuid(os.getuid())
+    extra_users: list[User] = []
+    try:
+        me = pwd.getpwuid(os.getuid())
+    except KeyError:
+        name = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+        home = os.environ.get("HOME") or ""
+        if name or home:
+            extra_users.append(User(name, home, ""))
+    else:
+        extra_users.append(User(me.pw_name, me.pw_dir, me.pw_gecos))
+        try:
+            home_dir = str(Path.home())
+        except RuntimeError:
+            home_dir = me.pw_dir
+        extra_users.append(User(me.pw_name, home_dir, me.pw_gecos))
     return replace(
         facts,
         hostnames=(*facts.hostnames, socket.gethostname()),
-        users=(
-            *facts.users,
-            User(me.pw_name, me.pw_dir, me.pw_gecos),
-            User(me.pw_name, str(Path.home()), me.pw_gecos),
-        ),
+        users=(*facts.users, *extra_users),
     )
 
 

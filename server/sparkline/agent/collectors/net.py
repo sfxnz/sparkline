@@ -26,9 +26,11 @@ import psutil
 from ...common.netutil import default_route_iface
 from ...common.schema import NetIfInfo, NetSample, Unsupported
 from ..sources import EthReader, RootFs, Sources
-from . import SLOW_EVERY_S, Caps, counter_delta, slow_due
+from . import SLOW_EVERY_S, Caps, PeriodicCache, counter_delta, slow_due
 
 log = logging.getLogger(__name__)
+
+RDMA_MISMATCH_FAST_TRIES = 3
 
 RDMA_DATA = ("counters/port_rcv_data", "counters/port_xmit_data")  # 4-byte words
 DROPS = ["rx_discards_phy", "tx_discards_phy"]
@@ -197,7 +199,8 @@ class _If:
         self.speed: int | None = None  # re-read only when the link comes up (mlx5 speed reads are costly)
         self.rdma_state: str | None = None
         self.rdma_rate: str | None = None
-        self.rdma_t = -SLOW_EVERY_S
+        self.rdma_cache: PeriodicCache[tuple[str, str | None]] = PeriodicCache(SLOW_EVERY_S)
+        self.rdma_mismatch = 0
 
 
 class NetCollector:
@@ -260,12 +263,25 @@ class NetCollector:
                 log.warning("%s: RDMA data counters unreadable (%s); RDMA traffic will be missed", i.name, e)
         if not phy_owner:  # another function of this physical port already reports the PHY counters
             return
+        eth: EthReader | None = None
         try:
-            i.eth = self._ethtool(i.name, DROPS + ERRORS)
-            i.eth.read()
+            eth = self._ethtool(i.name, DROPS + ERRORS)
+            eth.read()
+            i.eth = eth
         except OSError as e:
             log.warning("%s: ethtool PHY counters unavailable (%s)", i.name, e)
+            if eth is not None and (close := getattr(eth, "close", None)) is not None:
+                with contextlib.suppress(OSError):
+                    close()
             i.eth = None
+
+    def close(self) -> None:
+        for i in self.ifaces:
+            if i.eth is not None:
+                if (close := getattr(i.eth, "close", None)) is not None:
+                    with contextlib.suppress(OSError):
+                        close()
+                i.eth = None
 
     def _speed(self, name: str) -> int | None:
         try:
@@ -308,11 +324,20 @@ class NetCollector:
         except OSError:
             up = False
         # Each state or rate read is a firmware query, and a RoCE port's state follows its link.
-        if i.info.rdma_device and (up != (i.rdma_state == "ACTIVE") or slow_due(i.rdma_t, time.monotonic())):
-            base = f"/sys/class/infiniband/{i.info.rdma_device}/ports/1/"
-            state = parse_rdma_state(self.fs.read(base + "state"))
-            i.rdma_rate = self.fs.read(base + "rate").strip() if state == "ACTIVE" else None
-            i.rdma_state, i.rdma_t = state, time.monotonic()
+        # Allow a few fast retries when operstate and RDMA state disagree (link transition), then back off
+        # to SLOW_EVERY_S so a permanently down RoCE port never triggers 1 Hz firmware queries.
+        if i.info.rdma_device:
+            disagrees = up != (i.rdma_state == "ACTIVE")
+            if not disagrees:
+                i.rdma_mismatch = 0
+            now_rdma = time.monotonic()
+            if (disagrees and i.rdma_mismatch < RDMA_MISMATCH_FAST_TRIES) or i.rdma_cache.due(now_rdma):
+                base = f"/sys/class/infiniband/{i.info.rdma_device}/ports/1/"
+                state = parse_rdma_state(self.fs.read(base + "state"))
+                rate = self.fs.read(base + "rate").strip() if state == "ACTIVE" else None
+                i.rdma_state, i.rdma_rate = state, rate
+                i.rdma_cache.record((state, rate), time.monotonic())
+                i.rdma_mismatch = i.rdma_mismatch + 1 if up != (state == "ACTIVE") else 0
         if not up:  # no cable / link down: skip counter reads; restart rates from 0 when it comes back
             i.prev, i.prev_t, i.speed = {}, None, None
             return NetSample(name=i.name, up=False, rx_bps=0.0, tx_bps=0.0, rdma_state=i.rdma_state)
