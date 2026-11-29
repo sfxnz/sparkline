@@ -3,24 +3,42 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ApiError, benchApi, problemOf } from '../../lib/api';
 import type { BenchRun, BenchSpec, Problem } from '../../lib/types';
-import { serverNow, useCluster } from '../../store/cluster';
-import { useConnection } from '../../store/connection';
 import { MAX_RUNS, useBench } from '../../store/bench';
+import { serverNow } from '../../store/cluster';
+import { useConnection } from '../../store/connection';
+import { onSessionChange } from '../../store/session';
 import { isActive, type GpuIndex } from './model';
 
 export type Load<T> = { state: 'loading' } | { state: 'ready'; data: T } | { state: 'error'; problem: Problem };
+
+const isDisconnected = () => {
+  const st = useConnection.getState().status;
+  return st === 'offline' || st === 'unauthorized' || st === 'reconnecting';
+};
+
+const canPollNow = () => (typeof document === 'undefined' || !document.hidden) && !isDisconnected();
 
 // ------------------------------------------------------------------------------------------------ catalog
 
 const CATALOG_REFRESH_MS = 15_000; // availability follows nodes going offline and coming back
 let catalogCache: BenchSpec[] | null = null;
+let listLoaded = false;
 
-export function useCatalog(): { load: Load<BenchSpec[]>; reload: () => void } {
-  const [load, setLoad] = useState<Load<BenchSpec[]>>(catalogCache ? { state: 'ready', data: catalogCache } : { state: 'loading' });
+onSessionChange(() => {
+  catalogCache = null;
+  listLoaded = false;
+});
+
+/** Benchmark catalog. Pass `poll: true` on the home/catalog view to keep node availability fresh. */
+export function useCatalog(options?: { poll?: boolean }): { load: Load<BenchSpec[]>; reload: () => void } {
+  const poll = options?.poll ?? false;
+  const [load, setLoad] = useState<Load<BenchSpec[]>>(() => (catalogCache ? { state: 'ready', data: catalogCache } : { state: 'loading' }));
   const [nonce, setNonce] = useState(0);
-  const live = useConnection((s) => s.status === 'live');
+
   useEffect(() => {
     let cancelled = false;
+    let timer: ReturnType<typeof setInterval> | null = null;
+
     const fetchOnce = () => {
       benchApi.catalog().then(
         (data) => {
@@ -30,55 +48,132 @@ export function useCatalog(): { load: Load<BenchSpec[]>; reload: () => void } {
         },
         (e: unknown) => {
           if (cancelled) return;
-          // A failed refresh keeps the catalog on screen; only a first load shows the problem.
+          // A failed background refresh keeps the catalog on screen; a first load or manual reload shows the problem.
           setLoad((prev) => (prev.state === 'ready' ? prev : { state: 'error', problem: problemOf(e, 'load the benchmark catalog') }));
         },
       );
     };
-    fetchOnce();
-    const t = setInterval(fetchOnce, CATALOG_REFRESH_MS);
+
+    const stopTimer = () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+
+    const syncTimer = () => {
+      stopTimer();
+      if (poll && canPollNow()) {
+        timer = setInterval(() => {
+          if (canPollNow()) fetchOnce();
+        }, CATALOG_REFRESH_MS);
+      }
+    };
+
+    // Always run on manual reload or initial uncached load; skip doomed fetches if already offline with cache.
+    if (nonce > 0 || !catalogCache || canPollNow()) {
+      fetchOnce();
+    }
+    syncTimer();
+
+    // Pause polling while disconnected or hidden; refresh once on reconnect/return without firing on live -> offline.
+    let wasDisconnected = isDisconnected();
+    const unsubConn = useConnection.subscribe(() => {
+      const disconnected = isDisconnected();
+      if (disconnected === wasDisconnected) return;
+      wasDisconnected = disconnected;
+      if (!disconnected) {
+        if (typeof document === 'undefined' || !document.hidden) fetchOnce();
+        syncTimer();
+      } else {
+        stopTimer();
+      }
+    });
+
+    const onVis = () => {
+      if (!poll) return;
+      if (canPollNow()) {
+        fetchOnce();
+        syncTimer();
+      } else {
+        stopTimer();
+      }
+    };
+    if (poll && typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis);
+
     return () => {
       cancelled = true;
-      clearInterval(t);
+      stopTimer();
+      unsubConn();
+      if (poll && typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis);
     };
-  }, [nonce, live]);
+  }, [nonce, poll]);
+
   const reload = useCallback(() => {
     setLoad({ state: 'loading' });
     setNonce((n) => n + 1);
   }, []);
+
   return { load, reload };
 }
 
 // ------------------------------------------------------------------------------------------------ run list
 
-let listLoaded = false;
-
 /** Fill the bench store from GET /api/v1/bench/runs (again after every reconnect). */
 export function useRunList(): { state: 'loading' | 'ready' | 'error'; problem: Problem | null; reload: () => void } {
-  const [state, setState] = useState<{ state: 'loading' | 'ready' | 'error'; problem: Problem | null }>({ state: listLoaded ? 'ready' : 'loading', problem: null });
+  const [state, setState] = useState<{ state: 'loading' | 'ready' | 'error'; problem: Problem | null }>(() => ({
+    state: listLoaded ? 'ready' : 'loading',
+    problem: null,
+  }));
   const [nonce, setNonce] = useState(0);
-  const live = useConnection((s) => s.status === 'live');
+
   useEffect(() => {
-    if (!live && listLoaded) return;
     let cancelled = false;
-    benchApi.runs({ limit: MAX_RUNS }).then(
-      (runs) => {
-        if (cancelled) return;
-        useBench.getState().upsertMany(runs);
-        listLoaded = true;
-        setState({ state: 'ready', problem: null });
-      },
-      (e: unknown) => {
-        if (cancelled) return;
-        if (!listLoaded) setState({ state: 'error', problem: problemOf(e, 'load benchmark history') });
-      },
-    );
-    return () => { cancelled = true; };
-  }, [live, nonce]);
+
+    const fetchOnce = () => {
+      benchApi.runs({ limit: MAX_RUNS }).then(
+        (runs) => {
+          if (cancelled) return;
+          useBench.getState().upsertMany(runs);
+          listLoaded = true;
+          setState({ state: 'ready', problem: null });
+        },
+        (e: unknown) => {
+          if (cancelled) return;
+          setState((prev) =>
+            !listLoaded || prev.state === 'loading'
+              ? { state: 'error', problem: problemOf(e, 'load benchmark history') }
+              : prev,
+          );
+        },
+      );
+    };
+
+    // Fetch on manual reload, initial uncached mount, or while live. Never leave reload() stuck in 'loading'.
+    if (nonce > 0 || !listLoaded || !isDisconnected()) {
+      fetchOnce();
+    }
+
+    // Re-fetch when connection recovers to live; do NOT fire a doomed fetch on live -> disconnected.
+    let wasLive = useConnection.getState().status === 'live';
+    const unsubConn = useConnection.subscribe((s) => {
+      const nowLive = s.status === 'live';
+      if (nowLive === wasLive) return;
+      wasLive = nowLive;
+      if (nowLive) fetchOnce();
+    });
+
+    return () => {
+      cancelled = true;
+      unsubConn();
+    };
+  }, [nonce]);
+
   const reload = useCallback(() => {
     setState({ state: 'loading', problem: null });
     setNonce((n) => n + 1);
   }, []);
+
   return { ...state, reload };
 }
 
@@ -92,54 +187,87 @@ const POLL_MS = 3_000;
  */
 export function useRun(id: string): { run: BenchRun | undefined; missing: Problem | null; gone: boolean; refetch: () => void } {
   const run = useBench((s) => s.runs[id]);
-  const [missing, setMissing] = useState<Problem | null>(null);
-  const [gone, setGone] = useState(false); // the console answered 404: retrying cannot help
+  const [errState, setErrState] = useState<{ id: string; missing: Problem | null; gone: boolean }>({ id, missing: null, gone: false });
   const [nonce, setNonce] = useState(0);
+
+  const missing = errState.id === id ? errState.missing : null;
+  const gone = errState.id === id ? errState.gone : false;
   const pending = id.startsWith(PENDING_PREFIX);
-  const active = run ? isActive(run.status) : true;
+  // Stop polling immediately once the console reports 404 (gone).
+  const active = !gone && (run ? isActive(run.status) : true);
 
   useEffect(() => {
-    if (pending) return;
+    if (pending || gone) return;
     let cancelled = false;
     let lastSeen = Date.now();
     let lastRun = useBench.getState().runs[id];
+    let timer: ReturnType<typeof setInterval> | null = null;
+
+    const stopTimer = () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+
     const fetchOnce = () => {
       benchApi.run(id).then(
         (r) => {
           if (cancelled) return;
-          setMissing(null);
-          setGone(false);
+          setErrState({ id, missing: null, gone: false });
           useBench.getState().upsert(r);
         },
         (e: unknown) => {
           if (cancelled) return;
           if (e instanceof ApiError && e.status === 404) {
+            stopTimer();
             useBench.getState().remove(id);
-            setGone(true);
-            setMissing({ message: 'This benchmark run no longer exists', cause: 'It was deleted, or the link is from another console.', fix: 'Open the history to pick another run.' });
-          } else if (!useBench.getState().runs[id]) setMissing(problemOf(e, 'load this benchmark run'));
+            setErrState({
+              id,
+              gone: true,
+              missing: {
+                message: 'This benchmark run no longer exists',
+                cause: 'It was deleted, or the link is from another console.',
+                fix: 'Open the history to pick another run.',
+              },
+            });
+          } else if (!useBench.getState().runs[id]) {
+            setErrState({ id, gone: false, missing: problemOf(e, 'load this benchmark run') });
+          }
         },
       );
     };
+
     fetchOnce();
     if (!active) return () => { cancelled = true; };
+
     const unsub = useBench.subscribe((s) => {
       if (s.runs[id] !== lastRun) {
         lastRun = s.runs[id];
         lastSeen = Date.now();
       }
     });
-    const t = setInterval(() => {
+
+    timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      const st = useConnection.getState().status;
+      if (st === 'offline' || st === 'unauthorized') return;
       if (Date.now() - lastSeen >= POLL_MS) fetchOnce();
     }, POLL_MS);
+
     return () => {
       cancelled = true;
-      clearInterval(t);
+      stopTimer();
       unsub();
     };
-  }, [id, pending, active, nonce]);
+  }, [id, pending, active, gone, nonce]);
 
-  return { run, missing: run ? null : missing, gone: !run && (gone || pending), refetch: () => { setNonce((n) => n + 1); } };
+  const refetch = useCallback(() => {
+    setErrState({ id, missing: null, gone: false });
+    setNonce((n) => n + 1);
+  }, [id]);
+
+  return { run, missing: run ? null : missing, gone: !run && (gone || pending), refetch };
 }
 
 // ------------------------------------------------------------------------------------------------ start a run
@@ -187,12 +315,14 @@ export function startRun(spec: BenchSpec, nodes: string[], params: Record<string
     },
     (e: unknown) => {
       const finished = serverNow();
-      // Replace (not merge): the placeholder moves from queued to failed.
-      useBench.setState((s) => ({ runs: { ...s.runs, [id]: { ...placeholder, status: 'failed', finished_ts: finished, phase: '', error: problemOf(e, `start ${spec.name}`) } } }));
+      useBench.getState().upsert({
+        ...placeholder,
+        status: 'failed',
+        finished_ts: finished,
+        phase: '',
+        error: problemOf(e, `start ${spec.name}`),
+      });
     },
   );
   return id;
 }
-
-/** Ids of every node the console knows, in console order. */
-export const useNodeOrder = () => useCluster((s) => s.order);

@@ -1,13 +1,30 @@
 // Shareable summary card: drawn to a canvas at 2x in the current theme's colours, previewed in a dialog, saved as a
 // PNG or copied to the clipboard (where the browser allows images on the clipboard).
 import { Check, Copy, Download } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useThemeVersion } from '../../charts/theme';
 import { Button } from '../../design/components/Button';
 import { Dialog } from '../../design/components/Dialog';
+import { ProblemState } from '../../design/components/ProblemState';
+import { useCopy } from '../../design/copy';
 import type { BenchRun, BenchSpec } from '../../lib/types';
 import { useCluster } from '../../store/cluster';
-import { formatDateTime, headlineResults, MODELLED_MARK, modelledNote, modelledOn, modelledResults, nodesText, paramsSummary, resultDelta, runFacts, servedModel, signedFormat, unitText } from './model';
+import {
+  formatDateTime,
+  headlineResults,
+  MODELLED_MARK,
+  modelledNote,
+  modelledOn,
+  modelledResults,
+  nodesText,
+  paramsSummary,
+  resultDelta,
+  runFacts,
+  safeIsoTime,
+  servedModel,
+  signedFormat,
+  unitText,
+} from './model';
 
 export const CARD_W = 600;
 export const CARD_H = 340;
@@ -35,7 +52,7 @@ function wrap2(ctx: CanvasRenderingContext2D, text: string, max: number): string
   return [first, fit(ctx, words.join(' '), max)].filter(Boolean);
 }
 
-export function drawShareCard(canvas: HTMLCanvasElement, run: BenchRun, spec: BenchSpec | undefined, regressionPct: number): void {
+export function drawShareCard(canvas: HTMLCanvasElement, run: BenchRun, spec: BenchSpec | undefined, regressionPct: number): boolean {
   const cs = getComputedStyle(document.documentElement);
   const v = (name: string, fb: string) => cs.getPropertyValue(name).trim() || fb;
   const font = v('--font-sans', 'system-ui, sans-serif');
@@ -54,7 +71,7 @@ export function drawShareCard(canvas: HTMLCanvasElement, run: BenchRun, spec: Be
   canvas.width = CARD_W * SCALE;
   canvas.height = CARD_H * SCALE;
   const ctx = canvas.getContext('2d');
-  if (!ctx) return;
+  if (!ctx) return false;
   ctx.setTransform(SCALE, 0, 0, SCALE, 0, 0);
   ctx.clearRect(0, 0, CARD_W, CARD_H);
 
@@ -167,46 +184,104 @@ export function drawShareCard(canvas: HTMLCanvasElement, run: BenchRun, spec: Be
   ctx.textAlign = 'right';
   ctx.fillText(`Run ${run.id.slice(0, 8)}`, CARD_W - pad, envY);
   ctx.textAlign = 'left';
+  return true;
 }
 
 const canCopyImages = () => typeof ClipboardItem !== 'undefined' && 'clipboard' in navigator && typeof navigator.clipboard.write === 'function';
 
+type CardState =
+  | { status: 'loading' }
+  | { status: 'ready'; url: string; blob: Blob }
+  | { status: 'error' };
+
 export function ShareCardDialog({ run, spec, onClose }: { run: BenchRun; spec: BenchSpec | undefined; onClose: () => void }) {
   const theme = useThemeVersion();
-  const regressionPct = useCluster((s) => s.cluster?.settings.regression_pct ?? 5);
-  const [png, setPng] = useState<{ url: string; blob: Blob } | null>(null);
-  const [copied, setCopied] = useState<'idle' | 'done' | 'failed'>('idle');
+  const settingPct = useCluster((s) => s.cluster?.settings.regression_pct ?? 5);
+  // Match RunView: honour the threshold recorded with this run over the current setting.
+  const regressionPct = typeof run.metadata.regression_pct === 'number' ? run.metadata.regression_pct : settingPct;
+  const [card, setCard] = useState<CardState>({ status: 'loading' });
+  const [retryNonce, setRetryNonce] = useState(0);
+  const { copied: textCopied, copy: copySummaryText } = useCopy();
+  const [imgCopy, setImgCopy] = useState<{ url: string; state: 'done' | 'failed' } | null>(null);
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      clearTimeout(copyTimer.current);
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
-    void document.fonts.ready.then(() => {
+    clearTimeout(copyTimer.current);
+    const fontsReady = Promise.resolve(document.fonts.ready).catch(() => undefined);
+    void fontsReady.then(() => {
       if (cancelled) return;
       const canvas = document.createElement('canvas');
-      drawShareCard(canvas, run, spec, regressionPct);
+      if (!drawShareCard(canvas, run, spec, regressionPct)) {
+        setCard({ status: 'error' });
+        return;
+      }
       canvas.toBlob((blob) => {
-        if (!blob || cancelled) return;
-        setPng({ url: URL.createObjectURL(blob), blob });
+        if (cancelled) return;
+        if (!blob) {
+          setCard({ status: 'error' });
+          return;
+        }
+        setCard({ status: 'ready', url: URL.createObjectURL(blob), blob });
       }, 'image/png');
     });
     return () => { cancelled = true; };
-  }, [run, spec, regressionPct, theme]);
-  // Revoke a PNG only once its replacement is shown (or on close), so the download link never points at a revoked URL.
-  useEffect(() => () => { if (png) URL.revokeObjectURL(png.url); }, [png]);
+  }, [run, spec, regressionPct, theme, retryNonce]);
 
-  const fileName = `sparkline-${run.bench_id}-${new Date((run.finished_ts ?? run.created_ts) * 1000).toISOString().slice(0, 10)}.png`;
-  const copy = () => {
-    if (!png) return;
-    navigator.clipboard.write([new ClipboardItem({ 'image/png': png.blob })]).then(
-      () => { setCopied('done'); },
-      () => { setCopied('failed'); },
-    );
-  };
+  // Revoke a PNG only once its replacement is shown (or on close), so the download link never points at a revoked URL.
+  const pngUrl = card.status === 'ready' ? card.url : null;
+  useEffect(() => () => { if (pngUrl) URL.revokeObjectURL(pngUrl); }, [pngUrl]);
+
+  // Automatically resets to 'idle' whenever a new PNG is generated (e.g. theme switch).
+  const imgCopied = pngUrl && imgCopy?.url === pngUrl ? imgCopy.state : 'idle';
+
+  const dateTag = safeIsoTime(run.finished_ts ?? run.created_ts)?.slice(0, 10) ?? 'run';
+  const fileName = `sparkline-${run.bench_id}-${dateTag}.png`;
+
   const heads = headlineResults(run.results, 3)
     .map((r) => {
       const on = modelledOn(r.extras);
       return `${r.label} ${signedFormat(r)(r.value)} ${unitText(r.unit)}${on ? ` (modelled on ${on})` : ''}`;
     })
     .join(', ');
+  const summaryText = `${spec?.name ?? run.bench_id} on ${nodesText(run.bench_id, run.nodes)}${heads ? `: ${heads}` : ''}`;
+
+  const copyImage = () => {
+    if (card.status !== 'ready') return;
+    const targetUrl = card.url;
+    navigator.clipboard.write([new ClipboardItem({ 'image/png': card.blob })]).then(
+      () => {
+        if (!mounted.current) return;
+        setImgCopy({ url: targetUrl, state: 'done' });
+        clearTimeout(copyTimer.current);
+        copyTimer.current = setTimeout(() => { if (mounted.current) setImgCopy(null); }, 2000);
+      },
+      () => {
+        if (!mounted.current) return;
+        setImgCopy({ url: targetUrl, state: 'failed' });
+        clearTimeout(copyTimer.current);
+        copyTimer.current = setTimeout(() => { if (mounted.current) setImgCopy(null); }, 4000);
+      },
+    );
+  };
+
+  const statusMsg =
+    imgCopied === 'done'
+      ? 'Copied to the clipboard'
+      : imgCopied === 'failed'
+        ? 'The browser blocked the clipboard — download instead'
+        : textCopied?.key === 'summary'
+          ? textCopied.ok ? 'Copied summary text' : 'The browser blocked the clipboard'
+          : '';
 
   return (
     <Dialog
@@ -217,14 +292,18 @@ export function ShareCardDialog({ run, spec, onClose }: { run: BenchRun; spec: B
       description="A summary of this run in the current theme, ready to paste into a chat or a report."
       footer={
         <>
-          <span className="bench-share__status" role="status">
-            {copied === 'done' ? 'Copied to the clipboard' : copied === 'failed' ? 'The browser blocked the clipboard — download instead' : ''}
-          </span>
+          <span className="bench-share__status" role="status">{statusMsg}</span>
           {canCopyImages() ? (
-            <Button variant="secondary" icon={copied === 'done' ? <Check /> : <Copy />} disabled={!png} onClick={copy}>Copy image</Button>
-          ) : null}
-          {png ? (
-            <a className="btn btn--primary btn--md" href={png.url} download={fileName}>
+            <Button variant="secondary" icon={imgCopied === 'done' ? <Check /> : <Copy />} disabled={card.status !== 'ready'} onClick={copyImage}>
+              Copy image
+            </Button>
+          ) : (
+            <Button variant="secondary" icon={textCopied?.ok ? <Check /> : <Copy />} onClick={() => { copySummaryText('summary', summaryText); }}>
+              Copy summary
+            </Button>
+          )}
+          {card.status === 'ready' ? (
+            <a className="btn btn--primary btn--md" href={card.url} download={fileName}>
               <span className="btn__icon" aria-hidden="true"><Download /></span>Download PNG
             </a>
           ) : (
@@ -234,7 +313,20 @@ export function ShareCardDialog({ run, spec, onClose }: { run: BenchRun; spec: B
       }
     >
       <div className="bench-share__preview" style={{ aspectRatio: `${CARD_W} / ${CARD_H}` }}>
-        {png ? <img src={png.url} width={CARD_W} height={CARD_H} alt={`Sparkline share card: ${spec?.name ?? run.bench_id} on ${nodesText(run.bench_id, run.nodes)}. ${heads}.`} /> : null}
+        {card.status === 'ready' ? (
+          <img src={card.url} width={CARD_W} height={CARD_H} alt={`Sparkline share card: ${spec?.name ?? run.bench_id} on ${nodesText(run.bench_id, run.nodes)}. ${heads}.`} />
+        ) : card.status === 'error' ? (
+          <ProblemState
+            compact
+            message="Couldn’t render the share card"
+            cause="This browser could not create a 2D canvas image."
+            fix="Try again, or export the results as JSON or CSV."
+            onRetry={() => {
+              setCard({ status: 'loading' });
+              setRetryNonce((n) => n + 1);
+            }}
+          />
+        ) : null}
       </div>
     </Dialog>
   );

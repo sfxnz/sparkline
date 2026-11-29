@@ -331,8 +331,8 @@ describe('text', () => {
     expect(subtitle({ version: '', suite: '', total: 0, thinking: null, model: '' })).toBe('tool-eval-bench');
     expect(subtitle({ version: '2.8.0', suite: 'all', total: 97, thinking: true, model: 'm', trials: 8, seed: '42' })).toBe('tool-eval-bench 2.8.0 · All 97 · 8 trials · seed 42 · thinking on · m');
     expect(subtitle({ version: '2.8.0', suite: 'core', total: 15, thinking: null, model: '', trials: 1, seed: '0' })).toBe('tool-eval-bench 2.8.0 · Core 15 · seed 0');
-    expect([formatMs(830.2), formatMs(2400), formatMs(14_200), formatMs(null)]).toEqual(['830 ms', '2.4 s', '14 s', '—']);
-    expect([formatSeconds(8.44), formatSeconds(24.4), formatSeconds(72), formatSeconds(null)]).toEqual(['8.4 s', '24 s', '1 min 12 s', '—']);
+    expect([formatMs(830.2), formatMs(2400), formatMs(14_200), formatMs(null)]).toEqual(['830\u00a0ms', '2.4\u00a0s', '14\u00a0s', '—']);
+    expect([formatSeconds(8.44), formatSeconds(24.4), formatSeconds(72), formatSeconds(null)]).toEqual(['8.4\u00a0s', '24\u00a0s', '1\u00a0min 12\u00a0s', '—']);
     expect([formatTokens(4410), formatTokens(81_234), formatTokens(1_234_567), formatTokens(null)]).toEqual(['4,410', '81k', '1.2M', '—']);
     expect([formatRate(100), formatRate(97.94)]).toEqual(['100%', '97.9%']);
   });

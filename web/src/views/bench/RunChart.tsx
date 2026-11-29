@@ -216,7 +216,17 @@ export function RunChart({ title, ts, series, format, xRange, markers = [], heig
     const u = new uPlot(opts, dataRef.current, el);
     uRef.current = u;
     paintLegend(null);
-    const ro = new ResizeObserver(() => { u.setSize({ width: Math.max(100, el.clientWidth), height }); });
+    const initialWidth = Math.max(100, el.clientWidth);
+    let lastWidth = initialWidth;
+    const ro = new ResizeObserver(() => {
+      const w = el.clientWidth;
+      // Hidden / display:none container: never shrink the plot to 100px.
+      if (w <= 0) return;
+      const next = Math.max(100, w);
+      if (next === lastWidth) return;
+      lastWidth = next;
+      u.setSize({ width: next, height });
+    });
     ro.observe(el);
     return () => {
       ro.disconnect();
@@ -242,7 +252,7 @@ export function RunChart({ title, ts, series, format, xRange, markers = [], heig
       const st = summarize(s.values);
       return st.latest === null ? `${s.label}: no data` : `${s.label} latest ${format(st.latest)}, min ${format(st.min ?? 0)}, max ${format(st.max ?? 0)}`;
     });
-    const mk = markers.length ? ` Markers: ${markers.map((m) => `${m.label} at ${fmtHms(new Date(m.ts * 1000))}`).join(', ')}.` : '';
+    const mk = markers.length ? ` Markers: ${markers.map((m) => `${m.label} at ${Number.isFinite(m.ts) ? fmtHms(new Date(m.ts * 1000)) : '—'}`).join(', ')}.` : '';
     return `${title}. ${parts.join('; ')}.${mk}`;
   }, [series, format, title, markers]);
 

@@ -1,11 +1,11 @@
 // The scenario board: every scenario of the run as a small tile, grouped by category (A to P) with each category's
-// score so far. Tiles are buttons with a tooltip (title, verdict, the evaluator's summary); a finished one opens the
-// scenario dialog. The whole board is one tab stop: arrow keys move between tiles (up and down jump category). Over
-// several trials each tile also shows the scenario's verdict in every trial so far, as pips.
-import { memo, useId, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent } from 'react';
+// score so far. Tiles are buttons sharing ONE board-level floating tooltip (title, verdict, the evaluator's summary);
+// a finished one opens the scenario dialog. The whole board is one tab stop: arrow keys move between tiles (up and
+// down jump category). Over several trials each tile also shows the scenario's verdict in every trial so far, as pips.
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent, type PointerEvent } from 'react';
 import { Skeleton } from '../../../design/components/Skeleton';
-import { Tooltip } from '../../../design/components/Tooltip';
-import { formatSeconds, historyText, isOutcome, scenarioNumber, STATUS_LOOK, type BoardGroup, type Tile } from './model';
+import '../../../design/components/Tooltip.css';
+import { formatSeconds, historyText, isOutcome, scenarioNumber, STATUS_LOOK, type BoardGroup, type Tile, type TrialPoints } from './model';
 import { CategoryTag, HistoryPips, StatusGlyph } from './parts';
 
 interface Props {
@@ -22,12 +22,97 @@ interface Props {
   label: string;
 }
 
+const TOOLTIP_DELAY_MS = 350;
+
+interface ActiveTip {
+  id: string;
+  x: number;
+  y: number;
+}
+
 export function Board({ groups, summaries, onOpen, latest, wide, trials = 1, label }: Props) {
   const ref = useRef<HTMLDivElement>(null);
+  const tipRef = useRef<HTMLSpanElement>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hoveredIdRef = useRef<string | null>(null);
   const hint = useId();
+  const tipId = useId();
   const [stop, setStop] = useState<string | null>(null);
+  const [activeTip, setActiveTip] = useState<ActiveTip | null>(null);
+
   const ids = useMemo(() => groups.flatMap((g) => g.tiles.map((t) => t.id)), [groups]);
+  const tilesById = useMemo(() => {
+    const map = new Map<string, Tile>();
+    for (const g of groups) for (const t of g.tiles) map.set(t.id, t);
+    return map;
+  }, [groups]);
   const tabStop = stop !== null && ids.includes(stop) ? stop : ids[0];
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const hideTip = useCallback(() => {
+    clearTimer();
+    hoveredIdRef.current = null;
+    setActiveTip(null);
+  }, [clearTimer]);
+
+  const showTipFor = useCallback((id: string, btn: HTMLElement) => {
+    const board = ref.current;
+    if (!board) return;
+    const br = board.getBoundingClientRect();
+    const tr = btn.getBoundingClientRect();
+    setActiveTip({
+      id,
+      x: tr.left - br.left + tr.width / 2,
+      y: tr.top - br.top - 8,
+    });
+  }, []);
+
+  // Clamp the single floating tooltip inside the viewport / clipping ancestors ONLY while open.
+  useLayoutEffect(() => {
+    if (!activeTip) return;
+    const el = tipRef.current;
+    if (!el) return;
+    const fit = () => {
+      const cur = parseFloat(el.style.getPropertyValue('--tt-shift')) || 0;
+      const r = el.getBoundingClientRect();
+      const margin = 8;
+      let lo = margin;
+      let hi = document.documentElement.clientWidth - margin;
+      for (let p = el.parentElement; p; p = p.parentElement) {
+        if (getComputedStyle(p).overflowX === 'visible') continue;
+        const b = p.getBoundingClientRect();
+        lo = Math.max(lo, b.left + margin);
+        hi = Math.min(hi, b.right - margin);
+      }
+      let shift = 0;
+      if (r.right - cur > hi) shift = hi - (r.right - cur);
+      if (r.left - cur + shift < lo) shift = lo - (r.left - cur);
+      if (Math.round(shift) !== Math.round(cur)) el.style.setProperty('--tt-shift', `${Math.round(shift)}px`);
+    };
+    fit();
+    window.addEventListener('resize', fit);
+    return () => { window.removeEventListener('resize', fit); };
+  }, [activeTip]);
+
+  useEffect(() => {
+    if (!activeTip) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        hideTip();
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => { document.removeEventListener('keydown', onKey); };
+  }, [activeTip, hideTip]);
+
+  useEffect(() => clearTimer, [clearTimer]);
 
   const focus = (id: string | undefined) => {
     if (id) ref.current?.querySelector<HTMLButtonElement>(`[data-id="${CSS.escape(id)}"]`)?.focus();
@@ -56,14 +141,55 @@ export function Board({ groups, summaries, onOpen, latest, wide, trials = 1, lab
     focus(next);
   };
   const onFocus = (e: FocusEvent) => {
-    const id = e.target instanceof HTMLElement ? e.target.dataset.id : undefined;
-    if (id) setStop(id);
+    const btn = e.target instanceof HTMLElement ? e.target.closest<HTMLButtonElement>('[data-id]') : null;
+    if (!btn) return;
+    const id = btn.dataset.id;
+    if (!id) return;
+    setStop(id);
+    clearTimer();
+    showTipFor(id, btn);
+  };
+  const onBlur = (e: FocusEvent) => {
+    if (!ref.current?.contains(e.relatedTarget)) hideTip();
+  };
+  const onPointerOver = (e: PointerEvent) => {
+    if (e.pointerType !== 'mouse') return;
+    const btn = e.target instanceof HTMLElement ? e.target.closest<HTMLButtonElement>('[data-id]') : null;
+    if (!btn) return;
+    const id = btn.dataset.id;
+    if (!id) return;
+    if (hoveredIdRef.current === id) return;
+    hoveredIdRef.current = id;
+    clearTimer();
+    timerRef.current = setTimeout(() => { showTipFor(id, btn); }, TOOLTIP_DELAY_MS);
+  };
+  const onPointerOut = (e: PointerEvent) => {
+    if (e.pointerType !== 'mouse') return;
+    const leaving = e.target instanceof HTMLElement ? e.target.closest<HTMLButtonElement>('[data-id]') : null;
+    if (!leaving) return;
+    const entering = e.relatedTarget instanceof HTMLElement ? e.relatedTarget.closest<HTMLButtonElement>('[data-id]') : null;
+    if (entering === leaving) return;
+    hideTip();
   };
 
+  const activeTile = activeTip ? tilesById.get(activeTip.id) : undefined;
+
   return (
-    // Keyboard handling for the tiles inside (each is a focusable button); the group only routes arrow keys.
+    // Keyboard handling & delegated hover/focus tooltip for the tile buttons inside.
     // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions
-    <div ref={ref} className={`te-board${wide ? ' te-board--wide' : ''}${trials > 1 ? ' te-board--trials' : ''}`} role="group" aria-label={label} aria-describedby={hint} onKeyDown={onKeyDown} onFocus={onFocus}>
+    <div
+      ref={ref}
+      className={`te-board${wide ? ' te-board--wide' : ''}${trials > 1 ? ' te-board--trials' : ''}`}
+      role="group"
+      aria-label={label}
+      aria-describedby={hint}
+      onKeyDown={onKeyDown}
+      onFocus={onFocus}
+      onBlur={onBlur}
+      onPointerOver={onPointerOver}
+      onPointerOut={onPointerOut}
+      onPointerLeave={hideTip}
+    >
       <p id={hint} className="visually-hidden">Arrow keys move between scenarios; Enter opens a finished one.</p>
       {groups.map((g) => (
         <div key={g.cat} className="te-cat" role="group" aria-label={`${g.cat} · ${g.label || 'Other'}: ${g.percent === null ? '' : `${g.percent}%, `}${g.done} of ${g.tiles.length} done`}>
@@ -78,11 +204,31 @@ export function Board({ groups, summaries, onOpen, latest, wide, trials = 1, lab
           </div>
           <ul className="te-tiles">
             {g.tiles.map((t) => (
-              <BoardTile key={t.id} tile={t} summary={summaries.get(t.id) ?? ''} tabStop={t.id === tabStop} latest={t.id === latest} pips={trials > 1} onOpen={onOpen} />
+              <BoardTile
+                key={t.id}
+                tile={t}
+                tabStop={t.id === tabStop}
+                latest={t.id === latest}
+                pips={trials > 1}
+                describedBy={activeTile?.id === t.id ? tipId : undefined}
+                onOpen={onOpen}
+              />
             ))}
           </ul>
         </div>
       ))}
+      {activeTip && activeTile ? (
+        <span
+          ref={tipRef}
+          id={tipId}
+          role="tooltip"
+          className="tooltip tooltip--top te-board__tip"
+          data-open
+          style={{ left: activeTip.x, top: activeTip.y }}
+        >
+          <TileTip tile={activeTile} summary={summaries.get(activeTile.id) ?? ''} pips={trials > 1} />
+        </span>
+      ) : null}
     </div>
   );
 }
@@ -95,42 +241,48 @@ function shortId(id: string): string {
 
 interface TileProps {
   tile: Tile;
-  summary: string;
   tabStop: boolean;
   latest: boolean;
   pips: boolean;
+  describedBy: string | undefined;
   onOpen: (id: string) => void;
+}
+
+/** Exact element-wise comparison so `[]` and `[null]` (an excluded first trial) are never treated as equal. */
+function sameHistory(a: readonly TrialPoints[], b: readonly TrialPoints[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
 }
 
 /** Every snapshot re-creates the tiles; one re-renders only when what it shows changed (2 updates/s × 97 tiles). */
 const sameTile = (a: TileProps, b: TileProps) =>
-  a.summary === b.summary && a.tabStop === b.tabStop && a.latest === b.latest && a.pips === b.pips && a.onOpen === b.onOpen &&
+  a.tabStop === b.tabStop && a.latest === b.latest && a.pips === b.pips && a.describedBy === b.describedBy && a.onOpen === b.onOpen &&
   a.tile.id === b.tile.id && a.tile.status === b.tile.status && a.tile.points === b.tile.points && a.tile.s === b.tile.s && a.tile.title === b.tile.title &&
-  a.tile.history.join() === b.tile.history.join();
+  sameHistory(a.tile.history, b.tile.history);
 
-const BoardTile = memo(function BoardTile({ tile, summary, tabStop, latest, pips, onOpen }: TileProps) {
+const BoardTile = memo(function BoardTile({ tile, tabStop, latest, pips, describedBy, onOpen }: TileProps) {
   const look = STATUS_LOOK[tile.status];
   const finished = isOutcome(tile.status);
   const trials = pips && tile.history.length ? `; trials so far: ${historyText(tile.history)}` : '';
   return (
     <li>
-      <Tooltip content={<TileTip tile={tile} summary={summary} pips={pips} />}>
-        <button
-          type="button"
-          data-id={tile.id}
-          className={`te-tile is-${tile.status}${look.tone ? ` tone-${look.tone}` : ''}${latest ? ' is-latest' : ''}${pips ? ' te-tile--trials' : ''}`}
-          tabIndex={tabStop ? 0 : -1}
-          aria-label={`${tile.id}, ${look.label.toLowerCase()}${trials}`}
-          aria-disabled={finished ? undefined : true}
-          onClick={finished ? () => { onOpen(tile.id); } : undefined}
-        >
-          <span className="te-tile__top">
-            <span className="te-tile__num">{shortId(tile.id)}</span>
-            <StatusGlyph status={tile.status} />
-          </span>
-          {pips ? <HistoryPips history={tile.history} /> : null}
-        </button>
-      </Tooltip>
+      <button
+        type="button"
+        data-id={tile.id}
+        className={`te-tile is-${tile.status}${look.tone ? ` tone-${look.tone}` : ''}${latest ? ' is-latest' : ''}${pips ? ' te-tile--trials' : ''}`}
+        tabIndex={tabStop ? 0 : -1}
+        aria-label={`${tile.id}, ${look.label.toLowerCase()}${trials}`}
+        aria-describedby={describedBy}
+        aria-disabled={finished ? undefined : true}
+        onClick={finished ? () => { onOpen(tile.id); } : undefined}
+      >
+        <span className="te-tile__top">
+          <span className="te-tile__num">{shortId(tile.id)}</span>
+          <StatusGlyph status={tile.status} />
+        </span>
+        {pips ? <HistoryPips history={tile.history} /> : null}
+      </button>
     </li>
   );
 }, sameTile);
