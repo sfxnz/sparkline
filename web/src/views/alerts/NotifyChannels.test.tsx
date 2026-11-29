@@ -132,4 +132,25 @@ describe('NotifyChannels', () => {
     await act(() => vi.advanceTimersByTimeAsync(15_000));
     expect(screen.getByText('Delivered')).toBeInTheDocument();
   });
+
+  it('never shows a false green success banner when test delivery returns ok: false without a problem payload or missing last', async () => {
+    const missingLast: NotifyChannelStatus = { ...phone, last: null };
+    serve([phone], () => json(missingLast));
+    render(<NotifyChannels />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Send test to phone' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent("Could not send to 'phone'");
+    expect(screen.queryByText('The channel accepted it.')).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('does not poll every 15 s while in initial error state', async () => {
+    vi.useFakeTimers();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({ problem: { message: 'Console restarting', cause: '', fix: '' } }, 503));
+    render(<NotifyChannels />);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(screen.getByText('Console restarting')).toBeInTheDocument();
+    await act(() => vi.advanceTimersByTimeAsync(45_000));
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
 });

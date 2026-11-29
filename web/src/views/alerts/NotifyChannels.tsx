@@ -1,19 +1,21 @@
 import { BellOff, Send } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Banner, ProblemBanner } from '../../design/components/Banner';
 import { Button } from '../../design/components/Button';
 import { CommandLine } from '../../design/components/CommandLine';
 import { EmptyState } from '../../design/components/EmptyState';
 import { Panel } from '../../design/components/Panel';
-import { useHashTarget } from '../../design/useHashTarget';
 import { ProblemState } from '../../design/components/ProblemState';
+import { RelTime } from '../../design/components/RelTime';
 import { StatusPill } from '../../design/components/StatusPill';
 import { Table, type Column } from '../../design/components/Table';
+import { useHashTarget } from '../../design/useHashTarget';
 import { api, problemOf } from '../../lib/api';
 import { formatClock } from '../../lib/format';
+import { useLoadable } from '../../lib/loadable';
 import type { ChannelKind, NotifyChannelStatus, Problem, Severity } from '../../lib/types';
+import { useConnection } from '../../store/connection';
 import { RowsSkeleton } from '../placeholders';
-import { Banner, ProblemBanner } from './parts/Banner';
-import { RelTime } from './parts/RelTime';
 
 const POLL_MS = 15_000;
 const KIND_LABEL: Record<ChannelKind, string> = { ntfy: 'ntfy', discord: 'Discord', slack: 'Slack', webhook: 'Webhook' };
@@ -23,11 +25,7 @@ name = "phone"
 kind = "ntfy"  # or "discord", "slack", "webhook"
 url = "https://ntfy.sh/<your-topic>"`;
 
-type Load = { status: 'loading' } | { status: 'error'; problem: Problem } | { status: 'ready'; rows: NotifyChannelStatus[] };
-interface Tested {
-  name: string;
-  problem: Problem | null;
-}
+type Tested = { name: string; ok: true } | { name: string; ok: false; problem: Problem };
 
 function LastDelivery({ row }: { row: NotifyChannelStatus }) {
   const { last, pending, retry_at } = row;
@@ -56,45 +54,146 @@ function LastDelivery({ row }: { row: NotifyChannelStatus }) {
 
 export function NotifyChannels() {
   useHashTarget('notifications');
-  const [load, setLoad] = useState<Load>({ status: 'loading' });
+  const [load, update] = useLoadable<NotifyChannelStatus[]>('notify-channels');
   const [attempt, setAttempt] = useState(0);
   const [testing, setTesting] = useState<string | null>(null);
   const [tested, setTested] = useState<Tested | null>(null);
+  const [refreshErrorDismissed, setRefreshErrorDismissed] = useState(false);
+
+  const reqIdRef = useRef(0);
+  const rowsRef = useRef<NotifyChannelStatus[] | null>(null);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    let cancelled = false;
-    const refresh = (first: boolean) =>
-      api.notifyChannels().then(
-        (rows) => {
-          if (!cancelled) setLoad({ status: 'ready', rows });
-        },
-        (e: unknown) => {
-          if (!cancelled && first) setLoad({ status: 'error', problem: problemOf(e, 'load the notification channels') });
-        },
-      );
-    void refresh(true);
-    const timer = setInterval(() => { void refresh(false); }, POLL_MS);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
-  }, [attempt]);
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
-  const sendTest = async (name: string) => {
+  const hasData = load.state === 'ready' || load.state === 'refresh-failed';
+  useEffect(() => {
+    rowsRef.current = hasData ? load.data : null;
+  }, [hasData, load]);
+
+  const fetchChannels = useCallback(() => {
+    const id = ++reqIdRef.current;
+    api.notifyChannels().then(
+      (rows) => {
+        if (!mountedRef.current || id !== reqIdRef.current) return;
+        rowsRef.current = rows;
+        setRefreshErrorDismissed(false);
+        update({ data: rows });
+      },
+      (e: unknown) => {
+        if (!mountedRef.current || id !== reqIdRef.current) return;
+        setRefreshErrorDismissed(false);
+        update({ error: e });
+      },
+    );
+  }, [update]);
+
+  // Initial fetch (and explicit Retry).
+  useEffect(() => {
+    fetchChannels();
+  }, [attempt, fetchChannels]);
+
+  // Visibility- and connection-aware 15s polling, active ONLY after initial load succeeded (never in initial error).
+  useEffect(() => {
+    if (!hasData) return;
+
+    const canPoll = () => {
+      if (typeof document !== 'undefined' && document.hidden) return false;
+      const st = useConnection.getState().status;
+      return st !== 'offline' && st !== 'unauthorized' && st !== 'reconnecting';
+    };
+
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const stopTimer = () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+    const syncTimer = () => {
+      stopTimer();
+      if (canPoll()) {
+        timer = setInterval(() => {
+          if (canPoll()) fetchChannels();
+        }, POLL_MS);
+      }
+    };
+
+    syncTimer();
+
+    const onVis = () => {
+      if (canPoll()) {
+        fetchChannels();
+        syncTimer();
+      } else {
+        stopTimer();
+      }
+    };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis);
+
+    let wasPaused = !canPoll();
+    const unsubConn = useConnection.subscribe(() => {
+      const paused = !canPoll();
+      if (paused === wasPaused) return;
+      wasPaused = paused;
+      if (!paused) {
+        fetchChannels();
+        syncTimer();
+      } else {
+        stopTimer();
+      }
+    });
+
+    return () => {
+      stopTimer();
+      unsubConn();
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [hasData, fetchChannels]);
+
+  const sendTest = useCallback(async (name: string) => {
+    // Supersede any in-flight poll so it cannot overwrite this test's result.
+    const testId = ++reqIdRef.current;
     setTesting(name);
     setTested(null);
     try {
       const row = await api.testNotify(name);
-      setLoad((l) => (l.status === 'ready' ? { status: 'ready', rows: l.rows.map((r) => (r.name === row.name ? row : r)) } : l));
-      setTested({ name, problem: row.last?.ok ? null : (row.last?.problem ?? null) });
+      if (!mountedRef.current) return;
+      // Bump reqId again so any poll started before this resolved is discarded.
+      if (testId === reqIdRef.current) {
+        reqIdRef.current++;
+      }
+      const prev = rowsRef.current;
+      if (prev) {
+        const next = prev.map((r) => (r.name === row.name ? row : r));
+        rowsRef.current = next;
+        update({ data: next });
+      }
+      if (row.last?.ok) {
+        setTested({ name, ok: true });
+      } else {
+        setTested({
+          name,
+          ok: false,
+          problem: row.last?.problem ?? {
+            message: `Could not send to '${name}'`,
+            cause: row.last ? 'The channel rejected the test without details.' : 'The console did not record a delivery result.',
+            fix: 'Check the channel configuration in console.toml and try again.',
+          },
+        });
+      }
     } catch (e) {
-      setTested({ name, problem: problemOf(e, 'send the test') });
+      if (!mountedRef.current) return;
+      setTested({ name, ok: false, problem: problemOf(e, 'send the test') });
     } finally {
-      setTesting(null);
+      if (mountedRef.current) setTesting(null);
     }
-  };
+  }, [update]);
 
-  const columns: Column<NotifyChannelStatus>[] = [
+  const columns = useMemo<Column<NotifyChannelStatus>[]>(() => [
     {
       id: 'channel',
       header: 'Channel',
@@ -118,23 +217,33 @@ export function NotifyChannels() {
         </Button>
       ),
     },
-  ];
+  ], [testing, sendTest]);
 
-  const ready = load.status === 'ready';
+  const retry = () => {
+    update('loading');
+    setAttempt((n) => n + 1);
+  };
+
+  const rows = hasData ? load.data : null;
+  const loadProblem = load.state === 'error' ? problemOf(load.error, 'load the notification channels') : null;
+  const refreshProblem = load.state === 'refresh-failed' && !refreshErrorDismissed
+    ? problemOf(load.error, 'refresh the notification channels')
+    : null;
+
   return (
     <Panel
       id="notifications"
       className="alerts-notify"
       title="Notifications"
       subtitle="Where alerts and recoveries are sent when no browser is open. Channels are set in console.toml."
-      flush={ready && load.rows.length > 0}
-      busy={load.status === 'loading'}
+      flush={rows !== null && rows.length > 0}
+      busy={load.state === 'loading'}
     >
-      {load.status === 'loading' ? (
+      {load.state === 'loading' ? (
         <RowsSkeleton rows={2} />
-      ) : load.status === 'error' ? (
-        <ProblemState compact message={load.problem.message} cause={load.problem.cause} fix={load.problem.fix} onRetry={() => { setLoad({ status: 'loading' }); setAttempt((n) => n + 1); }} />
-      ) : load.rows.length === 0 ? (
+      ) : loadProblem ? (
+        <ProblemState compact message={loadProblem.message} cause={loadProblem.cause} fix={loadProblem.fix} onRetry={retry} />
+      ) : rows && rows.length === 0 ? (
         <EmptyState compact icon={BellOff} title="No notification channels">
           <p>
             Add a <code>[[notify]]</code> table to <code>/etc/sparkline/console.toml</code> and restart the console. The README section
@@ -142,22 +251,38 @@ export function NotifyChannels() {
           </p>
           <div className="notify-snippet"><CommandLine text={SNIPPET} what="notify table" /></div>
         </EmptyState>
-      ) : (
+      ) : rows ? (
         <>
-          <Table caption="Notification channels" columns={columns} rows={load.rows} rowKey={(r) => r.name} />
+          {refreshProblem ? (
+            <div className="notify-tested">
+              <ProblemBanner
+                problem={refreshProblem}
+                action={<Button size="sm" variant="ghost" onClick={() => { setRefreshErrorDismissed(true); }}>Dismiss</Button>}
+              />
+            </div>
+          ) : null}
+          <Table caption="Notification channels" columns={columns} rows={rows} rowKey={(r) => r.name} />
           {tested ? (
             <div className="notify-tested">
-              {tested.problem ? (
-                <ProblemBanner problem={tested.problem} />
-              ) : (
+              {tested.ok ? (
                 <div role="status">
-                  <Banner tone="ok" title={`Test sent to ${tested.name}`} text="The channel accepted it." />
+                  <Banner
+                    tone="ok"
+                    title={`Test sent to ${tested.name}`}
+                    text="The channel accepted it."
+                    action={<Button size="sm" variant="ghost" onClick={() => { setTested(null); }}>Dismiss</Button>}
+                  />
                 </div>
+              ) : (
+                <ProblemBanner
+                  problem={tested.problem}
+                  action={<Button size="sm" variant="ghost" onClick={() => { setTested(null); }}>Dismiss</Button>}
+                />
               )}
             </div>
           ) : null}
         </>
-      )}
+      ) : null}
     </Panel>
   );
 }

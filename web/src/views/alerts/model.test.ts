@@ -6,8 +6,8 @@ const ev = (id: number, patch: Partial<Event> = {}): Event => ({
 });
 
 describe('openAlerts', () => {
-  it('lists unresolved alerts only, worst first then newest', () => {
-    const out = openAlerts([ev(1), ev(2, { severity: 'critical' }), ev(3), ev(4, { resolved_ts: 9 }), ev(5, { kind: 'recovered' })]);
+  it('lists unresolved warning/critical alerts only (excluding info), worst first then newest', () => {
+    const out = openAlerts([ev(1), ev(2, { severity: 'critical' }), ev(3), ev(4, { resolved_ts: 9 }), ev(5, { kind: 'recovered' }), ev(6, { severity: 'info' })]);
     expect(out.map((e) => e.id)).toEqual([2, 3, 1]);
   });
 });

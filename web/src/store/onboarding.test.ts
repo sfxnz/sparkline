@@ -51,6 +51,15 @@ describe('onboarding transport', () => {
     expect(useCluster.getState().onboarding).toEqual(row);
   });
 
+  it('two rapid failing patches both roll back to the confirmed state, never committing the first failed patch', async () => {
+    vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new TypeError('Failed to fetch'))));
+    const a = patchOnboarding({ seen: ['benchmarks'] });
+    const b = patchOnboarding({ seen: ['alerts'] });
+    expect(useCluster.getState().onboarding?.seen).toEqual(['alerts', 'benchmarks']);
+    await Promise.all([a, b]);
+    expect(useCluster.getState().onboarding).toEqual(row);
+  });
+
   it('Dismiss then Bring it back, before the console answered: the screen never goes back to "dismissed"', async () => {
     // The console answers each PUT only when the test lets it, and broadcasts each change as it would.
     const answers: ((r: Response) => void)[] = [];

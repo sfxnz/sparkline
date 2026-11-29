@@ -25,7 +25,8 @@ function chord(ev: KeyboardEvent, apple: boolean): string | null {
   const mod = apple ? ev.metaKey : ev.ctrlKey;
   if (mod && !ev.altKey) return `mod+${ev.key.toLowerCase()}`;
   if (ev.ctrlKey || ev.metaKey || ev.altKey) return null;
-  return ev.key.length === 1 || ev.key === 'Escape' ? ev.key : null;
+  if (ev.key === 'Escape') return 'Escape';
+  return ev.key.length === 1 ? ev.key.toLowerCase() : null;
 }
 
 /**

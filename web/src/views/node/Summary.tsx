@@ -22,7 +22,7 @@ import { CollectorErrors, ThrottleNotice } from './parts/Notices';
 import { cabledRails, cpuUtil, memAvailable, nodeGpuSelector, rootUsedPct, sumNet } from './parts/selectors';
 import type { NodeTabProps } from './tabs';
 import { coreLayout } from '../../lib/cores';
-import { utilSeries as cpuUtilSeries } from './partsB/cores';
+import { utilSeries as cpuUtilSeries } from './parts/cores';
 
 const pct = (n: number) => formatPercent(n);
 const MEM_SERIES: readonly SeriesSpec[] = [

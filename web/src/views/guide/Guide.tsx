@@ -2,30 +2,32 @@
 // lib/onboarding.ts): every row on a first visit, one line once the person has opened something, and nothing once
 // it is finished. The rows come from items.ts.
 import { ArrowDown, ArrowRight, Check, ChevronDown, ChevronUp, X } from 'lucide-react';
-import { useEffect, useRef, type CSSProperties } from 'react';
+import { useEffect, useRef, type CSSProperties, type RefObject } from 'react';
 import { Link } from 'wouter';
 import { Button, IconButton } from '../../design/components/Button';
 import { InlineCode } from '../../design/components/InlineCode';
 import { Kbd } from '../../design/components/Kbd';
+import { RingGauge } from '../../design/components/RingGauge';
 import { bringIntoView } from '../../design/useHashTarget';
 import { needsSetup } from '../../lib/onboarding';
 import { isApple } from '../../lib/shortcuts';
 import { useCluster } from '../../store/cluster';
 import { finishGuide, markGuideItem, reopenGuide, setGuideOpen, wantGuide } from '../../store/guide';
 import { useUi } from '../../store/ui';
-import { countWord } from '../overview/model';
 import type { Guide as GuideData, GuideRow } from './items';
-import { useGuide } from './useGuide';
+import { useGuide, useGuideStage } from './useGuide';
 import './guide.css';
 
+type FocusTarget = 'collapse' | 'show-all' | 'bring-back';
+
+const COUNT_WORDS = ['no', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'];
+const countWord = (n: number) => COUNT_WORDS[n] ?? String(n);
+
 export function GuideRing({ done, total, size = 22, stroke = 3.5 }: { done: number; total: number; size?: number; stroke?: number }) {
-  const r = (size - stroke) / 2;
-  const c = 2 * Math.PI * r;
   return (
-    <svg className="guide-ring" width={size} height={size} viewBox={`0 0 ${size} ${size}`} aria-hidden="true">
-      <circle className="guide-ring__track" cx={size / 2} cy={size / 2} r={r} strokeWidth={stroke} fill="none" />
-      <circle className="guide-ring__value" cx={size / 2} cy={size / 2} r={r} strokeWidth={stroke} fill="none" strokeLinecap="round" strokeDasharray={c} strokeDashoffset={c * (1 - (total ? done / total : 0))} />
-    </svg>
+    <span className="guide-ring" aria-hidden="true">
+      <RingGauge value={total ? done / total : 0} label="" size={size} stroke={stroke} tone="accent" />
+    </span>
   );
 }
 
@@ -71,11 +73,44 @@ function lead(guide: GuideData, stuck: string | undefined): string {
   return `${count.charAt(0).toUpperCase()}${count.slice(1)} things Sparkline does. Each one opens the real page, in any order.`;
 }
 
-export function Guide() {
+function GuideGone({ left, handToRef }: { left: 'dismissed' | 'complete'; handToRef: RefObject<FocusTarget | null> }) {
+  const bringBack = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (handToRef.current !== 'bring-back') return;
+    handToRef.current = null;
+    bringBack.current?.focus();
+  }, [left, handToRef]);
+
+  return (
+    <div className="guide-gone" role="status">
+      <span>
+        {left === 'complete' ? 'That is all of it. Getting started is put away.' : 'Getting started is put away.'} It stays in Settings and in Search
+        <span className="guide-gone__keys"> (<Kbd>{isApple() ? '⌘' : 'Ctrl'}</Kbd> <Kbd>K</Kbd>)</span>.
+      </span>
+      {left === 'dismissed' ? (
+        <Button
+          ref={bringBack}
+          size="sm"
+          variant="ghost"
+          onClick={() => {
+            handToRef.current = 'collapse';
+            void reopenGuide().finally(() => {
+              if (useCluster.getState().onboarding?.finished != null && handToRef.current === 'collapse') handToRef.current = null;
+            });
+          }}
+        >
+          Bring it back
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+function GuideActive({ handToRef }: { handToRef: RefObject<FocusTarget | null> }) {
   const { stage, view, guide, ready } = useGuide();
-  const left = useUi((s) => s.guideLeft);
   const wanted = useUi((s) => s.guideWanted);
   const stuck = useCluster((s) => s.order.find((id) => needsSetup(s.nodes[id])));
+  const reopened = useCluster((s) => s.onboarding?.reopened);
   const root = useRef<HTMLElement>(null);
 
   // Asked for from the sidebar, Settings or the palette: come into view and take focus, once.
@@ -97,43 +132,39 @@ export function Guide() {
 
   // A control that goes away when it is pressed hands the keyboard to its counterpart, so focus never falls to
   // <body>: Collapse to "Show all", Dismiss to "Bring it back", and those two to the first control of the guide in
-  // full. The counterpart is focused in the render that first has it.
-  const handTo = useRef<'collapse' | 'show-all' | 'bring-back' | null>(null);
+  // full. Runs only when `view` transitions so a reverted patch can never leave a dangling focus grab.
   const collapse = useRef<HTMLButtonElement>(null);
   const showAll = useRef<HTMLButtonElement>(null);
-  const bringBack = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    const to = handTo.current === 'collapse' ? collapse.current : handTo.current === 'show-all' ? showAll.current : handTo.current === 'bring-back' ? bringBack.current : null;
+    const target = handToRef.current;
+    if (!target) return;
+    const to = target === 'collapse' ? collapse.current : target === 'show-all' ? showAll.current : null;
     if (!to) return;
-    handTo.current = null;
+    handToRef.current = null;
     to.focus();
-  });
+  }, [view, handToRef]);
 
   // A guide the person brought back stays, every row ticked, until they dismiss it.
-  const reopened = useCluster((s) => s.onboarding?.reopened);
   const complete = stage !== 'finished' && !reopened && ready && guide.total > 0 && guide.done === guide.total;
   useEffect(() => {
     if (complete) void finishGuide('complete');
   }, [complete]);
 
-  // The line that says where the guide went lasts while this page is open, never across a visit.
-  useEffect(() => () => { useUi.setState({ guideLeft: null }); }, []);
-
-  if (view === 'gone') {
-    if (!left) return null;
-    return (
-      <div className="guide-gone" role="status">
-        <span>
-          {left === 'complete' ? 'That is all of it. Getting started is put away.' : 'Getting started is put away.'} It stays in Settings and in Search
-          <span className="guide-gone__keys"> (<Kbd>{isApple() ? '⌘' : 'Ctrl'}</Kbd> <Kbd>K</Kbd>)</span>.
-        </span>
-        {left === 'dismissed' ? <Button ref={bringBack} size="sm" variant="ghost" onClick={() => { handTo.current = 'collapse'; void reopenGuide(); }}>Bring it back</Button> : null}
-      </div>
-    );
-  }
+  if (view === 'gone') return null;
 
   const dismiss = (
-    <IconButton size="sm" aria-label="Dismiss getting started" title="Dismiss" icon={<X />} onClick={() => { handTo.current = 'bring-back'; void finishGuide('dismissed'); }} />
+    <IconButton
+      size="sm"
+      aria-label="Dismiss getting started"
+      title="Dismiss"
+      icon={<X />}
+      onClick={() => {
+        handToRef.current = 'bring-back';
+        void finishGuide('dismissed').finally(() => {
+          if (useCluster.getState().onboarding?.finished == null && handToRef.current === 'bring-back') handToRef.current = null;
+        });
+      }}
+    />
   );
 
   if (view === 'strip') {
@@ -157,7 +188,7 @@ export function Guide() {
           </>
         ) : null}
         <span className="guide-strip__actions">
-          <Button ref={showAll} size="sm" variant="ghost" className="guide-strip__all" aria-expanded={false} aria-label="Show all" onClick={() => { handTo.current = 'collapse'; setGuideOpen(true); }}>
+          <Button ref={showAll} size="sm" variant="ghost" className="guide-strip__all" aria-expanded={false} aria-label="Show all" onClick={() => { handToRef.current = 'collapse'; setGuideOpen(true); }}>
             <span className="guide-strip__all-label">Show all</span><span className="btn__icon" aria-hidden="true"><ChevronDown /></span>
           </Button>
           {dismiss}
@@ -176,14 +207,14 @@ export function Guide() {
         <div className="guide__right">
           <Meter guide={guide} />
           <div className="guide__actions">
-            <Button ref={collapse} size="sm" variant="ghost" icon={<ChevronUp />} aria-expanded onClick={() => { handTo.current = 'show-all'; setGuideOpen(false); }}>
+            <Button ref={collapse} size="sm" variant="ghost" icon={<ChevronUp />} aria-expanded onClick={() => { handToRef.current = 'show-all'; setGuideOpen(false); }}>
               <span className="guide__collapse-label">Collapse</span>
             </Button>
             {dismiss}
           </div>
         </div>
       </header>
-      <div className="guide__groups" style={{ '--guide-rows': Math.max(...guide.sections.map((s) => s.rows.length)) } as CSSProperties}>
+      <div className="guide__groups" style={{ '--guide-rows': Math.max(1, ...guide.sections.map((s) => s.rows.length)) } as CSSProperties}>
         {guide.sections.map((s) => (
           <section key={s.id} className="guide-group" aria-labelledby={`guide-group-${s.id}`}>
             <h3 className="guide-group__label" id={`guide-group-${s.id}`}>{s.label}</h3>
@@ -195,9 +226,23 @@ export function Guide() {
   );
 }
 
-export function GuideEntry({ collapsed }: { collapsed: boolean }) {
-  const { stage, guide } = useGuide();
-  if (stage === 'finished') return null;
+export function Guide() {
+  const stage = useGuideStage();
+  const left = useUi((s) => s.guideLeft);
+  const handToRef = useRef<FocusTarget | null>(null);
+
+  // The line that says where the guide went lasts while this page is open, never across a visit.
+  useEffect(() => () => { useUi.setState({ guideLeft: null }); }, []);
+
+  if (stage === 'finished') {
+    if (!left) return null;
+    return <GuideGone left={left} handToRef={handToRef} />;
+  }
+  return <GuideActive handToRef={handToRef} />;
+}
+
+function GuideEntryActive({ collapsed }: { collapsed: boolean }) {
+  const { guide } = useGuide();
   return (
     <Link href="/" className="nav__item guide-entry" onClick={wantGuide} title={collapsed ? `Get started, ${guide.done} of ${guide.total} done` : undefined}>
       <GuideRing done={guide.done} total={guide.total} size={18} stroke={3} />
@@ -207,10 +252,14 @@ export function GuideEntry({ collapsed }: { collapsed: boolean }) {
   );
 }
 
-/** On a phone the guide is below the node cards: one chip under the welcome says it is there and goes to it. */
-export function GuideChip() {
-  const { stage, guide } = useGuide();
+export function GuideEntry({ collapsed }: { collapsed: boolean }) {
+  const stage = useGuideStage();
   if (stage === 'finished') return null;
+  return <GuideEntryActive collapsed={collapsed} />;
+}
+
+function GuideChipActive() {
+  const { guide } = useGuide();
   return (
     <button type="button" className="guide-chip" onClick={wantGuide}>
       <GuideRing done={guide.done} total={guide.total} size={16} stroke={2.5} />
@@ -219,4 +268,11 @@ export function GuideChip() {
       <ArrowDown aria-hidden="true" />
     </button>
   );
+}
+
+/** On a phone the guide is below the node cards: one chip under the welcome says it is there and goes to it. */
+export function GuideChip() {
+  const stage = useGuideStage();
+  if (stage === 'finished') return null;
+  return <GuideChipActive />;
 }

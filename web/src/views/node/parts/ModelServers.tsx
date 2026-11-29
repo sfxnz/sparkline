@@ -57,8 +57,8 @@ function ModelServerCard({ server }: { server: ModelServerSample }) {
       <p className="nfoot"><Facts server={server} /></p>
       {server.models.length > 1 || server.models[0]?.context_len ? (
         <ul className="nllm__models nfoot" aria-label="Loaded models">
-          {server.models.map((m) => (
-            <li key={m.name}>{server.models.length > 1 ? `${m.name} · ` : ''}{m.context_len ? `${tokens.format(m.context_len)} token context` : 'context length not reported'}</li>
+          {server.models.map((m, i) => (
+            <li key={`${i}:${m.name}`}>{server.models.length > 1 ? `${m.name} · ` : ''}{m.context_len ? `${tokens.format(m.context_len)} token context` : 'context length not reported'}</li>
           ))}
         </ul>
       ) : null}
@@ -71,8 +71,9 @@ function ModelServerCard({ server }: { server: ModelServerSample }) {
 }
 
 function Facts({ server }: { server: ModelServerSample }) {
-  useNow(1000);
-  const up = server.state !== 'down' && server.started_ts ? `up ${formatDuration(serverNow() - server.started_ts)}` : null;
+  const running = server.state !== 'down' && Boolean(server.started_ts);
+  useNow(1000, running);
+  const up = running && server.started_ts ? `up ${formatDuration(serverNow() - server.started_ts)}` : null;
   const facts = [
     [server.software, server.version].filter(Boolean).join(' ') || 'Unidentified server',
     `port ${String(server.port)}`,

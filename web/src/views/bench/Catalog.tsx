@@ -1,13 +1,14 @@
 // The catalog: one card per benchmark, grouped by category, with expected impact, per-node availability and the
 // latest result. "Configure…" opens the configure → confirm flow.
 import { Clock, SlidersHorizontal } from 'lucide-react';
-import type { CSSProperties } from 'react';
+import { memo, useMemo, type CSSProperties } from 'react';
 import { Link } from 'wouter';
+import { useShallow } from 'zustand/react/shallow';
 import { Button } from '../../design/components/Button';
+import { useNow } from '../../design/useNow';
+import { formatAgo } from '../../lib/format';
 import type { BenchRun, BenchSpec } from '../../lib/types';
 import { useCluster } from '../../store/cluster';
-import { formatAgo } from '../../lib/format';
-import { useNow } from '../../design/useNow';
 import { runPath } from './hooks';
 import { aboutDuration, groupCatalog, headlineCaption, headlineDetail, headlineText, runnableNodes, splitDescription } from './model';
 import { Availability, CATEGORY_ICON, ImpactChips, RunStatusPill } from './parts';
@@ -19,8 +20,8 @@ interface Props {
   onConfigure: (spec: BenchSpec) => void;
 }
 
-export function Catalog({ specs, latest, onConfigure }: Props) {
-  const groups = groupCatalog(specs);
+export const Catalog = memo(function Catalog({ specs, latest, onConfigure }: Props) {
+  const groups = useMemo(() => groupCatalog(specs), [specs]);
   return (
     <div className="bench-catalog">
       {groups.map((g) => (
@@ -37,14 +38,28 @@ export function Catalog({ specs, latest, onConfigure }: Props) {
       ))}
     </div>
   );
-}
+});
 
 function BenchCard({ spec, last, onConfigure }: { spec: BenchSpec; last: BenchRun | undefined; onConfigure: () => void }) {
   const order = useCluster((s) => s.order);
-  const statuses = useCluster((s) => s.nodes);
-  const now = useNow(30_000) / 1000;
+  const nodes = useMemo(
+    () => [...order.filter((id) => id in spec.availability), ...Object.keys(spec.availability).filter((id) => !order.includes(id))],
+    [order, spec.availability],
+  );
+  // Narrow subscriptions: primitive arrays for useShallow so only status/first_seen changes on this card's nodes re-render.
+  const statuses = useCluster(useShallow((s) => nodes.map((id) => s.nodes[id]?.status)));
+  const firstSeens = useCluster(useShallow((s) => nodes.map((id) => s.nodes[id]?.first_seen)));
+  const nodeStates = useMemo(
+    () =>
+      nodes.map((_, i) => {
+        const status = statuses[i];
+        return status ? { status, first_seen: firstSeens[i] } : undefined;
+      }),
+    [nodes, statuses, firstSeens],
+  );
+  // Only subscribe to the shared 30s clock when this card displays a relative timestamp.
+  const now = useNow(30_000, !!last) / 1000;
   const Icon = CATEGORY_ICON[spec.category];
-  const nodes = [...order.filter((id) => id in spec.availability), ...Object.keys(spec.availability).filter((id) => !order.includes(id))];
   const runnable = runnableNodes(spec, nodes).length >= spec.min_nodes;
   const span = spec.min_nodes === 2 ? 'Needs 2 nodes' : spec.max_nodes === 1 ? 'One node' : `Up to ${spec.max_nodes ?? 'all'} nodes`;
   const headingId = `bench-card-${spec.id}`;
@@ -65,7 +80,7 @@ function BenchCard({ spec, last, onConfigure }: { spec: BenchSpec; last: BenchRu
       <p className="bench-card__desc">{splitDescription(spec.description).summary}</p>
       <ImpactChips impact={spec.impact} />
       <ul className="bench-avails" aria-label={`${spec.name} availability`}>
-        {nodes.map((id) => <Availability key={id} node={id} problem={spec.availability[id]} state={statuses[id]} />)}
+        {nodes.map((id, i) => <Availability key={id} node={id} problem={spec.availability[id]} state={nodeStates[i]} />)}
       </ul>
       <footer className="bench-card__foot">
         {last ? (

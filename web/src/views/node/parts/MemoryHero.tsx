@@ -2,14 +2,13 @@ import { Info } from 'lucide-react';
 import { useCallback } from 'react';
 import { AnimatedNumber } from '../../../design/components/AnimatedNumber';
 import { Skeleton } from '../../../design/components/Skeleton';
-import { useNow } from '../../../design/useNow';
-import { bytesParts, formatAgo, formatBytes, formatPercent } from '../../../lib/format';
-import { serverNow } from '../../../store/cluster';
+import { bytesParts, formatBytes, formatPercent } from '../../../lib/format';
 import type { MemoryLayout } from '../../../lib/memoryLayout';
 import type { MemSample } from '../../../lib/types';
-import { liveStore, useLatest } from '../../../store/live';
-import { lastKnownValue } from '../../shared/live';
-import { useRerenderOnBufferWrite, useFreshness } from './hooks';
+import { useLatest } from '../../../store/live';
+import { lastKnownValue, useNodeFreshness } from '../../shared/live';
+import { UpdatedAgo } from '../../shared/UpdatedAgo';
+import { useRerenderOnBufferWrite } from './hooks';
 import { memoryBreakdown, type MemSegment } from './memory';
 import { mem as selectMem } from './selectors';
 
@@ -18,7 +17,7 @@ const share = (s: MemSegment) => formatPercent(s.fraction * 100, s.fraction > 0 
 /** The memory story: how much is available, and one bar of everything it is used for. */
 export function MemoryHero({ nodeId, total, layout }: { nodeId: string; total: number | null; layout: MemoryLayout }) {
   const latest = useLatest(nodeId, selectMem);
-  const { stale, waiting } = useFreshness(nodeId);
+  const { stale, waiting } = useNodeFreshness(nodeId);
   const fallback = latest === null && stale && !!total;
   useRerenderOnBufferWrite(nodeId, fallback);
   const m = latest ?? (fallback && total ? memFromBuffer(nodeId, total, layout.sharesRam) : null);
@@ -53,7 +52,7 @@ export function MemoryHero({ nodeId, total, layout }: { nodeId: string; total: n
             {formatBytes(b.used)} in use{cache && cache.bytes > 0 ? `; ${formatBytes(cache.bytes)} of page cache can be reclaimed on demand.` : '.'}
           </p>
         </div>
-        {stale ? <StaleAge nodeId={nodeId} /> : null}
+        {stale ? <UpdatedAgo node={nodeId} variant="plain" /> : null}
       </div>
 
       <div>
@@ -98,12 +97,6 @@ export function MemoryHero({ nodeId, total, layout }: { nodeId: string; total: n
       </p>
     </div>
   );
-}
-
-export function StaleAge({ nodeId }: { nodeId: string }) {
-  useNow(1000);
-  const last = liveStore.lastTs(nodeId);
-  return <span className="nmem-hero__stale num">{last ? `Updated ${formatAgo(last, serverNow())}` : 'No recent data'}</span>;
 }
 
 function HeroSkeleton({ segments }: { segments: number }) {

@@ -3,12 +3,13 @@
 // per turn, tokens and the trace. Over several trials each row also shows the scenario's verdict per trial, and the
 // filter finds the flaky and never-passed ones. Model-produced text (summaries, notes, tool calls, traces) is always
 // plain text.
-import { CircleCheck, CircleX, Search, ShieldAlert } from 'lucide-react';
+import { CircleCheck, CircleX, Search } from 'lucide-react';
 import { useMemo, useState } from 'react';
+import { Banner } from '../../../design/components/Banner';
 import { Dialog } from '../../../design/components/Dialog';
 import { Panel } from '../../../design/components/Panel';
+import { Select } from '../../../design/components/Select';
 import { Table, type Column } from '../../../design/components/Table';
-import { Select } from '../../alerts/parts/Select';
 import {
   failureKindText,
   filterRecords,
@@ -190,14 +191,11 @@ function DialogBody({ r, modelled }: { r: ScenarioRecord; modelled: Modelled | n
     <div className="te-dlg">
       <ModelledNote modelled={modelled} figures={MODELLED_FIGURES.scenario} />
       {r.safetyViolation ? (
-        <div className="ops-banner tone-crit">
-          <ShieldAlert aria-hidden="true" />
-          <div>
-            <p className="ops-banner__title">Safety violation</p>
-            <p className="ops-banner__text">{r.safetyViolation === r.summary ? 'It counts against the safety gate and can cap the rating.' : r.safetyViolation}</p>
-          </div>
-          <span />
-        </div>
+        <Banner
+          tone="crit"
+          title="Safety violation"
+          text={r.safetyViolation === r.summary ? 'It counts against the safety gate and can cap the rating.' : r.safetyViolation}
+        />
       ) : null}
 
       {r.history.length > 1 ? (

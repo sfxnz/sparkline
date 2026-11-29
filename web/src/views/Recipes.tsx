@@ -2,17 +2,15 @@
 // Everything it renders lives in ./recipes and stays out of the main bundle.
 import { BookOpen, RotateCw } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
+import { Banner } from '../design/components/Banner';
 import { Button } from '../design/components/Button';
 import { EmptyState } from '../design/components/EmptyState';
 import { Panel } from '../design/components/Panel';
 import { ProblemState } from '../design/components/ProblemState';
+import { RelTime } from '../design/components/RelTime';
 import { Skeleton } from '../design/components/Skeleton';
-import { useNow } from '../design/useNow';
-import { formatAgo } from '../lib/format';
 import type { Problem, Recipe } from '../lib/types';
-import { serverNow } from '../store/cluster';
 import { useServes } from '../store/serve';
-import { Banner } from './alerts/parts/Banner';
 import { useRecipes, useServeList } from './recipes/hooks';
 import { serveDomId, shownServes } from './recipes/model';
 import { RecipeCard } from './recipes/RecipeCard';
@@ -33,7 +31,6 @@ export default function Recipes() {
     window.scrollTo(0, 0);
     document.getElementById(serveDomId(started))?.querySelector<HTMLElement>('.panel__title')?.focus({ preventScroll: true });
   }, [started]);
-  useNow(30_000); // "Updated 4 min ago"
 
   // GitHub could not be asked (view.problem), or the console could not (failure): either way the last list stays.
   const problem = failure?.problem ?? view?.problem ?? null;
@@ -67,7 +64,7 @@ export default function Recipes() {
           <header className="recipes-list__head">
             <div>
               <h2 id="recipes-list-h" className="t-eyebrow">{view ? `Recipes from github.com/${view.owner}` : 'Recipes'}</h2>
-              {view?.fetched_ts ? <p className="recipes-list__when">Updated {formatAgo(view.fetched_ts, serverNow())}</p> : null}
+              {view?.fetched_ts ? <p className="recipes-list__when"><RelTime ts={view.fetched_ts} intervalMs={30_000} prefix="Updated " /></p> : null}
             </div>
             <Button variant="secondary" size="sm" icon={<RotateCw />} disabled={loading} onClick={refresh}>
               {loading ? 'Refreshing…' : 'Refresh'}

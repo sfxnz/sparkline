@@ -1,22 +1,41 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { api, problemOf } from '../../lib/api';
 import type { Event, Problem } from '../../lib/types';
 import { mergeEvent, useEvents } from '../../store/events';
-import { api, problemOf } from '../../lib/api';
 
 const current = (id: number) => useEvents.getState().events.find((e) => e.id === id);
 
 /**
- * Acknowledge with optimistic UI: the store flips to acked immediately; on failure it rolls back and the error is
- * kept for inline display next to that alert.
+ * Acknowledge with optimistic UI: the store flips to acked immediately; on failure it rolls back to the prior
+ * `acked` value and keeps the error scoped per event row so acking another row does not wipe it.
  */
 export function useAck() {
-  const [pending, setPending] = useState<ReadonlySet<number>>(new Set());
-  const [failed, setFailed] = useState<{ id: number; problem: Problem } | null>(null);
+  const [failed, setFailed] = useState<Readonly<Record<number, Problem>>>({});
+  const inFlight = useRef<Set<number>>(new Set());
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  const dismiss = useCallback((id: number) => {
+    setFailed((prev) => {
+      if (!(id in prev)) return prev;
+      const next: Record<number, Problem> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (Number(k) !== id) next[Number(k)] = v;
+      }
+      return next;
+    });
+  }, []);
 
   const ack = useCallback(async (e: Event) => {
-    setFailed(null);
-    setPending((s) => new Set(s).add(e.id));
+    if (inFlight.current.has(e.id)) return;
+    inFlight.current.add(e.id);
+    dismiss(e.id);
     const before = current(e.id) ?? e;
+    const prevAcked = before.acked;
     useEvents.getState().upsert({ ...before, acked: true });
     try {
       const updated = await api.ack(e.id);
@@ -24,16 +43,15 @@ export function useAck() {
       useEvents.getState().upsert(now ? mergeEvent(now, updated) : updated);
     } catch (err) {
       const now = current(e.id);
-      if (now) useEvents.getState().upsert({ ...now, acked: false });
-      setFailed({ id: e.id, problem: problemOf(err, 'acknowledge this alert') });
+      if (now) useEvents.getState().upsert({ ...now, acked: prevAcked });
+      if (mounted.current) {
+        const problem = problemOf(err, 'acknowledge this alert');
+        setFailed((prev) => ({ ...prev, [e.id]: problem }));
+      }
     } finally {
-      setPending((s) => {
-        const n = new Set(s);
-        n.delete(e.id);
-        return n;
-      });
+      inFlight.current.delete(e.id);
     }
-  }, []);
+  }, [dismiss]);
 
-  return { ack, pending, failed, dismiss: () => { setFailed(null); } };
+  return { ack, failed, dismiss };
 }

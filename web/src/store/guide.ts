@@ -35,9 +35,13 @@ export function loadGuideFacts(): Promise<void> {
 
 export const markGuideItem = (id: string) => patchOnboarding({ seen: [id] });
 
-export function finishGuide(how: 'dismissed' | 'complete'): Promise<void> {
+export async function finishGuide(how: 'dismissed' | 'complete'): Promise<void> {
+  const prevLeft = useUi.getState().guideLeft;
   useUi.setState({ guideLeft: how });
-  return patchOnboarding({ finished: true });
+  await patchOnboarding({ finished: true });
+  if (useCluster.getState().onboarding?.finished == null) {
+    useUi.setState({ guideLeft: prevLeft });
+  }
 }
 
 export const setGuideOpen = (open: boolean) => { usePrefs.getState().set({ guideOpen: open }); };

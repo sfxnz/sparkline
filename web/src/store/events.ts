@@ -10,7 +10,10 @@ interface EventsStore {
   /** Newest first, at most MAX_EVENTS. */
   events: Event[];
   load: EventsLoad;
-  upsert: (e: Event) => void;
+  /** Insert or replace an event (pass `merge: true` to keep monotonic acked/resolved flags). */
+  upsert: (e: Event, opts?: { merge?: boolean }) => void;
+  /** Receive an event from the live stream: merges monotonically with any held copy so stale frames never regress acked/resolved. */
+  receive: (e: Event) => void;
   replace: (events: Event[]) => void;
 }
 
@@ -32,14 +35,35 @@ export function mergeEvents(current: readonly Event[], fetched: readonly Event[]
   return [...byId.values()].sort(sortNewest);
 }
 
+/** O(N) insertion into a newest-first list, replacing any existing entry with the same id and bounding to MAX_EVENTS. */
+function insertSorted(list: readonly Event[], incoming: Event, merge: boolean): Event[] {
+  let item = incoming;
+  const out: Event[] = [];
+  for (const x of list) {
+    if (x.id === incoming.id) {
+      item = merge ? mergeEvent(x, incoming) : incoming;
+      continue;
+    }
+    out.push(x);
+  }
+  let idx = 0;
+  while (idx < out.length) {
+    const cur = out[idx];
+    if (!cur || sortNewest(cur, item) > 0) break;
+    idx++;
+  }
+  out.splice(idx, 0, item);
+  return out.length > MAX_EVENTS ? out.slice(0, MAX_EVENTS) : out;
+}
+
 export const useEvents = create<EventsStore>()((set) => ({
   events: [],
   load: { status: 'idle' },
-  upsert: (e) => {
-    set((s) => {
-      const rest = s.events.filter((x) => x.id !== e.id);
-      return { events: [e, ...rest].sort(sortNewest).slice(0, MAX_EVENTS) };
-    });
+  upsert: (e, opts) => {
+    set((s) => ({ events: insertSorted(s.events, e, opts?.merge === true) }));
+  },
+  receive: (e) => {
+    set((s) => ({ events: insertSorted(s.events, e, true) }));
   },
   replace: (events) => {
     set({ events: [...events].sort(sortNewest).slice(0, MAX_EVENTS) });
@@ -49,7 +73,13 @@ export const useEvents = create<EventsStore>()((set) => ({
 /** Warning and critical alerts that are still firing (not resolved). */
 export const openAlerts = (events: readonly Event[]) => events.filter((e) => e.kind === 'alert' && e.resolved_ts == null && e.severity !== 'info');
 
-export const openAlertCount = (events: readonly Event[]) => openAlerts(events).length;
+export const openAlertCount = (events: readonly Event[]) => {
+  let count = 0;
+  for (const e of events) {
+    if (e.kind === 'alert' && e.resolved_ts == null && e.severity !== 'info') count++;
+  }
+  return count;
+};
 
 /** Highest severity among the open warning/critical alerts on one node, or null when none is open. */
 export function openAlertLevel(events: readonly Event[], nodeId: string): 'warning' | 'critical' | null {

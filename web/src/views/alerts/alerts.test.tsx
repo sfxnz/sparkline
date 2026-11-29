@@ -106,6 +106,30 @@ describe('RulesEditor', () => {
     expect(row).toHaveClass('is-rejected');
     expect(within(row as HTMLElement).getByText(/The console rejected this rule/)).toBeInTheDocument();
   });
+
+  it('highlights errors on server-loaded invalid rows and resets threshold when switching metric units', async () => {
+    const user = userEvent.setup();
+    const [first, second] = RULES;
+    if (!first || !second) throw new Error('expected fixture rules');
+    const badRules: AlertRule[] = [
+      { ...first, name: '' },
+      second,
+    ];
+    vi.spyOn(globalThis, 'fetch').mockImplementation((url) =>
+      Promise.resolve(url === '/api/v1/alerts/rules/status' ? json({ reset: false }) : json(badRules)),
+    );
+    render(<RulesEditor />);
+    const nameInput = await screen.findByRole('textbox', { name: 'Rule name (gpu_temp_high)' });
+    expect(screen.getByText('Give the rule a name.')).toBeInTheDocument();
+    expect(nameInput).toHaveAttribute('aria-describedby', 'rule-gpu_temp_high-name-err');
+
+    // Switching metric from °C to GiB must clear the old numeric threshold instead of keeping 80 as 80 GiB.
+    const metricSelect = screen.getByRole('combobox', { name: /gpu_temp_high: metric/ });
+    await user.selectOptions(metricSelect, 'mem.available');
+    const threshInput = screen.getByRole('textbox', { name: /gpu_temp_high: threshold in GiB/ });
+    expect(threshInput).toHaveValue('');
+    expect(screen.getByText('Enter a number.')).toBeInTheDocument();
+  });
 });
 
 describe('RulesEditor after the console reset the rules', () => {

@@ -105,7 +105,7 @@ describe('Recommendations', () => {
       const spark4 = row(GPU, 'spark4');
       expect(spark4.getByText('No answer')).toBeInTheDocument();
       expect(spark4.getByText('Agent unreachable on spark4')).toBeInTheDocument();
-      expect(spark4.getByText('Connection refused')).toBeInTheDocument();
+      expect(spark4.getByText(/Connection refused/)).toBeInTheDocument();
       expect(spark4.getByText('systemctl status sparkline-agent', { selector: 'code' })).toBeInTheDocument();
       expect(spark4.queryByRole('button')).not.toBeInTheDocument();
     });
@@ -210,7 +210,7 @@ describe('Recommendations', () => {
       const spark3 = row(GPU, 'spark3');
       expect(spark3.getByText('Recommended')).toBeInTheDocument();
       expect(spark3.getByText(noHelper.message)).toBeInTheDocument();
-      expect(spark3.getByText(noHelper.fix)).toBeInTheDocument();
+      expect(spark3.getByText(noHelper.fix, { exact: false })).toBeInTheDocument();
       expect(spark3.queryByRole('button')).not.toBeInTheDocument();
       expect(card(GPU).getByText(commands(gpuCap.apply))).toBeVisible();
       // The node beside it still takes a click.
@@ -345,8 +345,8 @@ describe('Recommendations', () => {
       await tick();
       const alert = within(row(GPU, 'spark2').getByRole('alert'));
       expect(alert.getByText(refused.message)).toBeInTheDocument();
-      expect(alert.getByText(refused.cause)).toBeInTheDocument();
-      expect(alert.getByText(refused.fix)).toBeInTheDocument();
+      expect(alert.getByText(refused.cause, { exact: false })).toBeInTheDocument();
+      expect(alert.getByText(refused.fix, { exact: false })).toBeInTheDocument();
       expect(row(GPU, 'spark2').getByRole('button', { name: `Apply ${GPU} on spark2` })).not.toHaveAttribute('aria-disabled');
       // Refused: nothing to wait for.
       const calls = fetchSpy.mock.calls.length;
@@ -396,6 +396,19 @@ describe('Recommendations', () => {
       answer.view = view([gpuCap], { spark2: node([applied]) });
       await tick(15_000);
       expect(row(GPU, 'spark2').getByText('Applied')).toBeInTheDocument();
+    });
+
+    it('cancels settle polling on unmount without firing extra requests', async () => {
+      vi.useFakeTimers();
+      const { fetchSpy } = serve(view([gpuCap], { spark2: node([notApplied]) }));
+      const { unmount } = render(<Recommendations />);
+      await tick();
+      confirmApply();
+      await tick();
+      const callsBeforeUnmount = fetchSpy.mock.calls.length;
+      unmount();
+      await tick(5_000);
+      expect(fetchSpy.mock.calls.length).toBe(callsBeforeUnmount);
     });
   });
 });

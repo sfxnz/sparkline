@@ -1,13 +1,14 @@
 // Cluster totals: compute, GPU power + energy today, memory in use and pressure, active GPU work.
+import { useMemo } from 'react';
 import { Panel } from '../../design/components/Panel';
 import { Skeleton } from '../../design/components/Skeleton';
 import { Stat } from '../../design/components/Stat';
 import { gapAcross, notReported, type NotReported } from '../../lib/capabilities';
-import { formatBytes, formatPercent, percentParts, wattsParts, type Formatter } from '../../lib/format';
-import { memoryLayout } from '../../lib/memoryLayout';
-import { isNewNode } from '../../lib/onboarding';
+import { bytesParts, formatPercent, percentParts, text, wattsParts, type Formatter } from '../../lib/format';
 import { gpuList, gpuProcessesGap, gpuSetGap, gpusWithUnknownProcesses, nodeGpuKey, nodeTotalGap } from '../../lib/gpu';
+import { memoryLayout } from '../../lib/memoryLayout';
 import type { NodeTotal } from '../../lib/metrics';
+import { isNewNode } from '../../lib/onboarding';
 import type { NodeState } from '../../lib/types';
 import { quietGpusOf, silentForOf } from '../../store/attention';
 import { useCluster } from '../../store/cluster';
@@ -32,17 +33,35 @@ const droppedOut = (ids: readonly string[], nodes: Record<string, NodeState>, fi
 // A footer's "·" keeps to the word before it (a no-break space), so no line starts with one.
 const exclText = (ids: readonly string[]) => (ids.length ? `\u00a0· ${excl(ids)}` : '');
 
+/** Format "X of Y" keeping X's unit whenever X and Y sit in different IEC scales (e.g. "512.0 GiB of 1.0 TiB"). */
+function formatUsedOfTotal(used: number, total: number): string {
+  const u = bytesParts(used);
+  const t = bytesParts(total);
+  const left = u.unit === t.unit ? u.value : text(u);
+  return `${left} of ${text(t)}`;
+}
+
 export function Totals() {
   const online = useOnlineIds();
   const order = useCluster((s) => s.order);
-  const infos = useCluster((s) => s.nodes);
+  // Narrow subscription: only re-render when node membership, status, first_seen, or NodeInfo changes.
+  const nodesKey = useCluster((s) =>
+    s.order
+      .map((id) => {
+        const n = s.nodes[id];
+        return `${id}:${n?.status ?? ''}:${isNewNode(n) ? '1' : '0'}:${n?.info?.mem_total ?? 0}:${n?.info?.gpus.length ?? -1}:${n?.info?.unsupported.length ?? 0}`;
+      })
+      .join('|'),
+  );
   // Nothing live: keep showing the last known totals, dimmed with their age (Stat's stale state).
   const stale = !online.length;
   const ids = stale ? order : online;
-  const procsGap = (id: string) => gpuProcessesGap(infos[id]?.info, liveStore.latest(id), quietGpusOf(id, infos[id]?.info), silentForOf(id, infos[id]?.info));
+
   const totals = useAcross(
     ids,
     () => {
+      const infos = useCluster.getState().nodes;
+      const procsGap = (id: string) => gpuProcessesGap(infos[id]?.info, liveStore.latest(id), quietGpusOf(id, infos[id]?.info), silentForOf(id, infos[id]?.info));
       const t = clusterTotals(
         ids.map((id) => ({
           ...nodeUtil(id, infos[id]?.info),
@@ -62,9 +81,16 @@ export function Totals() {
       // A container is per node: the same name on two nodes (a TP=2 job) is two containers.
       const containers = new Set(procs.filter(({ p }) => p.container).map(({ id, p }) => `${id}/${p.container ?? ''}`)).size;
       const known = counted.some((id) => liveStore.latest(id)?.procs);
-      const lastTs = Math.max(0, ...ids.map((id) => liveStore.lastTs(id) ?? 0));
+      const lastTs = stale ? Math.max(0, ...ids.map((id) => liveStore.lastTs(id) ?? 0)) : 0;
       const r = (v: number | null, q: number) => (v === null ? null : Math.round(v / q) * q);
       const memMissing = ids.filter((id) => liveStore.latestValue(id, 'mem.used') === null || !infos[id]?.info?.mem_total);
+      const utilDropped = droppedOut(ids, infos, 'util');
+      const powerDropped = droppedOut(ids, infos, 'power_w');
+      const procsOutStr = procsOut.join('\n');
+      // Only include live gap detail text when a GPU/node is actually missing a total (keeps healthy ticks quiet).
+      const gapDetail = (field: NodeTotal, dropped: string) =>
+        dropped ? dropped.split('\n').map((id) => nodeTotalGap(infos[id]?.info, liveStore.latest(id), field, silentForOf(id, infos[id]?.info))?.detail ?? '').join('\n') : '';
+      const procsGapDetail = procsOut.length ? procsOut.map((id) => procsGap(id)?.detail ?? '').join('\n') : '';
       return {
         util: r(t.util, 1),
         power: r(t.power, 0.1),
@@ -76,20 +102,27 @@ export function Totals() {
         memMissing: memMissing.join('\n'),
         procs: known ? procs.length : null,
         containers,
-        procsOut: procsOut.join('\n'),
+        procsOut: procsOutStr,
         procsPartly: procsPartly.join('\n'),
-        utilDropped: droppedOut(ids, infos, 'util'),
+        utilDropped,
         utilFrom: utilGpusRead(ids, infos),
-        powerDropped: droppedOut(ids, infos, 'power_w'),
-        updatedAt: lastTs ? Math.floor(lastTs) : null,
+        powerDropped,
+        gapSig: `${gapDetail('util', utilDropped)}|${gapDetail('power_w', powerDropped)}|${procsGapDetail}`,
+        // Only populate updatedAt while stale so live ticks never defeat shallowEqual.
+        updatedAt: stale && lastTs ? Math.floor(lastTs) : null,
       };
     },
     shallowEqual,
-    `${Object.keys(infos).join()}|${String(stale)}`,
+    `${nodesKey}|${String(stale)}`,
   );
+
+  const infos = useCluster.getState().nodes;
+  const procsGap = (id: string) => gpuProcessesGap(infos[id]?.info, liveStore.latest(id), quietGpusOf(id, infos[id]?.info), silentForOf(id, infos[id]?.info));
   const staleProps = { stale, updatedAt: totals.updatedAt };
   // A node that has never answered has no history to ask for, and no energy to leave out of the total.
-  const energy = useEnergyToday(order.filter((id) => !isNewNode(infos[id])));
+  const energyIdsKey = useCluster((s) => s.order.filter((id) => !isNewNode(s.nodes[id])).join('\u0000'));
+  const energyIds = useMemo(() => (energyIdsKey ? energyIdsKey.split('\u0000') : []), [energyIdsKey]);
+  const energy = useEnergyToday(energyIds);
   const rate = useCluster((s) => s.cluster?.settings);
   const allOnline = !stale && online.length === order.length;
   const of = stale ? 'No node is reporting live data' : `${allOnline ? 'All' : `${online.length} of`} ${order.length} ${order.length === 1 ? 'node' : 'nodes'} reporting`;
@@ -142,7 +175,7 @@ export function Totals() {
           footer={
             totals.memUsed !== null && totals.memTotal ? (
               <span className="num">
-                {formatBytes(totals.memUsed).replace(/\s?GiB$/, '')} of {formatBytes(totals.memTotal)}
+                {formatUsedOfTotal(totals.memUsed, totals.memTotal)}
                 {exclText(memMissing)}
                 {totals.psi !== null ? (totals.psi < 0.05 ? '\u00a0· no memory pressure' : `\u00a0· waiting on memory ${formatPercent(totals.psi, totals.psi < 10 ? 1 : 0)} of the time`) : ''}
               </span>

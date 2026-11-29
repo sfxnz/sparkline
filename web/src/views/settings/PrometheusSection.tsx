@@ -18,25 +18,40 @@ export function scrapeConfig(host: string, https: boolean): string {
   ].join('\n');
 }
 
+function parseOrigin(origin: string): { origin: string; host: string; https: boolean } {
+  try {
+    const u = new URL(origin);
+    if (u.host && u.origin !== 'null') {
+      return { origin: u.origin, host: u.host, https: u.protocol === 'https:' };
+    }
+  } catch {
+    // Opaque or malformed origin (e.g. sandboxed iframe with 'null').
+  }
+  return { origin: 'http://localhost:9700', host: 'localhost:9700', https: false };
+}
+
 /** Where Prometheus scrapes this console, and the job to paste. Nothing to switch on: /metrics is always served. */
 export function PrometheusSection({ origin = window.location.origin }: { origin?: string }) {
   useHashTarget('prometheus');
-  const url = new URL(origin);
+  const url = parseOrigin(origin);
   return (
     <Panel id="prometheus" title="Prometheus" subtitle="Every node’s latest reading is already served for Prometheus. Nothing to turn on here.">
       <div className="set-rows">
         <SettingRow id="set-prom-url" title="Scrape address" description="The address of this console as your browser reaches it. Prometheus needs to reach the same one.">
           <div className="set-copy"><CommandLine text={`${url.origin}/metrics`} what="scrape address" prompt={false} /></div>
         </SettingRow>
-        <div className="set-block">
+        <div className="set-block" role="group" aria-labelledby="set-prom-job-label">
           <span className="set-row__title" id="set-prom-job-label">Scrape job</span>
           <p className="set-row__desc">
             Add this to <code>prometheus.yml</code>. The file it names holds the token Prometheus sends: set the same value as{' '}
             <code>metrics_token</code> in <code>console.toml</code>. That token opens <code>/metrics</code> and nothing else.
           </p>
-          <CommandLine text={scrapeConfig(url.host, url.protocol === 'https:')} what="scrape job" />
+          <CommandLine text={scrapeConfig(url.host, url.https)} what="scrape job" />
           <p className="set-row__desc">
-            <a href={PROMETHEUS_DOCS} target="_blank" rel="noreferrer">Series, units and setup in the README</a>
+            <a href={PROMETHEUS_DOCS} target="_blank" rel="noreferrer">
+              Series, units and setup in the README{' '}
+              <span className="visually-hidden">(opens in a new tab)</span>
+            </a>
           </p>
         </div>
       </div>

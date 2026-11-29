@@ -1,7 +1,7 @@
 // Overview ('/'): is my cluster healthy and what is it doing?
 // Hero sentence -> living node cards -> cluster totals + interconnect -> recent events -> GPU activity over time.
 import { Activity, ServerOff } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { EmptyState } from '../design/components/EmptyState';
 import { isNewNode, needsSetup } from '../lib/onboarding';
 import { useCluster } from '../store/cluster';
@@ -17,26 +17,38 @@ import { Totals, TotalsSkeleton } from './overview/Totals';
 import './views.css';
 import './overview/overview.css';
 
-/** Before the console's first hello, DISCOVERY's two nodes are the best guess for the skeleton. */
+/** Before the console's first hello, two nodes are the best guess for the skeleton. */
 const SKELETON_NODES = 2;
 
 export default function Overview() {
   const ready = useCluster((s) => s.cluster !== null);
   const order = useCluster((s) => s.order);
-  const nodes = useCluster((s) => s.nodes);
+  // Narrow subscriptions: re-render Overview only when membership, NodeInfo, setup state, or fresh state changes.
+  const infoKey = useCluster((s) => s.order.map((id) => `${id}:${s.nodes[id]?.info?.node_id ?? ''}`).join('|'));
+  const setupKey = useCluster((s) => s.order.filter((id) => needsSetup(s.nodes[id])).join('\u0000'));
+  const freshKey = useCluster((s) => s.order.filter((id) => isNewNode(s.nodes[id])).join('\u0000'));
 
-  const infoKey = order.map((id) => `${id}:${nodes[id]?.info?.node_id ?? ''}`).join('|');
-  const links = useMemo(
-    () => interconnectLinks(order, Object.fromEntries(order.map((id) => [id, nodes[id]?.info]))),
-    // Links change only when node membership or NodeInfo arrives, not on every status update.
+  const setupSet = useMemo(() => new Set(setupKey ? setupKey.split('\u0000') : []), [setupKey]);
+  const fresh = useMemo(() => (freshKey ? freshKey.split('\u0000') : []), [freshKey]);
+
+  const links = useMemo(() => {
+    const nodes = useCluster.getState().nodes;
+    return interconnectLinks(order, Object.fromEntries(order.map((id) => [id, nodes[id]?.info])));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [infoKey],
-  );
+  }, [order, infoKey]);
 
   // Nodes that had never answered at some point while this page was open: their first reading is an arrival.
-  const fresh = order.filter((id) => isNewNode(nodes[id]));
-  const [arriving, setArriving] = useState<ReadonlySet<string>>(() => new Set(fresh));
-  if (fresh.some((id) => !arriving.has(id))) setArriving(new Set([...arriving, ...fresh]));
+  // Tracked via store subscription so there is neither render-phase setState nor synchronous setState-in-effect.
+  const [seenFresh, setSeenFresh] = useState<ReadonlySet<string>>(() => new Set(fresh));
+  useEffect(() => {
+    const sync = (s: ReturnType<typeof useCluster.getState>) => {
+      const nowFresh = s.order.filter((id) => isNewNode(s.nodes[id]));
+      if (!nowFresh.length) return;
+      setSeenFresh((prev) => (nowFresh.every((id) => prev.has(id)) ? prev : new Set([...prev, ...nowFresh])));
+    };
+    return useCluster.subscribe(sync);
+  }, []);
+  const arriving = useMemo(() => (fresh.some((id) => !seenFresh.has(id)) ? new Set([...seenFresh, ...fresh]) : seenFresh), [fresh, seenFresh]);
 
   if (!ready) return <OverviewSkeleton />;
   if (!order.length) return <NoNodes />;
@@ -47,7 +59,7 @@ export default function Overview() {
     <div className="view ov">
       <Hero />
       <div className="ov-cards">
-        {order.map((id) => (needsSetup(nodes[id]) ? <SetupCard key={id} id={id} /> : <NodeCard key={id} id={id} arriving={arriving.has(id)} />))}
+        {order.map((id) => (setupSet.has(id) ? <SetupCard key={id} id={id} /> : <NodeCard key={id} id={id} arriving={arriving.has(id)} />))}
       </div>
       <Guide />
       {nothingYet ? (
@@ -101,7 +113,7 @@ function NoNodes() {
       <div className="ov-empty material-regular">
         <EmptyState icon={ServerOff} title="No nodes configured">
           <p>
-            Sparkline is running, but it isn’t watching any DGX Spark yet. Add one <code>[[nodes]]</code> entry per node to
+            Sparkline is running, but it isn’t watching any nodes yet. Add one <code>[[nodes]]</code> entry per node to
             <code>console.toml</code>, then restart <code>sparkline</code>.
           </p>
           <pre className="ov-empty__code">

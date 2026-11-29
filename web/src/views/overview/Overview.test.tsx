@@ -1148,3 +1148,25 @@ describe('a GPU that has sent nothing for 40 s', () => {
     }
   });
 });
+
+describe('cluster memory unit preservation across IEC scales (>1 TiB)', () => {
+  it('keeps GiB on used memory when total memory is in TiB (512.0 GiB of 1.0 TiB)', () => {
+    const GiB = 1024 ** 3;
+    const TiB = 1024 ** 4;
+    const bigInfo = { ...(wsInfo as unknown as NodeInfo), node_id: 'big1', hostname: 'big1', mem_total: TiB };
+    useCluster.getState().setHello(cluster([node('big1', { info: bigInfo })]));
+    act(() => {
+      liveStore.removeNode('big1');
+      liveStore.pushSample({
+        ...(sampleJson as unknown as Sample),
+        node_id: 'big1',
+        ts: now,
+        mem: { ...(sampleJson as unknown as Sample).mem, total: TiB, used: 512 * GiB, available: 512 * GiB },
+      });
+      liveStore.flush();
+    });
+    render(<Overview />);
+    const memTile = within(screen.getByRole('region', { name: 'Cluster totals' })).getByText(/memory in use/i).closest('.stat');
+    expect(memTile).toHaveTextContent(/512\.0\sGiB of 1\.0\sTiB/);
+  });
+});

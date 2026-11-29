@@ -175,4 +175,55 @@ describe('ReconnectingSocket', () => {
     sock?.send({ type: 'hello', cluster });
     expect(messages).toHaveLength(0);
   });
+
+  it('recovers via backoff if createSocket throws synchronously', async () => {
+    let calls = 0;
+    const sockets: FakeSocket[] = [];
+    const s = new ReconnectingSocket({
+      url: () => 'ws://test/api/v1/stream',
+      checkAuth: () => Promise.resolve('ok'),
+      onMessage: () => undefined,
+      createSocket: (url) => {
+        calls++;
+        if (calls === 1) throw new Error('SecurityError');
+        const f = new FakeSocket(url);
+        sockets.push(f);
+        return f;
+      },
+      random: () => 1,
+      isOnline: () => true,
+    });
+    s.start();
+    await flush();
+    expect(s.getState()).toMatchObject({ status: 'reconnecting', attempts: 1, lastError: 'socket' });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(sockets).toHaveLength(1);
+    s.stop();
+  });
+
+  it('resets attempts to 0 on unauthorized so post-login reconnect starts cleanly as connecting', async () => {
+    const { s } = setup(['unreachable', 'unauthorized', 'ok']);
+    s.start();
+    await flush();
+    expect(s.getState()).toMatchObject({ status: 'reconnecting', attempts: 1 });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(s.getState()).toMatchObject({ status: 'unauthorized', attempts: 0, retryAt: null, lastError: null });
+    s.retry();
+    expect(s.getState().status).toBe('connecting');
+    s.stop();
+  });
+
+  it('transitions immediately on markOffline() and markUnauthorized()', async () => {
+    const { s, sockets } = setup();
+    s.start();
+    await flush();
+    sockets[0]?.send({ type: 'hello', cluster });
+    expect(s.getState().status).toBe('live');
+    s.markOffline();
+    expect(s.getState()).toMatchObject({ status: 'offline', everLive: true, retryAt: null });
+    expect(sockets[0]?.closed).toBe(true);
+    s.markUnauthorized();
+    expect(s.getState()).toMatchObject({ status: 'unauthorized', everLive: true, attempts: 0 });
+    s.stop();
+  });
 });

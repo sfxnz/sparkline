@@ -18,17 +18,57 @@ export class ApiError extends Error {
 
 // A dev/preview proxy answers 500/502/503/504 when the console behind it is down; treat those as unreachable.
 const UNREACHABLE_STATUSES = new Set([500, 502, 503, 504]);
+export const DEFAULT_TIMEOUT_MS = 15_000;
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+const unauthorizedListeners = new Set<() => void>();
+
+/** Subscribe to HTTP 401 responses from non-auth API endpoints so the session can transition to 'unauthorized'. */
+export function onUnauthorized(cb: () => void): () => void {
+  unauthorizedListeners.add(cb);
+  return () => { unauthorizedListeners.delete(cb); };
+}
+
+function notifyUnauthorized(path: string): void {
+  if (path.startsWith('/api/v1/auth/')) return;
+  for (const cb of unauthorizedListeners) cb();
+}
+
+export interface RequestOptions extends RequestInit {
+  timeoutMs?: number;
+}
+
+async function request<T>(path: string, init?: RequestOptions): Promise<T> {
   let res: Response;
-  try {
-    const headers = new Headers(init?.headers);
-    headers.set('Accept', 'application/json');
-    res = await fetch(path, { credentials: 'same-origin', ...init, headers });
-  } catch (e) {
-    throw new ApiError('unreachable', 0, e instanceof Error ? e.message : String(e));
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: callerSignal, ...fetchInit } = init ?? {};
+  const controller = new AbortController();
+  const timeout = { fired: false };
+  const onCallerAbort = () => { controller.abort(callerSignal?.reason); };
+  if (callerSignal) {
+    if (callerSignal.aborted) controller.abort(callerSignal.reason);
+    else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
   }
-  if (res.status === 401) throw new ApiError('unauthorized', 401, 'Not signed in');
+  const timer = timeoutMs > 0 && Number.isFinite(timeoutMs)
+    ? setTimeout(() => {
+        timeout.fired = true;
+        controller.abort();
+      }, timeoutMs)
+    : null;
+  try {
+    const headers = new Headers(fetchInit.headers);
+    headers.set('Accept', 'application/json');
+    res = await fetch(path, { credentials: 'same-origin', ...fetchInit, headers, signal: controller.signal });
+  } catch (e) {
+    if (callerSignal?.aborted && !timeout.fired) throw e;
+    if (timeout.fired) throw new ApiError('unreachable', 0, 'Request timed out');
+    throw new ApiError('unreachable', 0, e instanceof Error ? e.message : String(e));
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', onCallerAbort);
+  }
+  if (res.status === 401) {
+    notifyUnauthorized(path);
+    throw new ApiError('unauthorized', 401, 'Not signed in');
+  }
   if (!res.ok) {
     const body = await res.text().catch(() => '');
     const kind: ApiErrorKind =
@@ -40,7 +80,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiError(kind, res.status, body.slice(0, 300) || res.statusText, body);
   }
   if (res.status === 204) return undefined as T;
-  return (await res.json()) as T;
+  try {
+    return (await res.json()) as T;
+  } catch {
+    throw new ApiError('server', res.status, 'Console returned an invalid JSON response');
+  }
 }
 
 const json = (body: unknown, method = 'POST'): RequestInit => ({
@@ -53,14 +97,15 @@ const query = (params: Record<string, string>) => new URLSearchParams(params).to
 export const api = {
   /** Always 200 from this console: `authenticated: false` when signed out (older consoles answered 401, which
    *  throws ApiError('unauthorized')). `first_run`: nobody has signed in to this console yet. */
-  me: () => request<{ authenticated?: boolean; auth_required?: boolean; demo?: boolean; first_run?: boolean }>('/api/v1/auth/me'),
-  login: (token: string) => request<unknown>('/api/v1/auth/login', json({ token })),
+  me: (signal?: AbortSignal) =>
+    request<{ authenticated?: boolean; auth_required?: boolean; demo?: boolean; first_run?: boolean }>('/api/v1/auth/me', signal ? { signal } : undefined),
+  login: (token: string, signal?: AbortSignal) => request<unknown>('/api/v1/auth/login', { ...json({ token }), ...(signal ? { signal } : {}) }),
   logout: () => request<unknown>('/api/v1/auth/logout', { method: 'POST' }),
   /** Ask the console to reconnect to a node now instead of waiting for its backoff. */
   retryNode: (node: string) => request<NodeState>(`/api/v1/nodes/${encodeURIComponent(node)}/retry`, { method: 'POST' }),
-  live: (node: string, seconds = 900) =>
-    request<HistoryResponse>(`/api/v1/live?${new URLSearchParams({ node, seconds: String(seconds) }).toString()}`),
-  history: (node: string, keys: readonly string[], from: number, to: number, points = 600) =>
+  live: (node: string, seconds = 900, signal?: AbortSignal) =>
+    request<HistoryResponse>(`/api/v1/live?${new URLSearchParams({ node, seconds: String(seconds) }).toString()}`, signal ? { signal } : undefined),
+  history: (node: string, keys: readonly string[], from: number, to: number, points = 600, signal?: AbortSignal) =>
     request<HistoryResponse>(
       `/api/v1/history?${new URLSearchParams({
         node,
@@ -69,8 +114,9 @@ export const api = {
         to: String(to),
         points: String(points),
       }).toString()}`,
+      signal ? { signal } : undefined,
     ),
-  events: (limit = 500) => request<Event[]>(`/api/v1/events?${query({ limit: String(limit) })}`),
+  events: (limit = 500, signal?: AbortSignal) => request<Event[]>(`/api/v1/events?${query({ limit: String(limit) })}`, signal ? { signal } : undefined),
   ack: (id: number) => request<Event>(`/api/v1/events/${id}/ack`, { method: 'POST' }),
   rules: () => request<AlertRule[]>('/api/v1/alerts/rules'),
   rulesStatus: () => request<AlertRulesStatus>('/api/v1/alerts/rules/status'),
@@ -78,7 +124,7 @@ export const api = {
   notifyChannels: () => request<NotifyChannelStatus[]>('/api/v1/notify/channels'),
   /** Sends a test now. A test that could not be delivered still resolves: the failure is in the row's `last`. */
   testNotify: (name: string) => request<NotifyChannelStatus>(`/api/v1/notify/channels/${encodeURIComponent(name)}/test`, { method: 'POST' }),
-  settings: () => request<ConsoleSettings>('/api/v1/settings'),
+  settings: (signal?: AbortSignal) => request<ConsoleSettings>('/api/v1/settings', signal ? { signal } : undefined),
   putSettings: (s: ConsoleSettings) => request<ConsoleSettings>('/api/v1/settings', json(s, 'PUT')),
   /** Merge a patch into the console's first-run state. The same patch twice gives the same row. */
   updateOnboarding: (patch: OnboardingPatch) => request<Onboarding>('/api/v1/onboarding', json(patch, 'PUT')),

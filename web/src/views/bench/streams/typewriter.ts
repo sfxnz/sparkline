@@ -6,22 +6,37 @@ import { useLayoutEffect, useRef } from 'react';
 import { prefersReducedMotion } from '../../../design/motion';
 
 export const REVEAL_MS = 450;
+const REDUCED_TICK_MS = 250;
 
 type Job = (now: number) => boolean;
 const jobs = new Set<Job>();
 let frame = 0;
 
+function stopFrame() {
+  if (frame) {
+    cancelAnimationFrame(frame);
+    frame = 0;
+  }
+}
+
 function tick() {
+  frame = 0;
+  if (typeof document !== 'undefined' && document.hidden) return;
   const now = performance.now(); // the same clock the jobs started on (a frame's own timestamp may not be, outside browsers)
   for (const job of jobs) if (!job(now)) jobs.delete(job);
-  frame = jobs.size ? requestAnimationFrame(tick) : 0;
+  if (jobs.size) frame = requestAnimationFrame(tick);
 }
 
 /** Run `job` every animation frame until it returns false or the returned function is called. */
 function everyFrame(job: Job): () => void {
   jobs.add(job);
-  if (!frame) frame = requestAnimationFrame(tick);
-  return () => { jobs.delete(job); };
+  if (!frame && (typeof document === 'undefined' || !document.hidden)) {
+    frame = requestAnimationFrame(tick);
+  }
+  return () => {
+    jobs.delete(job);
+    if (jobs.size === 0) stopFrame();
+  };
 }
 
 /** Replace the element's text in place (no new nodes), and only when it changed. */
@@ -54,7 +69,7 @@ export function useTypewriter(text: string, added: number, id: string, live: boo
     if (!el) return;
     const s = st.current;
     const sameRequest = s.id === id;
-    if (!live || prefersReducedMotion() || document.hidden) s.hidden = 0;
+    if (!live || prefersReducedMotion() || (typeof document !== 'undefined' && document.hidden)) s.hidden = 0;
     // The same text again (an effect run twice, as in StrictMode) keeps its progress instead of hiding `added` again.
     else if (!sameRequest || s.text !== text) s.hidden = Math.min(text.length, (sameRequest ? s.hidden : 0) + added);
     s.id = id;
@@ -63,26 +78,42 @@ export function useTypewriter(text: string, added: number, id: string, live: boo
     if (!s.hidden) return;
     const from = s.hidden;
     const start = performance.now();
-    return everyFrame((now) => {
+    const stop = everyFrame((now) => {
       const p = Math.min(1, (now - start) / REVEAL_MS);
       s.hidden = from * (1 - p);
       writeText(el, shownPart(text, s.hidden));
       return p < 1;
     });
+    const onVis = () => {
+      if (document.hidden) {
+        stop();
+        s.hidden = 0;
+        writeText(el, text);
+      }
+    };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis);
+    return () => {
+      stop();
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis);
+    };
   }, [text, added, id, live]);
   return ref;
 }
 
 /**
  * A span counting up in real time from `ms` (a duration the payload measured at its last snapshot), never backwards
- * within one `id`. Under reduced motion it ticks four times a second instead of every frame.
+ * within one `id`. Under reduced motion it uses a 250 ms timer (no 60 fps RAF spin), and pauses while the tab is hidden.
  */
 export function useCountUp(ms: number | null, id: string, format: (ms: number) => string) {
   const ref = useRef<HTMLSpanElement>(null);
-  const st = useRef({ id: '', shown: 0, wrote: 0 });
+  const st = useRef({ id: '', shown: 0 });
   useLayoutEffect(() => {
     const el = ref.current;
-    if (!el || ms == null) return;
+    if (!el) return;
+    if (ms == null) {
+      writeText(el, '');
+      return;
+    }
     const s = st.current;
     if (s.id !== id) {
       s.id = id;
@@ -90,16 +121,47 @@ export function useCountUp(ms: number | null, id: string, format: (ms: number) =
     }
     const start = performance.now();
     const slow = prefersReducedMotion();
-    const paint = (now: number) => {
+
+    const paint = (now: number): boolean => {
+      if (typeof document !== 'undefined' && document.hidden) return true;
       s.shown = Math.max(s.shown, ms + (now - start));
-      if (!slow || now - s.wrote >= 250) {
-        s.wrote = now;
-        writeText(el, format(s.shown));
-      }
+      writeText(el, format(s.shown));
       return true;
     };
+
     paint(start);
-    return everyFrame(paint);
+
+    let stopLoop: (() => void) | null = null;
+    const stop = () => {
+      stopLoop?.();
+      stopLoop = null;
+    };
+    const startLoop = () => {
+      stop();
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (slow) {
+        const timer = setInterval(() => { paint(performance.now()); }, REDUCED_TICK_MS);
+        stopLoop = () => { clearInterval(timer); };
+      } else {
+        stopLoop = everyFrame(paint);
+      }
+    };
+
+    startLoop();
+    const onVis = () => {
+      if (document.hidden) {
+        stop();
+      } else {
+        paint(performance.now());
+        startLoop();
+      }
+    };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis);
+
+    return () => {
+      stop();
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis);
+    };
   }, [ms, id, format]);
   return ref;
 }

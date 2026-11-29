@@ -1,7 +1,8 @@
 // Data for the recipes page: the recipe list from the console, and the serves that fill the stream's store.
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { ApiError, problemOf, recipesApi } from '../../lib/api';
 import type { Problem, RecipesView } from '../../lib/types';
+import { useQuery } from '../../lib/useQuery';
 import { useConnection } from '../../store/connection';
 import { useServes } from '../../store/serve';
 
@@ -16,49 +17,52 @@ export interface RecipesLoad {
 }
 
 export function useRecipes(): RecipesLoad {
-  const [state, setState] = useState<Pick<RecipesLoad, 'view' | 'loading' | 'failure'>>({ view: null, loading: true, failure: null });
-  const [request, setRequest] = useState({ refresh: false });
-  useEffect(() => {
-    let cancelled = false;
-    recipesApi.list(request.refresh).then(
-      (view) => {
-        if (!cancelled) setState({ view, loading: false, failure: null });
-      },
-      (e: unknown) => {
-        if (cancelled) return;
-        const failure = { problem: problemOf(e, 'load the recipes'), off: e instanceof ApiError && e.status === 403 };
-        setState((s) => ({ view: failure.off ? null : s.view, loading: false, failure }));
-      },
-    );
-    return () => { cancelled = true; };
-  }, [request]);
+  const refreshNextRef = useRef(false);
+  const [inFlight, setInFlight] = useState(true);
+  const { load, reload } = useQuery('recipes-list', async () => {
+    const force = refreshNextRef.current;
+    refreshNextRef.current = false;
+    setInFlight(true);
+    try {
+      return await recipesApi.list(force);
+    } finally {
+      setInFlight(false);
+    }
+  });
+
   const refresh = useCallback(() => {
-    setState((s) => ({ ...s, loading: true }));
-    setRequest({ refresh: true });
-  }, []);
-  return { ...state, refresh };
+    refreshNextRef.current = true;
+    setInFlight(true);
+    reload();
+  }, [reload]);
+
+  const error = load.state === 'error' || load.state === 'refresh-failed' ? load.error : null;
+  const off = error instanceof ApiError && error.status === 403;
+  const failure = error ? { problem: problemOf(error, 'load the recipes'), off } : null;
+  const view = off ? null : load.state === 'ready' || load.state === 'refresh-failed' ? load.data : null;
+
+  return { view, loading: load.state === 'loading' || inFlight, failure, refresh };
 }
 
 /**
  * Fill the serve store from GET /api/v1/serves, and again after every reconnect: the stream carries only changes,
- * so one made while this browser was disconnected would otherwise be missed. Returns why the list could not be read.
+ * so one made while this browser was disconnected would otherwise be missed. Does NOT fetch on disconnect.
  */
 export function useServeList(): Problem | null {
-  const [problem, setProblem] = useState<Problem | null>(null);
-  const live = useConnection((s) => s.status === 'live');
-  useEffect(() => {
-    let cancelled = false;
-    recipesApi.serves().then(
-      (list) => {
-        if (cancelled) return;
-        useServes.getState().upsert(list);
-        setProblem(null);
-      },
-      (e: unknown) => {
-        if (!cancelled) setProblem(problemOf(e, 'load the running serves'));
-      },
-    );
-    return () => { cancelled = true; };
-  }, [live]);
-  return problem;
+  const canFetch = useConnection((s) => s.status !== 'offline' && s.status !== 'unauthorized' && s.status !== 'reconnecting');
+  const { load } = useQuery(
+    'recipes-serves',
+    async () => {
+      const list = await recipesApi.serves();
+      useServes.getState().upsert(list);
+      return list;
+    },
+    { enabled: canFetch },
+  );
+
+  if (!canFetch) return null;
+  if (load.state === 'error' || load.state === 'refresh-failed') {
+    return problemOf(load.error, 'load the running serves');
+  }
+  return null;
 }

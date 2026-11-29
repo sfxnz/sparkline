@@ -2,6 +2,7 @@ import { ArrowDownRight, ArrowUpRight, Minus } from 'lucide-react';
 import { useCallback, type ReactNode } from 'react';
 import type { NotReported } from '../../lib/capabilities';
 import { DASH, formatAgo, type Formatter } from '../../lib/format';
+import { useCluster } from '../../store/cluster';
 import { useNow } from '../useNow';
 import { AnimatedNumber } from './AnimatedNumber';
 import { NoData, Unsupported } from './Unsupported';
@@ -59,6 +60,10 @@ export function Stat({ label, value, format, delta, stale, updatedAt, unsupporte
 }
 
 function StaleNote({ updatedAt }: { updatedAt: number | null }) {
-  const now = useNow(1000);
-  return <div className="stat__footer stat__footer--stale">{updatedAt ? `Updated ${formatAgo(updatedAt, now / 1000)}` : 'No recent data'}</div>;
+  const now = useNow(1000, updatedAt != null);
+  return (
+    <div className="stat__footer stat__footer--stale">
+      {updatedAt ? `Updated ${formatAgo(updatedAt, now / 1000 + useCluster.getState().clockOffset)}` : 'No recent data'}
+    </div>
+  );
 }

@@ -2,14 +2,18 @@ import { ChevronRight, Info, OctagonAlert, TriangleAlert, type LucideIcon } from
 import { useCallback, type ReactNode } from 'react';
 import { Link } from 'wouter';
 import { paths, type NodeTab } from '../../../app/routes';
+import { Panel } from '../../../design/components/Panel';
+import { ProblemState } from '../../../design/components/ProblemState';
 import { notReported } from '../../../lib/capabilities';
-import { formatDuration } from '../../../lib/format';
+import { andList, formatDuration, sentence } from '../../../lib/format';
 import { decodeThrottle, worstSeverity, type ThrottleReason } from '../../../lib/throttle';
 import type { NodeInfo, Sample, Severity } from '../../../lib/types';
 import { gpuSilentForOf, quietGpusOf } from '../../../store/attention';
 import { useCluster } from '../../../store/cluster';
-import { useLatest } from '../../../store/live';
-import { andList, answeredIndexes, gpuAt, gpuCollectorDown, gpuList, sentence, silentBackends, stillReport, type SilentBackend } from '../../../lib/gpu';
+import { liveStore, useLatest } from '../../../store/live';
+import { answeredIndexes, gpuAt, gpuCollectorDown, gpuList, silentBackends, stillReport, type SilentBackend } from '../../../lib/gpu';
+import { lastKnown } from '../../shared/live';
+import { UpdatedAgo } from '../../shared/UpdatedAgo';
 
 // ------------------------------------------------------------------ collector errors
 
@@ -47,8 +51,9 @@ const sameSilence = (a: GpuSilence[], b: GpuSilence[]) =>
 
 /** Collector failures from the latest sample, as calm inline notes. `only` limits them to some collectors. A collector
  *  whose metrics the node declares not reported (it could not start) is left out: its panels already say why. A GPU
- *  failure is one note per backend whose GPUs went silent, naming them. */
-export function CollectorErrors({ nodeId, only, link }: { nodeId: string; only?: readonly string[]; link?: boolean }) {
+ *  failure is one note per backend whose GPUs went silent, naming them.
+ *  Pass `detailed` on the Storage tab to render its full diagnostic ProblemState panel. */
+export function CollectorErrors({ nodeId, only, link, detailed }: { nodeId: string; only?: readonly string[]; link?: boolean; detailed?: boolean }) {
   const info = useCluster((s) => s.nodes[nodeId]?.info);
   const errors = useLatest(nodeId, selectErrors, sameErrors);
   const reportingKey = useLatest(nodeId, selectReporting);
@@ -69,6 +74,21 @@ export function CollectorErrors({ nodeId, only, link }: { nodeId: string; only?:
   const names = Object.keys(errors).filter(shown);
   if (silent.length && !names.includes('gpu')) names.unshift('gpu');
   if (!names.length) return null;
+  if (detailed && names.length === 1 && names[0] === 'storage' && errors.storage) {
+    const first = info?.disks[0]?.name;
+    const since = first ? lastKnown(liveStore, nodeId, `disk.${first}.busy_pct`)?.ts : null;
+    return (
+      <Panel label="Storage collector status">
+        <ProblemState
+          compact
+          message="Disk activity is not updating"
+          cause={`The storage collector on ${nodeId} failed: ${errors.storage}`}
+          fix={`The agent retries every sample. If this persists, check \`dmesg\` on ${nodeId} for NVMe or I/O errors. Values below are the last ones read.`}
+          footnote={<UpdatedAgo node={nodeId} ts={since} label="Last good reading" stale />}
+        />
+      </Panel>
+    );
+  }
   return (
     <ul className="nnotes" aria-label="Metrics unavailable">
       {names.flatMap((name) => {
