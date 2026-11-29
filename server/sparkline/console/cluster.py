@@ -8,7 +8,6 @@ import json
 import logging
 import time
 from collections.abc import Callable
-from importlib.metadata import version as pkg_version
 
 from pydantic import TypeAdapter
 
@@ -23,6 +22,7 @@ from ..common.schema import (
     Problem,
     Sample,
 )
+from ..common.version import PACKAGE_VERSION
 from .alerts import DEFAULT_RULES, AlertEngine
 from .hub import Hub
 from .nodes import NodeSource
@@ -32,7 +32,7 @@ from .store import Store
 log = logging.getLogger("sparkline.console.cluster")
 PING_S = 15.0
 SESSION_CHECK_S = 60.0
-VERSION = pkg_version("sparkline")
+VERSION = PACKAGE_VERSION
 
 GPU0_DEFAULT_UPGRADES: dict[tuple[str, str | None], str] = {
     ("gpu_temp_high", "gpu0.temp_c"): "gpu*.temp_c",

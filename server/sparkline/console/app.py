@@ -40,6 +40,7 @@ from ..common.schema import (
     Problem,
 )
 from ..common.schema import Severity as SeverityT
+from ..common.version import BUILD_SHA
 from .alerts import validate_rules
 from .bench import AgentBackend, BenchError, BenchManager
 from .bench_routes import bench_router
@@ -359,7 +360,10 @@ def create_app(
 
     @app.get("/healthz")
     async def healthz() -> dict:
-        return {"ok": True, "version": VERSION}
+        body: dict[str, object] = {"ok": True, "version": VERSION}
+        if BUILD_SHA:
+            body["commit"] = BUILD_SHA
+        return body
 
     @app.post("/api/v1/auth/login")
     async def login(body: LoginBody, request: Request, response: Response) -> dict:

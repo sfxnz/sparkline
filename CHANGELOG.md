@@ -7,6 +7,22 @@ version. [docs/RELEASING.md](docs/RELEASING.md) says how to cut a release.
 
 ## [Unreleased]
 
+### Added
+
+- `--version` CLI flag on `sparkline`, `sparkline-agent`, and `sparkline-capture` (including the 12-character
+  build commit in container images, also exposed on `GET /healthz`).
+- `sparkline update --version` and `--allow-downgrade` (with `--this-host`) to install a pinned release or
+  prerelease (`-alpha.N`, `-beta.N`, `-rc.N`) or roll back a host cleanly.
+- Build provenance attestations for release tarballs and container images, plus preflight tag validation and
+  post-release verification in CI.
+
+### Changed
+
+- `deploy/install.sh` now builds each Python venv in `/opt/sparkline/venvs/<timestamp>-<pid>`, self-checks
+  the binaries, and flips `/opt/sparkline/venv` atomically while keeping the previous venv for recovery.
+- `ghcr.io/sfxnz/sparkline:latest` and `:X.Y` now track stable release tags only; `:main` tracks `main`.
+- `deploy/docker-compose.yml` defaults `image` to `${SPARKLINE_IMAGE:-ghcr.io/sfxnz/sparkline:latest}`.
+
 ## [0.3.0] - 2026-11-29
 
 ### Upgrading

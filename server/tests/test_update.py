@@ -86,7 +86,7 @@ class FakeGitHub:
         path = request.url.path
         self.requested.append(path)
         name = f"sparkline-{self.version}.tar.gz"
-        if path.endswith("/releases/latest"):
+        if path.endswith("/releases/latest") or path.endswith(f"/releases/tags/v{self.version}"):
             assets = [
                 {"name": n, "browser_download_url": f"{self.asset_base}/{n}"} for n in (name, "SHA256SUMS")
             ]
@@ -315,7 +315,8 @@ def user_on_a_terminal(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
 def host_install(monkeypatch: pytest.MonkeyPatch) -> None:
     """A console and an agent 0.1.0 under the real root, without reading this machine's /etc/systemd or
     /etc/sparkline."""
-    found = [update.Component(m, Path("/opt/sparkline"), (0, 1, 0)) for m in ("console", "agent")]
+    v = update.parse_version("0.1.0")
+    found = [update.Component(m, Path("/opt/sparkline"), v) for m in ("console", "agent")]
     monkeypatch.setattr(update, "detect", lambda root: found if root == Path("/") else [])
     monkeypatch.setattr(update, "node_targets", lambda root, env: ([], AGENT_TOKEN))
 
@@ -741,3 +742,76 @@ def test_a_local_node_is_asked_when_this_host_runs_no_agent(
     agents = FakeAgents("0.1.1", {HERE: FakeNode("0.1.0")}, log)
     assert run(root, FakeGitHub(log), "--yes", agents=agents) == 0
     assert agents.asked() == {node_url(HERE): 1}
+
+
+def test_version_ordering_and_pep440_dist_info() -> None:
+    ordered = [
+        update.parse_version("0.4.0-alpha.1"),
+        update.parse_version("0.4.0-beta.1"),
+        update.parse_version("0.4.0-rc.1"),
+        update.parse_version("0.4.0-rc.2"),
+        update.parse_version("0.4.0"),
+        update.parse_version("0.4.1"),
+    ]
+    assert all(v is not None for v in ordered)
+    assert ordered == sorted(reversed(ordered))  # type: ignore[type-var]
+    assert update.parse_version("0.4.0rc1") == update.parse_version("0.4.0-rc.1")
+    assert update.parse_version("0.4.0a2") == update.parse_version("0.4.0-alpha.2")
+    assert update.parse_version("0.4.0b3") == update.parse_version("0.4.0-beta.3")
+    assert update.show(update.parse_version("0.4.0rc1")) == "0.4.0-rc.1"
+
+
+def test_installed_version_reads_symlinked_venv(tmp_path: Path) -> None:
+    prefix = tmp_path / "opt/sparkline"
+    target = prefix / "venvs/20261129T000000Z-1"
+    site = target / "lib/python3.12/site-packages/sparkline-0.4.0rc1.dist-info"
+    site.mkdir(parents=True)
+    (prefix / "venv").symlink_to("venvs/20261129T000000Z-1")
+    assert update.installed_version(prefix) == update.parse_version("0.4.0-rc.1")
+
+
+def test_pinned_version_downgrade_requires_allow_downgrade(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, log = tmp_path / "root", tmp_path / "install.log"
+    install(root, version="0.2.0")
+    gh = FakeGitHub(log, version="0.1.0")
+    assert run(root, gh, "--version", "0.1.0", "--this-host", "--yes") == 1
+    assert "--allow-downgrade" in capsys.readouterr().err
+    assert calls(log) == []
+
+    assert run(root, gh, "--version", "0.1.0", "--allow-downgrade", "--this-host", "--yes") == 0
+    assert gh.requested == [
+        "/releases/tags/v0.1.0",
+        "/releases/tags/v0.1.0",
+        "/download/sparkline-0.1.0.tar.gz",
+        "/download/SHA256SUMS",
+    ]
+    assert [line.split()[0] for line in calls(log)] == ["console", "agent"]
+
+
+def test_pinned_prerelease_installs_via_tag_endpoint(tmp_path: Path) -> None:
+    root, log = tmp_path / "root", tmp_path / "install.log"
+    install(root, version="0.2.0-rc.1")
+    gh = FakeGitHub(log, version="0.2.0")
+    assert run(root, gh, "--version", "0.2.0", "--this-host", "--yes") == 0
+    assert [line.split()[0] for line in calls(log)] == ["console", "agent"]
+
+    root2, log2 = tmp_path / "root2", tmp_path / "install2.log"
+    install(root2, version="0.1.0")
+    gh_rc = FakeGitHub(log2, version="0.2.0-rc.1")
+    assert run(root2, gh_rc, "--version", "0.2.0-rc.1", "--this-host", "--yes") == 0
+    assert gh_rc.requested[0] == "/releases/tags/v0.2.0-rc.1"
+    assert [line.split()[0] for line in calls(log2)] == ["console", "agent"]
+
+
+def test_pinned_version_refuses_fleet_with_remote_nodes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, log = tmp_path / "root", tmp_path / "install.log"
+    install(root, version="0.2.0", nodes=["a"])
+    gh = FakeGitHub(log, version="0.1.0")
+    assert run(root, gh, "--version", "0.1.0", "--allow-downgrade", "--yes") == 1
+    err = capsys.readouterr().err
+    assert "--this-host" in err
+    assert calls(log) == []

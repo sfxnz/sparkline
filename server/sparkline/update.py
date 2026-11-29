@@ -20,6 +20,7 @@ from collections.abc import Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import total_ordering
 from pathlib import Path
 from typing import Literal
 
@@ -35,13 +36,42 @@ SERVING_DROPIN = UNIT_DIR / "sparkline-agent.service.d/20-serving.conf"
 CONSOLE_CONFIG = Path("etc/sparkline/console.toml")
 NODE_TIMEOUT_S = 600.0  # a node downloads the release and rebuilds its venv, then restarts its agent
 POLL_S = 2.0
-FIRST_WITH_UPDATE = (0, 1, 1)  # the first release that has `sparkline update`
 
 Mode = Literal["console", "agent"]
 # install.sh modes in the order an update runs them: the console before the agents (docs/RELEASING.md).
 UNITS: dict[Mode, str] = {"console": "sparkline.service", "agent": "sparkline-agent.service"}
 
-Version = tuple[int, int, int]
+_PRE_RANK = {"alpha": 0, "beta": 1, "rc": 2}
+_SEMVER_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)(?:-(alpha|beta|rc)\.(\d+))?")
+_PEP440_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)(a|b|rc)(\d+)")
+_PEP440_PRE = {"a": "alpha", "b": "beta", "rc": "rc"}
+
+
+@total_ordering
+@dataclass(frozen=True)
+class Version:
+    major: int
+    minor: int
+    patch: int
+    pre: tuple[str, int] | None = None
+
+    def _key(self) -> tuple[int, int, int, int, int, int]:
+        if self.pre is None:
+            return (self.major, self.minor, self.patch, 1, 0, 0)
+        kind, num = self.pre
+        return (self.major, self.minor, self.patch, 0, _PRE_RANK[kind], num)
+
+    def __lt__(self, other: object) -> bool:
+        if not isinstance(other, Version):
+            return NotImplemented
+        return self._key() < other._key()
+
+    def __str__(self) -> str:
+        base = f"{self.major}.{self.minor}.{self.patch}"
+        return f"{base}-{self.pre[0]}.{self.pre[1]}" if self.pre else base
+
+
+FIRST_WITH_UPDATE = Version(0, 1, 1)  # the first release that has `sparkline update`
 
 NOT_INSTALLED = """\
 no Sparkline installed by install.sh on this host (no sparkline.service or sparkline-agent.service in \
@@ -109,12 +139,16 @@ class NodeResult:
 
 
 def parse_version(text: str) -> Version | None:
-    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", text)
-    return (int(m[1]), int(m[2]), int(m[3])) if m else None
+    if m := _SEMVER_RE.fullmatch(text):
+        pre = (m[4], int(m[5])) if m[4] is not None else None
+        return Version(int(m[1]), int(m[2]), int(m[3]), pre)
+    if m := _PEP440_RE.fullmatch(text):
+        return Version(int(m[1]), int(m[2]), int(m[3]), (_PEP440_PRE[m[4]], int(m[5])))
+    return None
 
 
 def show(version: Version | None) -> str:
-    return ".".join(map(str, version)) if version else "unknown version"
+    return str(version) if version is not None else "unknown version"
 
 
 def describe(c: Component) -> str:
@@ -160,22 +194,27 @@ def trusted_asset(url: str, api: str) -> bool:
     return api != RELEASES_API and (u.scheme, u.host, u.port) == (a.scheme, a.host, a.port)
 
 
-def latest_release(client: httpx.Client, api: str) -> Release:
+def fetch_release(client: httpx.Client, api: str, target: Version | None = None) -> Release:
+    endpoint = f"{api}/tags/v{show(target)}" if target is not None else f"{api}/latest"
     try:
-        r = client.get(f"{api}/latest", headers={"Accept": "application/vnd.github+json"})
+        r = client.get(endpoint, headers={"Accept": "application/vnd.github+json"})
         if r.status_code == 404:
+            if target is not None:
+                raise UpdateError(f"release v{show(target)} was not found at {api}")
             raise UpdateError("no Sparkline release is published yet")
         r.raise_for_status()
         data = r.json()
         tag = str(data["tag_name"])
         assets = {str(a["name"]): str(a["browser_download_url"]) for a in data.get("assets", [])}
     except httpx.HTTPError as e:
-        raise UpdateError(f"cannot read the latest release from {api}: {e}") from None
+        raise UpdateError(f"cannot read release from {endpoint}: {e}") from None
     except (ValueError, KeyError, TypeError) as e:
-        raise UpdateError(f"unexpected answer from {api}/latest: {e!r}") from None
+        raise UpdateError(f"unexpected answer from {endpoint}: {e!r}") from None
     version = parse_version(tag)
     if version is None:
-        raise UpdateError(f"the latest release has the tag {tag!r}, not vX.Y.Z")
+        raise UpdateError(f"the release has the tag {tag!r}, not vX.Y.Z")
+    if target is not None and version != target:
+        raise UpdateError(f"requested v{show(target)} but release returned tag {tag!r}")
     tarball = f"sparkline-{show(version)}.tar.gz"
     if tarball not in assets or "SHA256SUMS" not in assets:
         raise UpdateError(
@@ -192,12 +231,27 @@ def latest_release(client: httpx.Client, api: str) -> Release:
 
 
 def plan(
-    installed: list[Component], release: Release, root: Path, dry_run: bool, reinstall: bool
+    installed: list[Component],
+    release: Release,
+    root: Path,
+    dry_run: bool,
+    reinstall: bool,
+    allow_downgrade: bool = False,
+    pinned: bool = False,
 ) -> list[list[str]]:
     """install.sh arguments for each component to update, console first."""
     steps = []
     for c in installed:
-        if not reinstall and c.version is not None and c.version >= release.version:
+        if c.version is not None and c.version > release.version:
+            if not pinned:
+                continue
+            if not allow_downgrade:
+                raise UpdateError(
+                    f"{c.mode} is at {show(c.version)}, newer than {show(release.version)}. Pass "
+                    "--allow-downgrade to roll back (check the Upgrading section of CHANGELOG.md for "
+                    "config keys to remove first)"
+                )
+        elif not reinstall and c.version is not None and c.version == release.version:
             continue
         args = [c.mode, "--yes", "--prefix", str(c.prefix)]
         if c.benchmarks:  # without it, install.sh agent removes the benchmarks drop-in
@@ -449,8 +503,25 @@ def update(
     installed = detect(root)
     if not installed:
         raise UpdateError(NOT_INSTALLED)
-    release = latest_release(client, api)
-    steps = plan(installed, release, root, args.dry_run, args.reinstall)
+    target: Version | None = None
+    if args.version is not None:
+        target = parse_version(args.version)
+        if target is None:
+            raise UpdateError(
+                f"invalid --version {args.version!r}: expected X.Y.Z or X.Y.Z-(alpha|beta|rc).N"
+            )
+    if args.allow_downgrade and target is None:
+        raise UpdateError("--allow-downgrade requires --version")
+    release = fetch_release(client, api, target)
+    steps = plan(
+        installed,
+        release,
+        root,
+        args.dry_run,
+        args.reinstall,
+        allow_downgrade=args.allow_downgrade,
+        pinned=target is not None,
+    )
     fleet = not args.this_host and any(c.mode == "console" for c in installed)
     nodes: list[NodeTarget] = []
     here: set[NodeTarget] = set()  # this host's own agent, which this host's update installs
@@ -459,12 +530,18 @@ def update(
         if root == Path("/"):  # the agent token is in a root-only file
             ensure_root(argv, api)
         nodes, token = node_targets(root, env)
+        if target is not None and nodes:
+            raise UpdateError(
+                "remote nodes only install the latest release through POST /api/v1/update; "
+                "pass --this-host to install a specific version or roll back on one host at a time"
+            )
         if any(c.mode == "agent" for c in installed):
             here = {n for n in nodes if on_this_host(n.url)}
     for c in installed:
         print(f"Installed: {describe(c)}")
     if steps:
-        print(f"Latest release: {show(release.version)}")
+        label = "Target release" if target is not None else "Latest release"
+        print(f"{label}: {show(release.version)}")
     else:
         print(f"Sparkline {show(release.version)} is up to date on this host.")
     before = update_nodes(agents, nodes, token, release.version, ask=False) if nodes else []
@@ -476,7 +553,10 @@ def update(
     if not steps and not asking:
         return 0
     if args.check:
-        print("Run: sudo sparkline update")
+        if target is not None:
+            print(f"Run: sudo sparkline update --version {show(target)} --this-host")
+        else:
+            print("Run: sudo sparkline update")
         return 0
     if not args.dry_run:
         if root == Path("/"):  # a staged root goes to install.sh --destdir, which needs no root
@@ -564,7 +644,17 @@ def main(
     p.add_argument(
         "--reinstall",
         action="store_true",
-        help="run the latest release's installer for every component, even one already at that version",
+        help="run the release's installer for every component, even one already at that version",
+    )
+    p.add_argument(
+        "--version",
+        metavar="X.Y.Z",
+        help="install a specific GitHub release tag (including prereleases) instead of latest",
+    )
+    p.add_argument(
+        "--allow-downgrade",
+        action="store_true",
+        help="allow --version to install an older release than currently installed",
     )
     p.add_argument("--this-host", action="store_true", help="update only this host, not the nodes")
     p.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")

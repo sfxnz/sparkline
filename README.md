@@ -20,6 +20,8 @@ The demo runs three simulated nodes on any x86_64 or arm64 machine with Docker:
 docker run --rm -p 127.0.0.1:9701:9700 ghcr.io/sfxnz/sparkline --demo
 ```
 
+`:latest` tracks the latest stable release; use `:main` for unreleased builds from `main`.
+
 Open http://127.0.0.1:9701. There is no sign-in. The first minute is calm. Over the next two minutes,
 spark1 has a thermal episode, spark2's stream stalls, and spark3 goes offline and comes back. Stop it with
 Ctrl+C. The log's `Uvicorn running on http://172.17.0.x:9700` is the
@@ -401,6 +403,8 @@ sudo sparkline update --dry-run   # download and verify the release, print what 
                                   # and list the nodes it would ask
 sudo sparkline update --reinstall # run the installer again even where the version is current, after a failure
 sudo sparkline update --this-host # update only this host
+sudo sparkline update --version X.Y.Z-rc.1 --this-host               # install a specific release on this host
+sudo sparkline update --version 0.3.0 --allow-downgrade --this-host    # roll back this host to an older release
 ```
 
 `sparkline update` downloads the latest GitHub release, checks it against the release's `SHA256SUMS`, and runs
@@ -422,8 +426,8 @@ shows `needs_manual_update` with the one command to run there once. Sparkline 0.
 `sparkline update`, so install 0.1.1 or later from a checkout once
 ([docs/RELEASING.md](docs/RELEASING.md#upgrade-the-console-before-the-agents)).
 
-With Docker Compose, run `git pull` and `docker compose -f deploy/docker-compose.yml up -d --build` instead.
-With the image alone, run the new version's tag, such as `ghcr.io/sfxnz/sparkline:0.1.1`.
+With Docker Compose, run `docker compose -f deploy/docker-compose.yml pull && docker compose -f deploy/docker-compose.yml up -d` (or `git pull` and `up -d --build` from source).
+With the image alone, run the new version's tag, such as `ghcr.io/sfxnz/sparkline:0.3.0`.
 
 ### Uninstall
 

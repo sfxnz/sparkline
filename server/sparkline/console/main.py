@@ -12,6 +12,7 @@ from pathlib import Path
 import uvicorn
 
 from ..common import logsafe
+from ..common.version import format_cli_version
 from .app import create_app, validate_settings
 from .config import ConsoleConfig, default_data_dir, load_config
 
@@ -95,6 +96,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     p.add_argument("--log-level", default="info", choices=["debug", "info", "warning", "error"])
     p.add_argument("--web-dist", type=Path, help="built web app directory (default <repo>/web/dist)")
+    p.add_argument("--version", action="version", version=format_cli_version("sparkline"))
     args = p.parse_args(argv)
     args.demo = args.demo or args.demo_mixed or args.demo_first_run
     logging.basicConfig(
