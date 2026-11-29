@@ -1,5 +1,5 @@
 import { LazyMotion, MotionConfig } from 'motion/react';
-import { Suspense, useEffect, useState, type ComponentType } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState, type ComponentType } from 'react';
 import { Route, Switch, useLocation } from 'wouter';
 import { ErrorBoundary } from '../design/components/ErrorBoundary';
 import { LiveAnnouncer } from '../design/components/LiveAnnouncer';
@@ -30,10 +30,21 @@ function loadCommandPalette(): Promise<ComponentType> {
 
 /** Lazy-loaded CommandPalette: starts fetching after mount so Ctrl+K opens synchronously without adding to startup JS,
  *  and retries on the next open if a transient chunk error failed the initial fetch. */
-export function CommandPaletteSlot({ load = loadCommandPalette }: { load?: () => Promise<ComponentType> }) {
+export function CommandPaletteSlot({
+  load = loadCommandPalette,
+  onReadyChange,
+}: {
+  load?: () => Promise<ComponentType>;
+  onReadyChange?: (ready: boolean) => void;
+}) {
   const open = useUi((s) => s.modal === 'palette');
   const [Loaded, setLoaded] = useState<ComponentType | null>(null);
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    onReadyChange?.(Loaded !== null);
+    return () => { onReadyChange?.(false); };
+  }, [Loaded, onReadyChange]);
 
   useEffect(() => {
     if (Loaded) return;
@@ -59,13 +70,19 @@ export function CommandPaletteSlot({ load = loadCommandPalette }: { load?: () =>
 }
 
 const hasOpenNativeDialog = (): boolean => typeof document !== 'undefined' && document.querySelector('dialog[open]') !== null;
+const alwaysReady = () => true;
 
-function useGlobalShortcuts() {
+export function useGlobalShortcuts(isPaletteReady: () => boolean = alwaysReady) {
   const [location, navigate] = useLocation();
   useEffect(() => {
     const onLogin = () => location === paths.login;
     const ui = () => useUi.getState();
-    const modalOpen = () => ui().modal !== 'none' || hasOpenNativeDialog();
+    const modalOpen = () => {
+      const m = ui().modal;
+      if (m === 'help') return true;
+      if (m === 'palette') return isPaletteReady() || hasOpenNativeDialog();
+      return hasOpenNativeDialog();
+    };
     const go = (to: string) => () => { if (!onLogin() && !modalOpen()) navigate(to); };
     const handler = createShortcutHandler([
       {
@@ -109,7 +126,7 @@ function useGlobalShortcuts() {
     ], { singleKeys: () => usePrefs.getState().singleKeyShortcuts });
     window.addEventListener('keydown', handler);
     return () => { window.removeEventListener('keydown', handler); };
-  }, [location, navigate]);
+  }, [location, navigate, isPaletteReady]);
 }
 
 function useAuthRedirect() {
@@ -135,11 +152,14 @@ function useDocumentTitle() {
 
 export function App() {
   const [location] = useLocation();
+  const paletteReadyRef = useRef(false);
+  const isPaletteReady = useCallback(() => paletteReadyRef.current, []);
+  const onPaletteReadyChange = useCallback((ready: boolean) => { paletteReadyRef.current = ready; }, []);
   useEffect(() => {
     startSession();
     return watchSystemTheme();
   }, []);
-  useGlobalShortcuts();
+  useGlobalShortcuts(isPaletteReady);
   useAuthRedirect();
   useDocumentTitle();
 
@@ -157,7 +177,7 @@ export function App() {
               </Route>
             </Switch>
           </Suspense>
-          <CommandPaletteSlot />
+          <CommandPaletteSlot onReadyChange={onPaletteReadyChange} />
           <ShortcutsHelp />
         </ErrorBoundary>
         <LiveAnnouncer />
