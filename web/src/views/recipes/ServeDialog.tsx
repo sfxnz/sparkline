@@ -2,7 +2,8 @@
 // check, and the exact commands per node. Starting sends back the commit shown here, so the console can refuse if
 // the recipe moved in the meantime.
 import { Check as CheckIcon, Copy, Play } from 'lucide-react';
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
+import { Banner, ProblemBanner } from '../../design/components/Banner';
 import { Button } from '../../design/components/Button';
 import { Dialog } from '../../design/components/Dialog';
 import { InlineCode } from '../../design/components/InlineCode';
@@ -12,51 +13,56 @@ import { StatusPill, type Status } from '../../design/components/StatusPill';
 import { useCopy } from '../../design/copy';
 import { ApiError, problemOf, recipesApi } from '../../lib/api';
 import type { Check, PlannedStep, Preflight, Problem, Recipe, Serve } from '../../lib/types';
+import { useQuery } from '../../lib/useQuery';
 import { useServes } from '../../store/serve';
-import { Banner, ProblemBanner } from '../alerts/parts/Banner';
 import { checkLabel, checkLevel, commandText, commitDate, rankLabel, recipeName, shortSha, sortedChecks, stepLabel, type CheckLevel } from './model';
-
-type Load = { state: 'loading' } | { state: 'ready'; data: Preflight } | { state: 'error'; problem: Problem };
 
 export function ServeDialog({ recipe, onClose, onStarted }: { recipe: Recipe; onClose: () => void; onStarted: (serve: Serve) => void }) {
   const name = recipeName(recipe);
-  const [load, setLoad] = useState<Load>({ state: 'loading' });
-  const [nonce, setNonce] = useState(0);
+  const { load, reload } = useQuery(`serve-preflight:${recipe.repo}`, () => recipesApi.preflight(recipe.repo));
   const [starting, setStarting] = useState(false);
   /** A start the console refused. `conflict` (409): what the dialog showed is no longer what a start would do. */
   const [refused, setRefused] = useState<{ problem: Problem; sha: string; conflict: boolean } | null>(null);
   const whyId = useId();
+  const mountedRef = useRef(true);
+  const startReqRef = useRef(0);
 
   useEffect(() => {
-    let cancelled = false;
-    recipesApi.preflight(recipe.repo).then(
-      (data) => { if (!cancelled) setLoad({ state: 'ready', data }); },
-      (e: unknown) => { if (!cancelled) setLoad({ state: 'error', problem: problemOf(e, `check whether ${name} can start`) }); },
-    );
-    return () => { cancelled = true; };
-  }, [recipe.repo, name, nonce]);
-  const reload = () => {
-    setLoad({ state: 'loading' });
-    setNonce((n) => n + 1);
-  };
+    mountedRef.current = true;
+    const reqRef = startReqRef;
+    return () => {
+      mountedRef.current = false;
+      reqRef.current++;
+    };
+  }, []);
 
-  const pre = load.state === 'ready' ? load.data : null;
+  const pre = load.state === 'ready' || load.state === 'refresh-failed' ? load.data : null;
+  const loadProblem = load.state === 'error' ? problemOf(load.error, `check whether ${name} can start`) : null;
+
   const start = () => {
-    if (!pre) return;
+    if (!pre || starting) return;
+    const reqId = ++startReqRef.current;
     setStarting(true);
     setRefused(null);
     recipesApi.start({ repo: recipe.repo, sha: pre.sha, assignments: pre.assignments, confirm: true }).then(
       (serve) => {
         useServes.getState().upsert([serve]);
+        if (!mountedRef.current || reqId !== startReqRef.current) return;
         onStarted(serve);
       },
       (e: unknown) => {
+        if (!mountedRef.current || reqId !== startReqRef.current) return;
         const conflict = e instanceof ApiError && e.status === 409;
         setStarting(false);
         setRefused({ problem: problemOf(e, `start ${name}`), sha: pre.sha, conflict });
         if (conflict) reload();
       },
     );
+  };
+
+  const handleClose = () => {
+    if (starting) return;
+    onClose();
   };
 
   const blocks = pre ? pre.checks.filter((c) => checkLevel(c) === 'block') : [];
@@ -66,14 +72,14 @@ export function ServeDialog({ recipe, onClose, onStarted }: { recipe: Recipe; on
   return (
     <Dialog
       open
-      onClose={onClose}
+      onClose={handleClose}
       title={`Serve ${name}`}
       size="lg"
       className="serve-dialog"
       footer={
         <>
           <p id={whyId} className="serve-dialog__why">{why}</p>
-          <Button variant="secondary" onClick={onClose}>Cancel</Button>
+          <Button variant="secondary" disabled={starting} onClick={handleClose}>Cancel</Button>
           <Button variant="primary" icon={<Play />} disabled={!pre?.ok || starting} aria-describedby={why ? whyId : undefined} onClick={start}>
             {starting ? 'Starting…' : 'Start serving'}
           </Button>
@@ -93,11 +99,11 @@ export function ServeDialog({ recipe, onClose, onStarted }: { recipe: Recipe; on
             <Skeleton height={120} radius={10} />
             <Skeleton height={40} radius={10} />
           </>
-        ) : load.state === 'error' ? (
-          <ProblemState message={load.problem.message} cause={load.problem.cause} fix={load.problem.fix} onRetry={reload} compact as="h3" />
-        ) : (
-          <Plan pre={load.data} />
-        )}
+        ) : loadProblem ? (
+          <ProblemState message={loadProblem.message} cause={loadProblem.cause} fix={loadProblem.fix} onRetry={reload} compact as="h3" />
+        ) : pre ? (
+          <Plan pre={pre} />
+        ) : null}
       </div>
     </Dialog>
   );

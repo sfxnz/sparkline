@@ -67,7 +67,7 @@
 .tl { display: grid; gap: var(--space-4); container-type: inline-size; }
 
 .tl-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
-.tl-filters .ops-select { min-width: 9rem; }
+.tl-filters .ds-select { min-width: 9rem; }
 .tl-filters__count { margin-left: auto; }
 
 .tl-day { display: grid; }
@@ -192,11 +192,11 @@
 .rules-table td { vertical-align: top; padding-top: var(--space-3); padding-bottom: var(--space-3); }
 .rules-table tbody tr:hover td { background: transparent; }
 .rules-col-on { width: 3.5rem; }
-.rules-col-on .ops-switch { margin-top: 3px; }
+.rules-col-on .ds-switch { margin-top: 3px; }
 .rules-col-name { width: 22%; min-width: 12rem; }
 .rules-col-for { width: 7rem; }
 .rules-col-sev { width: 8.5rem; }
-.rules-col-sev .ops-select { width: 100%; }
+.rules-col-sev .ds-select { width: 100%; }
 
 /* A switched-off rule reads quieter: tertiary text, which still meets WCAG AA (opacity would not). */
 .rules-row.is-disabled .rules-col-name .rules-name__input,
@@ -231,9 +231,9 @@
 .rules-cond__word { font-size: var(--fs-footnote); line-height: 1.75rem; color: var(--text-2); white-space: nowrap; padding: 0; }
 .rules-cond__text { font-size: var(--fs-callout); line-height: 1.75rem; color: var(--text-2); }
 .rules-metric { display: inline-grid; gap: 3px; min-width: 13rem; }
-.rules-metric .ops-select { width: 100%; }
+.rules-metric .ds-select { width: 100%; }
 .rules-metric__key { justify-self: start; padding: 0; background: none; font-size: var(--fs-caption); color: var(--text-3); }
-.rules-cond .ops-field .input, .rules-col-for .ops-field .input { min-height: 1.75rem; font-size: var(--fs-footnote); border-radius: var(--radius-ctl); }
+.rules-cond .ds-field .input, .rules-col-for .ds-field .input { min-height: 1.75rem; font-size: var(--fs-footnote); border-radius: var(--radius-ctl); }
 
 .rules-throttle { border: 0; margin: 0; padding: 0; min-width: 0; }
 .rules-throttle legend { float: left; width: 100%; margin-bottom: 2px; line-height: var(--lh-footnote); }
@@ -245,5 +245,3 @@
 .rules-skeleton { display: grid; padding: var(--space-2) var(--space-5) var(--space-4); }
 .rules-skeleton__row { display: grid; grid-template-columns: 3rem 22% 1fr 6.5rem 8rem; align-items: center; gap: var(--space-4); height: 56px; border-bottom: var(--hairline) solid var(--separator); }
 .rules-skeleton__row:last-child { border-bottom: 0; }
-
-.spin { animation: status-spin 1s linear infinite; }

@@ -1,12 +1,13 @@
 import { Keyboard } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
 import { Button } from '../design/components/Button';
 import { Panel } from '../design/components/Panel';
 import { ProblemState } from '../design/components/ProblemState';
 import { SegmentedControl, type Segment } from '../design/components/SegmentedControl';
+import { Switch } from '../design/components/Switch';
 import type { ThemePref } from '../lib/prefs';
 import { usePrefs } from '../store/prefs';
 import { useUi } from '../store/ui';
-import { Switch } from './alerts/parts/Switch';
 import { AboutSection } from './settings/AboutSection';
 import { DataSection } from './settings/DataSection';
 import { SettingRow, SettingRowSkeleton } from './settings/parts';
@@ -25,6 +26,22 @@ const THEMES: readonly Segment<ThemePref>[] = [
 /** Settings: browser preferences (saved locally) first, then console settings (saved on the server for everyone). */
 export default function Settings() {
   const server = useServerSettings();
+  const [dirtySections, setDirtySections] = useState({ energy: false, freshness: false, bench: false });
+
+  const setEnergyDirty = useCallback((d: boolean) => { setDirtySections((s) => (s.energy === d ? s : { ...s, energy: d })); }, []);
+  const setFreshnessDirty = useCallback((d: boolean) => { setDirtySections((s) => (s.freshness === d ? s : { ...s, freshness: d })); }, []);
+  const setBenchDirty = useCallback((d: boolean) => { setDirtySections((s) => (s.bench === d ? s : { ...s, bench: d })); }, []);
+
+  const anyDirty = dirtySections.energy || dirtySections.freshness || dirtySections.bench;
+  useEffect(() => {
+    if (!anyDirty) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => { window.removeEventListener('beforeunload', warn); };
+  }, [anyDirty]);
+
   return (
     <div className="view view--narrow settings">
       <p className="settings__group t-eyebrow">This browser</p>
@@ -33,9 +50,9 @@ export default function Settings() {
       <p className="settings__group t-eyebrow">Console · shared by everyone who uses this Sparkline</p>
       {server.load.status === 'ready' ? (
         <>
-          <EnergySection current={server.load.settings} save={server.save} />
-          <FreshnessSection current={server.load.settings} save={server.save} />
-          <BenchSection current={server.load.settings} save={server.save} />
+          <EnergySection current={server.load.settings} saveFields={server.saveFields} onDirtyChange={setEnergyDirty} />
+          <FreshnessSection current={server.load.settings} saveFields={server.saveFields} onDirtyChange={setFreshnessDirty} />
+          <BenchSection current={server.load.settings} saveFields={server.saveFields} onDirtyChange={setBenchDirty} />
         </>
       ) : server.load.status === 'error' ? (
         <Panel title="Console settings">

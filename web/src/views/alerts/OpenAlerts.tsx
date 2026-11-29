@@ -4,21 +4,21 @@ import { Link } from 'wouter';
 import { paths } from '../../app/routes';
 import { Button } from '../../design/components/Button';
 import { Panel } from '../../design/components/Panel';
+import { ProblemBanner } from '../../design/components/ProblemBanner';
+import { ClockTime } from '../../design/components/RelTime';
+import { useNow } from '../../design/useNow';
 import { formatDuration } from '../../lib/format';
+import type { Event } from '../../lib/types';
 import { serverNow, useCluster } from '../../store/cluster';
 import { useEvents } from '../../store/events';
-import type { Event } from '../../lib/types';
 import { RowsSkeleton } from '../placeholders';
 import { openAlerts } from './model';
-import { ProblemBanner } from './parts/Banner';
-import { ClockTime } from './parts/RelTime';
 import { SeverityBadge } from './parts/SeverityBadge';
-import { useTick } from './parts/tick';
 import type { useAck } from './useAck';
 
 /** "for 3 min"; "just now" for an alert that has only just fired (never "for 0 s"). */
 function Since({ ts }: { ts: number }) {
-  useTick(5_000);
+  useNow(5_000);
   const age = serverNow() - ts;
   return <span className="num">{age < 5 ? 'just now' : `for ${formatDuration(age)}`}</span>;
 }
@@ -61,8 +61,7 @@ export function OpenAlerts({ loading, acker }: Props) {
 }
 
 function OpenAlertRow({ e, acker }: { e: Event; acker: ReturnType<typeof useAck> }) {
-  const pending = acker.pending.has(e.id);
-  const failed = acker.failed?.id === e.id ? acker.failed.problem : null;
+  const failed = acker.failed[e.id] ?? null;
   return (
     <li className={`open-row${e.acked ? ' is-acked' : ''}`}>
       <div className="open-row__sev">
@@ -91,14 +90,14 @@ function OpenAlertRow({ e, acker }: { e: Event; acker: ReturnType<typeof useAck>
             Acknowledged
           </span>
         ) : (
-          <Button size="sm" variant="secondary" disabled={pending} onClick={() => { void acker.ack(e); }} aria-label={`Acknowledge: ${e.title}`}>
+          <Button size="sm" variant="secondary" onClick={() => { void acker.ack(e); }} aria-label={`Acknowledge: ${e.title}`}>
             Acknowledge
           </Button>
         )}
       </div>
       {failed ? (
         <div className="open-row__error">
-          <ProblemBanner problem={failed} action={<Button size="sm" variant="ghost" onClick={acker.dismiss}>Dismiss</Button>} />
+          <ProblemBanner problem={failed} action={<Button size="sm" variant="ghost" onClick={() => { acker.dismiss(e.id); }}>Dismiss</Button>} />
         </div>
       ) : null}
     </li>

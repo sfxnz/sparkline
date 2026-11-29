@@ -14,6 +14,8 @@ describe('settings model', () => {
     expect(validate({ ...d, currency: '' }).currency).toBeDefined();
     expect(validate({ ...d, currency: 'TOOLONGCUR' }).currency).toBeDefined();
     expect(validate({ ...d, stale_after_s: '40' }).offline_after_s).toBe('Must be longer than the stale delay.');
+    expect(validate({ ...d, stale_after_s: 'abc', offline_after_s: '0' }).offline_after_s).toBe('Use more than 0 seconds.');
+    expect(validate({ ...d, stale_after_s: 'abc', offline_after_s: '-5' }).offline_after_s).toBe('Use more than 0 seconds.');
     expect(validate({ ...d, regression_pct: '100' }).regression_pct).toBeDefined();
     expect(validate({ ...d, regression_pct: '0' }).regression_pct).toBeDefined();
   });

@@ -111,7 +111,9 @@ const SUFFIX: Record<string, number> = { k: 1e3, m: 1e6, b: 1e9, t: 1e12 };
 export function parseCount(text: string): number | null {
   const m = /^(\d+(?:\.\d+)?)\s*([kmbt])?$/i.exec(text.trim().replace(/[,_]/g, ''));
   if (!m) return null;
-  const n = Math.round(Number(m[1]) * (SUFFIX[m[2]?.toLowerCase() ?? ''] ?? 1));
+  const raw = Number(m[1]) * (SUFFIX[m[2]?.toLowerCase() ?? ''] ?? 1);
+  if (!Number.isFinite(raw) || Math.abs(raw - Math.round(raw)) > 1e-6) return null;
+  const n = Math.round(raw);
   return n > 0 && Number.isSafeInteger(n) ? n : null;
 }
 
@@ -168,3 +170,19 @@ export function budgetText(b: NodeBudget): { value: string; detail: string } {
 }
 
 export const hasNvidiaUnifiedMemory = (nodes: readonly NodeFit[]) => nodes.some((n) => n.budget.kind === 'unified' && n.budget.gpu_vendor === 'nvidia');
+
+/** True when two parsed FitRequests ask the console for the exact same calculation. */
+export function sameRequest(a: FitRequest, b: FitRequest): boolean {
+  return (
+    a.context_tokens === b.context_tokens &&
+    a.kv_dtype === b.kv_dtype &&
+    a.facts.repo === b.facts.repo &&
+    a.facts.weights_bytes === b.facts.weights_bytes &&
+    a.facts.weights_upper_bound === b.facts.weights_upper_bound &&
+    a.facts.num_layers === b.facts.num_layers &&
+    a.facts.num_kv_heads === b.facts.num_kv_heads &&
+    a.facts.head_dim === b.facts.head_dim &&
+    a.facts.max_context === b.facts.max_context &&
+    a.facts.head_dim_worked_out === b.facts.head_dim_worked_out
+  );
+}

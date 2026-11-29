@@ -1,16 +1,16 @@
 import { Search } from 'lucide-react';
 import { useRef, useState, type ReactNode, type SyntheticEvent } from 'react';
+import { Banner, ProblemBanner } from '../design/components/Banner';
 import { Button } from '../design/components/Button';
+import { NumberField } from '../design/components/NumberField';
 import { Panel } from '../design/components/Panel';
+import { Select } from '../design/components/Select';
 import { StatusPill } from '../design/components/StatusPill';
 import { Table, type Column } from '../design/components/Table';
 import { api, problemOf } from '../lib/api';
 import { formatBytes } from '../lib/format';
 import type { FitRequest, FitResponse, KvDtype, ModelFacts, ModelShape, NodeFit, Problem } from '../lib/types';
-import { Banner, ProblemBanner } from './alerts/parts/Banner';
-import { NumberField } from './alerts/parts/NumberField';
-import { Select } from './alerts/parts/Select';
-import { budgetText, EMPTY_DRAFT, fromLookup, hasNvidiaUnifiedMemory, headDimWorkedOut, KV_DTYPES, maxContextOf, rangeText, readFrom, refusalOf, SIZE_UNITS, toRequest, VERDICTS, WORKED_OUT, type Draft, type ReadFrom, type SizeUnit } from './fit/model';
+import { budgetText, EMPTY_DRAFT, fromLookup, hasNvidiaUnifiedMemory, headDimWorkedOut, KV_DTYPES, maxContextOf, rangeText, readFrom, refusalOf, sameRequest, SIZE_UNITS, toRequest, VERDICTS, WORKED_OUT, type Draft, type ReadFrom, type SizeUnit } from './fit/model';
 import './fit/fit.css';
 import './views.css';
 
@@ -56,6 +56,7 @@ export default function Fit() {
   const from = readFrom(draft);
   const context = parsed.ok ? parsed.request.context_tokens : null;
   const maxContext = maxContextOf(draft);
+  const staleResult = run.status === 'done' && (!parsed.ok || !sameRequest(parsed.request, run.request));
 
   const lookUp = async () => {
     if (!repo || lookup.status === 'loading') return;
@@ -74,6 +75,8 @@ export default function Fit() {
       read = refusal.shape;
     }
     setDraft((d) => fromLookup(d, repo, read));
+    // Reset validation state so freshly cleared fields from a lookup/refusal don't immediately show red errors.
+    setSubmitted(false);
     // The result on the page was built from the model this lookup has just replaced, so it goes too.
     lookups.current += 1;
     setRun({ status: 'idle' });
@@ -82,7 +85,7 @@ export default function Fit() {
   const submit = async (e: SyntheticEvent) => {
     e.preventDefault();
     setSubmitted(true);
-    if (!parsed.ok || run.status === 'loading') return;
+    if (!parsed.ok || run.status === 'loading' || lookup.status === 'loading') return;
     setRun({ status: 'loading' });
     const asked = lookups.current;
     let answer: Run;
@@ -184,7 +187,7 @@ export default function Fit() {
             </Select>
           </Field>
           <div className="fit-wide fit-actions">
-            <Button type="submit" variant="primary" disabled={run.status === 'loading'}>
+            <Button type="submit" variant="primary" disabled={run.status === 'loading' || lookup.status === 'loading'}>
               {run.status === 'loading' ? 'Estimating…' : 'Estimate'}
             </Button>
           </div>
@@ -192,7 +195,7 @@ export default function Fit() {
       </Panel>
 
       {run.status === 'error' ? <ProblemBanner problem={run.problem} /> : null}
-      {run.status === 'done' ? <Result from={run.from} request={run.request} response={run.response} /> : null}
+      {run.status === 'done' ? <Result from={run.from} request={run.request} response={run.response} stale={staleResult} /> : null}
 
       <p className="fit-scope t-footnote">
         The total is a range because activations and the compute graph add 10 to 20 % on top of weights and KV cache. The KV cache counts every layer as an attention
@@ -250,13 +253,22 @@ function verdictScope({ size, shape }: ReadFrom, workedOut: boolean): string {
   return 'Every verdict below is built from the size and the shape typed on the form. The console did not read the model and cannot check them.';
 }
 
-function Result({ from, request, response }: { from: ReadFrom; request: FitRequest; response: FitResponse }) {
+function Result({ from, request, response, stale }: { from: ReadFrom; request: FitRequest; response: FitResponse; stale: boolean }) {
   const { estimate, nodes } = response;
   const what = `${request.facts.repo ?? 'This model'} at ${request.context_tokens.toLocaleString('en')} tokens of context, ${request.kv_dtype} KV cache`;
   const allTyped = from.size === null && from.shape === null;
   const workedOut = request.facts.head_dim_worked_out;
   return (
     <Panel title="Result" subtitle={`${what}${allTyped ? ', from facts typed by hand' : ''}. Free memory is each node's latest sample.`}>
+      {stale ? (
+        <div className="fit-stale">
+          <Banner
+            tone="stale"
+            title="Inputs changed since this estimate"
+            text="Press Estimate to update the verdicts for the current values."
+          />
+        </div>
+      ) : null}
       <dl className="fit-sums">
         <div>
           <dt>Weights</dt>
