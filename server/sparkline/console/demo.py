@@ -17,9 +17,13 @@ import asyncio
 import errno
 import hashlib
 import math
+import threading
 import time
+from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal, Protocol
+from weakref import WeakKeyDictionary
 
 from ..common.metrics import BITMASK_KEYS_SUFFIX, COUNTER_KEYS_SUFFIX, SUM_KEYS_SUFFIX, flatten
 from ..common.schema import (
@@ -159,13 +163,13 @@ class BenchWindow:
 
 def served(servers: list[ModelServerSample], t: float) -> list[ModelServerSample]:
     """The model servers of the demo's serves (demo_serve) that were up at t."""
-    return [s.model_copy(update={"scraped_ts": t}) for s in servers if (s.started_ts or 0.0) <= t]
+    return [s.model_copy(update={"scraped_ts": t}) for s in list(servers) if (s.started_ts or 0.0) <= t]
 
 
 def bench_load(windows: list[BenchWindow], t: float, gpu: int) -> tuple[float, float]:
     """(load, heat) of the demo benchmarks on GPU `gpu` at t: load is immediate, heat ramps up over ~45 s."""
     load = heat = 0.0
-    for w in windows:
+    for w in list(windows):
         if w.gpu == gpu and w.start <= t < w.end:
             load, heat = max(load, w.load), max(heat, w.load * min(1.0, (t - w.start) / 45))
     return load, heat
@@ -209,6 +213,7 @@ class DemoModel:
         self.info = self._info()
         # Cumulative GPU energy tables (see energy_at): since boot, and for the driver session before it.
         self._cum: dict[str, tuple[float, float, list[float]]] = {}
+        self._cum_lock = threading.Lock()
         self.bench_windows: list[BenchWindow] = []
         # Demo storage benchmark disk load [start, end, read B/s, write B/s], added to the NVMe telemetry.
         self.disk_windows: list[list[float]] = []
@@ -288,13 +293,21 @@ class DemoModel:
         origin = self.boot - self.PREV_SESSION_S
         return self._integral("prev", origin, max(t, origin))
 
+    def gpu_energy_j(self, index: int, t: float) -> float | None:
+        return float(round(self.energy_at(t), 1)) if index == 0 else None
+
     def _integral(self, name: str, origin: float, t: float) -> float:
         step = self.ENERGY_STEP_S if name == "boot" else 4 * self.ENERGY_STEP_S
-        _, _, cum = self._cum.setdefault(name, (origin, step, [0.0]))
         i = int((t - origin) // step)
-        while len(cum) <= i:  # extend lazily, midpoint rule per step
-            k = len(cum) - 1
-            cum.append(cum[-1] + self.power_at(origin + (k + 0.5) * step) * step)
+        entry = self._cum.get(name)
+        if entry is None or len(entry[2]) <= i:
+            with self._cum_lock:
+                _, _, cum = self._cum.setdefault(name, (origin, step, [0.0]))
+                while len(cum) <= i:  # extend lazily, midpoint rule per step
+                    k = len(cum) - 1
+                    cum.append(cum[-1] + self.power_at(origin + (k + 0.5) * step) * step)
+        else:
+            cum = entry[2]
         return cum[i] + self.power_at(origin + (i + 0.5) * step) * (t - origin - i * step)
 
     def cpu_expected(self, t: float) -> float:
@@ -447,7 +460,7 @@ class DemoModel:
         else:
             rd = 3e6 + 2e6 * j("dr") + (2.6e9 * (disk_x - 0.75) / 0.25 if disk_x > 0.75 else 0.0)
             wr = 12e6 + 9e6 * j("dw")
-            for a, b, brd, bwr in self.disk_windows:
+            for a, b, brd, bwr in list(self.disk_windows):
                 if a <= t < b:
                     rd, wr = rd + brd, wr + bwr
             disk.append(
@@ -824,6 +837,175 @@ class DemoSource(NodeSource):
             self.got_sample(s)
 
 
+MAX_HISTORY_RESPONSE_CACHE = 64
+MAX_HISTORY_BUCKET_CACHE = 2048
+_BucketEntry = tuple[tuple[str, ...], dict[str, tuple[float, float, float]]]
+_ResponseKey = tuple[int, int, int, tuple[str, ...] | None]
+
+
+class _ModelHistoryCache:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.state: tuple[object, ...] | None = None
+        self.responses: OrderedDict[_ResponseKey, HistoryResponse] = OrderedDict()
+        self.buckets: OrderedDict[tuple[int, int], _BucketEntry] = OrderedDict()
+        self.energy_buckets: OrderedDict[tuple[int, int, int], tuple[float, float, float] | None] = (
+            OrderedDict()
+        )
+
+    def sync_state(self, state: tuple[object, ...]) -> None:
+        if self.state != state:
+            self.responses.clear()
+            self.buckets.clear()
+            self.energy_buckets.clear()
+            self.state = state
+
+
+_HISTORY_CACHE: WeakKeyDictionary[object, _ModelHistoryCache] = WeakKeyDictionary()
+_HISTORY_CACHE_LOCK = threading.Lock()
+
+
+def _history_cache_for(model: DemoNode) -> _ModelHistoryCache | None:
+    with _HISTORY_CACHE_LOCK:
+        try:
+            cache = _HISTORY_CACHE.get(model)
+            if cache is None:
+                cache = _ModelHistoryCache()
+                _HISTORY_CACHE[model] = cache
+            return cache
+        except TypeError:
+            return None
+
+
+def _model_state(model: DemoNode) -> tuple[object, ...]:
+    return (
+        model.calm_s,
+        tuple((w.start, w.end, w.load, w.gpu) for w in list(model.bench_windows)),
+        tuple(tuple(w) for w in list(model.disk_windows)),
+        tuple((s.port, s.started_ts, s.state, tuple(sorted(s.values.items()))) for s in list(model.serving)),
+    )
+
+
+def _lru_put[K, V](cache: OrderedDict[K, V], key: K, value: V, limit: int) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > limit:
+        cache.popitem(last=False)
+
+
+def _reduce_bucket(model: DemoNode, b: int, res: int) -> _BucketEntry:
+    subs = [flatten(model.sample_at(b + res * f)) for f in (0.15, 0.5, 0.85)]
+    mid_keys = tuple(subs[1].keys())
+    all_keys = set(subs[0]) | set(subs[1]) | set(subs[2])
+    reduced: dict[str, tuple[float, float, float]] = {}
+    for k in all_keys:
+        vals = [s[k] for s in subs if k in s]
+        if k.endswith(COUNTER_KEYS_SUFFIX):
+            avg = vals[-1]
+        elif k.endswith(BITMASK_KEYS_SUFFIX):
+            avg = float(int(vals[0]) | int(vals[1 % len(vals)]) | int(vals[-1]))
+        elif k.endswith(SUM_KEYS_SUFFIX):  # per-second counts: the bucket total
+            avg = sum(vals) / len(vals) * res
+        else:
+            avg = sum(vals) / len(vals)
+        reduced[k] = (avg, min(vals), max(vals))
+    return mid_keys, reduced
+
+
+def _compute_demo_history(
+    model: DemoNode,
+    want_keys: tuple[str, ...] | None,
+    res: int,
+    first_b: int,
+    n_buckets: int,
+    cache: _ModelHistoryCache | None,
+    cur_state: tuple[object, ...] | None,
+) -> HistoryResponse:
+    ts: list[float] = [float(first_b + idx * res + res / 2) for idx in range(n_buckets)]
+    series: dict[str, list[float | None]] = {}
+    mins: dict[str, list[float | None]] = {}
+    maxs: dict[str, list[float | None]] = {}
+    if n_buckets == 0:
+        return HistoryResponse(
+            node_id=model.node_id, resolution_s=res, ts=ts, series=series, min=mins, max=maxs
+        )
+
+    gpu_energy_fn: Callable[[int, float], float | None] | None = getattr(model, "gpu_energy_j", None)
+    energy_keys: dict[str, int] | None = None
+    if (
+        want_keys is not None
+        and gpu_energy_fn is not None
+        and "sample_at" not in getattr(model, "__dict__", {})
+    ):
+        known = {f"gpu{g.index}.energy_j": g.index for g in model.info.gpus}
+        if all(k in known for k in want_keys):
+            energy_keys = {k: known[k] for k in want_keys}
+
+    if energy_keys is not None and gpu_energy_fn is not None:
+        for k in energy_keys:
+            series[k] = [None] * n_buckets
+            mins[k] = [None] * n_buckets
+            maxs[k] = [None] * n_buckets
+        new_energy: list[tuple[tuple[int, int, int], tuple[float, float, float] | None]] = []
+        for idx in range(n_buckets):
+            b = first_b + idx * res
+            for k, gpu_idx in energy_keys.items():
+                ekey = (res, b, gpu_idx)
+                if cache is not None and ekey in cache.energy_buckets:
+                    cache.energy_buckets.move_to_end(ekey)
+                    e_entry = cache.energy_buckets[ekey]
+                else:
+                    vals = [
+                        v for f in (0.15, 0.5, 0.85) if (v := gpu_energy_fn(gpu_idx, b + res * f)) is not None
+                    ]
+                    e_entry = (vals[-1], min(vals), max(vals)) if vals else None
+                    new_energy.append((ekey, e_entry))
+                if e_entry is not None:
+                    series[k][idx], mins[k][idx], maxs[k][idx] = e_entry
+        if cache is not None and new_energy and _model_state(model) == cur_state:
+            for ekey, e_entry in new_energy:
+                _lru_put(cache.energy_buckets, ekey, e_entry, MAX_HISTORY_BUCKET_CACHE)
+        return HistoryResponse(
+            node_id=model.node_id, resolution_s=res, ts=ts, series=series, min=mins, max=maxs
+        )
+
+    if want_keys is not None:
+        for k in want_keys:
+            series[k] = [None] * n_buckets
+            mins[k] = [None] * n_buckets
+            maxs[k] = [None] * n_buckets
+
+    new_buckets: list[tuple[tuple[int, int], _BucketEntry]] = []
+    for idx in range(n_buckets):
+        b = first_b + idx * res
+        bkey = (res, b)
+        b_entry = cache.buckets.get(bkey) if cache is not None else None
+        if b_entry is not None:
+            if cache is not None:
+                cache.buckets.move_to_end(bkey)
+        else:
+            b_entry = _reduce_bucket(model, b, res)
+            new_buckets.append((bkey, b_entry))
+        mid_keys, reduced = b_entry
+        if want_keys is not None:
+            for k in want_keys:
+                triple = reduced.get(k)
+                if triple is not None:
+                    series[k][idx], mins[k][idx], maxs[k][idx] = triple
+        else:
+            for k in mid_keys:
+                triple = reduced[k]
+                if k not in series:
+                    series[k] = [None] * n_buckets
+                    mins[k] = [None] * n_buckets
+                    maxs[k] = [None] * n_buckets
+                series[k][idx], mins[k][idx], maxs[k][idx] = triple
+    if cache is not None and new_buckets and _model_state(model) == cur_state:
+        for bkey, b_entry in new_buckets:
+            _lru_put(cache.buckets, bkey, b_entry, MAX_HISTORY_BUCKET_CACHE)
+    return HistoryResponse(node_id=model.node_id, resolution_s=res, ts=ts, series=series, min=mins, max=maxs)
+
+
 def demo_history(
     model: DemoNode,
     keys: list[str] | None,
@@ -838,34 +1020,28 @@ def demo_history(
     t_from = max(t_from, now - 30 * 86400)
     base = 10 if t_from >= now - 7 * 86400 else 60
     res = max(base, math.ceil(max(t_to - t_from, 0) / max(points, 1) / base) * base)
-    ts: list[float] = []
-    series: dict[str, list[float | None]] = {}
-    mins: dict[str, list[float | None]] = {}
-    maxs: dict[str, list[float | None]] = {}
-    want = set(keys) if keys else None
-    b = math.floor(t_from / res) * res
-    while b <= t_to - res and len(ts) < 5000:
-        subs = [flatten(model.sample_at(b + res * f)) for f in (0.15, 0.5, 0.85)]
-        idx = len(ts)
-        ts.append(float(b + res / 2))  # bucket centre, as the agent stamps its rollups
-        for k in want if want is not None else subs[1].keys():
-            vals = [s[k] for s in subs if k in s]
-            for d in (series, mins, maxs):
-                v = d.setdefault(k, [])
-                v.extend([None] * (idx + 1 - len(v)))  # a key can skip buckets (ws1's GPU 2 power dropout)
-            if not vals:
-                continue
-            if k.endswith(COUNTER_KEYS_SUFFIX):
-                avg = vals[-1]
-            elif k.endswith(BITMASK_KEYS_SUFFIX):
-                avg = float(int(vals[0]) | int(vals[1 % len(vals)]) | int(vals[-1]))
-            elif k.endswith(SUM_KEYS_SUFFIX):  # per-second counts: the bucket total
-                avg = sum(vals) / len(vals) * res
-            else:
-                avg = sum(vals) / len(vals)
-            series[k][idx], mins[k][idx], maxs[k][idx] = avg, min(vals), max(vals)
-        b += res
-    for d in (series, mins, maxs):
-        for v in d.values():
-            v.extend([None] * (len(ts) - len(v)))
-    return HistoryResponse(node_id=model.node_id, resolution_s=res, ts=ts, series=series, min=mins, max=maxs)
+    first_b = math.floor(t_from / res) * res
+    if first_b > t_to - res:
+        n_buckets = 0
+    else:
+        n_buckets = min(5000, int((t_to - res - first_b) // res) + 1)
+        while n_buckets > 0 and first_b + (n_buckets - 1) * res > t_to - res:
+            n_buckets -= 1
+        while n_buckets < 5000 and first_b + n_buckets * res <= t_to - res:
+            n_buckets += 1
+    want_keys = tuple(sorted(set(keys))) if keys else None
+    cache = _history_cache_for(model)
+    if cache is None:
+        return _compute_demo_history(model, want_keys, res, first_b, n_buckets, None, None)
+    resp_key: _ResponseKey = (res, first_b, n_buckets, want_keys)
+    with cache.lock:
+        cur_state = _model_state(model)
+        cache.sync_state(cur_state)
+        hit = cache.responses.get(resp_key)
+        if hit is not None:
+            cache.responses.move_to_end(resp_key)
+            return hit
+        resp = _compute_demo_history(model, want_keys, res, first_b, n_buckets, cache, cur_state)
+        if _model_state(model) == cur_state:
+            _lru_put(cache.responses, resp_key, resp, MAX_HISTORY_RESPONSE_CACHE)
+        return resp

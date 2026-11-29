@@ -14,6 +14,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal, cast
@@ -242,9 +243,13 @@ def create_app(
     login_attempts: OrderedDict[str, deque[float]] = OrderedDict()
     agent_http = AgentHttpClient(cfg.agent_token)
     hf_http: dict[str, httpx.AsyncClient] = {}
+    demo_pool: ThreadPoolExecutor | None = None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        nonlocal demo_pool
+        if demo:
+            demo_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="demo-hist")
         await agent_http.open()
         hf_http["c"] = httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=5.0), trust_env=False)
         notifier.start()
@@ -262,6 +267,9 @@ def create_app(
             await notifier.stop()
             await hf_http["c"].aclose()
             await agent_http.close()
+            if demo_pool is not None:
+                demo_pool.shutdown(wait=True, cancel_futures=True)
+                demo_pool = None
             store.close()
 
     app = FastAPI(
@@ -510,10 +518,14 @@ def create_app(
                 400, "'from' must be earlier than 'to'", f"from={from_}, to={to}", "Ask for a later 'to'"
             )
         key_list = [k for k in keys.split(",") if k]
-        if demo:  # seconds of CPU for long ranges: keep it off the event loop that feeds live streams
+        if demo:  # isolate demo synthesis from the event loop and default executor (/api/v1/live, static)
             model = cast(DemoSource, src).model
-            h = await asyncio.to_thread(demo_history, model, key_list or None, from_, to, points)
-            return Response(h.model_dump_json(), media_type="application/json")
+            loop = asyncio.get_running_loop()
+            body = await loop.run_in_executor(
+                demo_pool,
+                lambda: demo_history(model, key_list or None, from_, to, points).model_dump_json(),
+            )
+            return Response(body, media_type="application/json")
         params: dict[str, str | float] = {"keys": keys, "from": from_, "to": to, "points": points}
         r = await agent_http.request(src, "GET", "/api/v1/history", params=params)
         if r.status_code != 200:
@@ -554,12 +566,12 @@ def create_app(
     @app.get("/api/v1/live", dependencies=Auth)
     async def live(
         node: str, seconds: Annotated[float, Query(gt=0, le=900)] = 900, keys: str = ""
-    ) -> HistoryResponse:
+    ) -> Response:
         src = source(node)
         want = [k for k in keys.split(",") if k]
         cutoff = time.time() - seconds
 
-        def build() -> HistoryResponse:
+        def build() -> str:
             rows = src.ring.since(cutoff, keys=want or None)
             names = want or sorted({k for _, f in rows for k in f})
             return HistoryResponse(
@@ -567,9 +579,9 @@ def create_app(
                 resolution_s=1,
                 ts=[ts for ts, _ in rows],
                 series={k: [f.get(k) for _, f in rows] for k in names},
-            )
+            ).model_dump_json()
 
-        return await asyncio.to_thread(build)
+        return Response(await asyncio.to_thread(build), media_type="application/json")
 
     # -- alerts / events / settings -----------------------------------------------------------------
     @app.get("/api/v1/alerts/rules", dependencies=Auth)
