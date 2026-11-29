@@ -125,7 +125,7 @@ def test_cloud_metadata_ips_excluded_from_private() -> None:
     # Regular link-local and RFC1918 LAN addresses remain private.
     assert is_cloud_metadata(ipaddress.ip_address("169.254.1.1")) is False
     assert is_private("169.254.1.1") is True
-    assert is_private("192.168.1.10") is True
+    assert is_private("192.168.1.1") is True
 
 
 def test_hf_repo_id_rejects_dotdot_and_overlong_segments() -> None:

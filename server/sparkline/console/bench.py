@@ -1204,21 +1204,17 @@ class BenchManager:
                 self.on_node_state(n, got, from_poll=True)
 
     def _recent_ring_rows(self, src: Any, last: float | None) -> list[tuple[float, Mapping[str, float]]]:
-        """Read only the newest ring entries since ``last`` in O(k) without copying all 900 rows."""
-        raw = getattr(src.ring, "_rows", None)
-        if raw is not None:
-            if not raw:
-                return []
-            if last is None:
-                return [raw[-1]]
-            out: list[tuple[float, Mapping[str, float]]] = []
-            for row in reversed(raw):
-                if row[0] < last:
-                    break
-                out.append(row)
-            out.reverse()
-            return out
-        return src.ring.rows()[-1:] if last is None else src.ring.rows(last)
+        """Read only the newest ring entries since ``last`` via SampleRing's O(1)/O(k) tail API."""
+        if last is None:
+            latest_fn = getattr(src.ring, "latest", None)
+            if callable(latest_fn):
+                row = latest_fn()
+                return [] if row is None else [row]
+            return src.ring.rows()[-1:]
+        since_fn = getattr(src.ring, "since", None)
+        if callable(since_fn):
+            return since_fn(last)
+        return src.ring.rows(last)
 
     def _record_telemetry(self, act: _Active, now: float) -> None:
         wall_now = time.time()

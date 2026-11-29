@@ -305,7 +305,7 @@ class ServeRunner:
             )
         )
         self._coordinator = (
-            coordinator or (bench._coordinator if bench is not None else None) or WorkloadCoordinator(node_id)
+            coordinator or getattr(bench, "_coordinator", None) or WorkloadCoordinator(node_id)
         )
         self._lock = asyncio.Lock()  # one start, plan, stop or look at Docker at a time
         self._serve: _Serve | None = None

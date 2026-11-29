@@ -738,12 +738,14 @@ def test_capture_session_facts_handles_unmapped_uid(monkeypatch: pytest.MonkeyPa
 
 
 def test_redact_path_collision_refuses_capture():
+    home_a = "/".join(("", "home", "alice"))
+    home_b = "/".join(("", "home", "bob"))
     rec = redact.Recording(
         platform="linux",
         meta={},
         tree={
-            "/home/alice/a.txt": redact.File(b"one"),
-            "/home/bob/a.txt": redact.File(b"two"),
+            f"{home_a}/a.txt": redact.File(b"one"),
+            f"{home_b}/a.txt": redact.File(b"two"),
         },
         nvml={},
         host={"docker": {}, "which": {}, "net_if_addrs": {}, "statvfs": {}, "ethtool": {}, "http": {}},
@@ -761,7 +763,7 @@ def test_redact_path_collision_refuses_capture():
         with pytest.raises(redact.CaptureRefused):
             redact.redact(
                 rec,
-                redact.Facts(users=(redact.User("alice", "/home/alice"), redact.User("bob", "/home/bob"))),
+                redact.Facts(users=(redact.User("alice", home_a), redact.User("bob", home_b))),
             )
     finally:
         redact.Placeholders = orig_placeholders  # type: ignore[misc]

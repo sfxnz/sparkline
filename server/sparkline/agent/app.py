@@ -127,7 +127,7 @@ def create_app(
             close()
 
     app = FastAPI(title="sparkline-agent", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-    coordinator = WorkloadCoordinator(sampler.node_id)
+    coordinator = WorkloadCoordinator(sampler.node_id if sampler is not None else "")
     if bench is not None:
         bench.bind_coordinator(coordinator)
     if serve is not None:

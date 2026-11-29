@@ -80,4 +80,3 @@ class SampleRing:
     def clear(self) -> None:
         self._rows.clear()
         self._out_of_order = False
-        self._out_of_order = False
