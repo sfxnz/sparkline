@@ -49,7 +49,7 @@ export function ShortcutsHelp() {
                     {it.keys.map((combo, i) => (
                       <span key={i} className="shortcuts__combo">
                         {i > 0 ? <span className="shortcuts__then">{it.label.startsWith('Jump') ? '–' : 'then'}</span> : null}
-                        {combo.map((k) => <Kbd key={k}>{k === 'mod' ? mod : k}</Kbd>)}
+                        {combo.map((k) => <Kbd key={k}>{k}</Kbd>)}
                       </span>
                     ))}
                   </dd>

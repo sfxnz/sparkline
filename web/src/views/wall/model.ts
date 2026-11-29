@@ -1,7 +1,8 @@
 // Wall-mode logic: tile grid shape, interconnect throughput per node, the alert ticker. Pure, unit-tested.
 import { bitrateParts, type Formatter } from '../../lib/format';
-import type { Event, NetIfInfo } from '../../lib/types';
-import { openAlerts } from '../alerts/model';
+import type { Event, NetIfInfo, NodeInfo } from '../../lib/types';
+import { openAlerts } from '../../store/events';
+import { cabledRails } from '../shared/live';
 
 /** Columns for N node tiles: one row up to 3 nodes, then a balanced grid (4 -> 2x2, 5-6 -> 3x2, 7-9 -> 3x3). */
 export function wallColumns(n: number): number {
@@ -13,7 +14,7 @@ export function wallColumns(n: number): number {
 /** Interconnect rails cabled to another node (as on the overview); spare ports, LAN, virtual and wireless are not part of
  *  the wall story. Empty: the node has no direct link. */
 export function interconnectNames(net: readonly NetIfInfo[] | null | undefined): string[] {
-  return (net ?? []).filter((n) => n.role === 'interconnect' && n.peer).map((n) => n.name);
+  return cabledRails({ net: (net ?? []) as NetIfInfo[] } as NodeInfo).map((n) => n.name);
 }
 
 /**
@@ -31,9 +32,11 @@ export function cx7Throughput(get: (key: string) => number | null, names: readon
   return sum;
 }
 
+const RANK = { critical: 0, warning: 1, info: 2 } as const;
+
 /** Alerts worth showing across a room: open warning/critical, worst first, newest first. */
 export function tickerAlerts(events: readonly Event[]): Event[] {
-  return openAlerts(events).filter((e) => e.severity !== 'info');
+  return openAlerts(events).sort((a, b) => RANK[a.severity] - RANK[b.severity] || b.ts - a.ts || b.id - a.id);
 }
 
 /** Fixed Gb/s, so the width never hops through b/s, kb/s and Mb/s; a trickle that rounds to zero (control traffic,

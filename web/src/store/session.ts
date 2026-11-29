@@ -1,11 +1,11 @@
 // Bootstrap: auth check -> WebSocket -> dispatch messages into the stores.
 import { create } from 'zustand';
-import { ApiError, api, streamUrl } from '../lib/api';
-import { ReconnectingSocket, type AuthResult } from '../lib/ws';
+import { ApiError, api, benchApi, onUnauthorized, recipesApi, streamUrl } from '../lib/api';
+import { INITIAL_CONN_STATE, ReconnectingSocket, type AuthResult } from '../lib/ws';
 import type { WsMessage } from '../lib/types';
 import { announce } from '../design/components/LiveAnnouncer';
 import { useBench } from './bench';
-import { receiveOnboarding } from './onboarding';
+import { receiveHelloOnboarding, receiveOnboarding } from './onboarding';
 import { useCluster } from './cluster';
 import { useConnection } from './connection';
 import { MAX_EVENTS, mergeEvents, useEvents } from './events';
@@ -15,6 +15,18 @@ import { useServes } from './serve';
 
 /** What /auth/me last said about this console. `firstRun`: nobody has signed in to it yet. */
 export const useAuthInfo = create<{ firstRun: boolean }>()(() => ({ firstRun: false }));
+
+const sessionChangeListeners = new Set<() => void>();
+
+/** Subscribe to session resets/reconnects (e.g. to invalidate lazy caches like the command palette's bench catalog). */
+export function onSessionChange(cb: () => void): () => void {
+  sessionChangeListeners.add(cb);
+  return () => { sessionChangeListeners.delete(cb); };
+}
+
+function notifySessionChange(): void {
+  for (const cb of sessionChangeListeners) cb();
+}
 
 export async function checkAuth(): Promise<AuthResult> {
   try {
@@ -27,15 +39,28 @@ export async function checkAuth(): Promise<AuthResult> {
   }
 }
 
+let sessionGeneration = 0;
+
 export function dispatch(msg: WsMessage): void {
   switch (msg.type) {
     case 'hello': {
+      const gen = ++sessionGeneration;
       const known = new Set(msg.cluster.nodes.map((n) => n.node_id));
       for (const id of useCluster.getState().order) if (!known.has(id)) liveStore.removeNode(id);
+      for (const n of msg.cluster.nodes) if (n.status !== 'online') liveStore.endRun(n.node_id);
       useCluster.getState().setHello(msg.cluster);
+      receiveHelloOnboarding(msg.cluster.onboarding ?? null);
       historyCache.clear();
-      void seedLive([...known]);
+      notifySessionChange();
+      void seedLive([...known], liveStore, 900, () => sessionGeneration === gen);
       void loadEvents(); // every (re)connect: events raised while disconnected are back-filled too
+      // Reconcile bench/serve stores on reconnect if already populated (avoids extra boot fetches when empty).
+      if (Object.keys(useBench.getState().runs).length > 0) {
+        void benchApi.runs().then((runs) => { if (sessionGeneration === gen) useBench.getState().upsertMany(runs); }, () => undefined);
+      }
+      if (Object.keys(useServes.getState().serves).length > 0) {
+        void recipesApi.serves().then((serves) => { if (sessionGeneration === gen) useServes.getState().upsert(serves); }, () => undefined);
+      }
       break;
     }
     case 'sample':
@@ -46,7 +71,7 @@ export function dispatch(msg: WsMessage): void {
       useCluster.getState().setNode(msg.node);
       break;
     case 'event':
-      useEvents.getState().upsert(msg.event);
+      useEvents.getState().receive(msg.event);
       if (msg.event.severity !== 'info' && msg.event.kind !== 'recovered') {
         announce(`${msg.event.severity === 'critical' ? 'Critical' : 'Warning'}: ${msg.event.title}`, msg.event.severity);
       }
@@ -78,24 +103,32 @@ let eventsRetry: ReturnType<typeof setTimeout> | null = null;
  */
 export function loadEvents(): Promise<void> {
   const id = ++eventsRequest;
+  const gen = sessionGeneration;
   if (eventsRetry) clearTimeout(eventsRetry);
   eventsRetry = null;
   const st = useEvents.getState();
   if (st.load.status !== 'ready') useEvents.setState({ load: { status: 'loading' } });
   return api.events(MAX_EVENTS).then(
     (fetched) => {
-      if (id !== eventsRequest) return;
+      if (id !== eventsRequest || gen !== sessionGeneration) return;
       useEvents.setState((s) => ({ events: mergeEvents(s.events, fetched).slice(0, MAX_EVENTS), load: { status: 'ready' } }));
     },
     (error: unknown) => {
-      if (id !== eventsRequest) return;
+      if (id !== eventsRequest || gen !== sessionGeneration) return;
       if (useEvents.getState().load.status !== 'ready') useEvents.setState({ load: { status: 'error', error } });
-      eventsRetry = setTimeout(() => { void loadEvents(); }, EVENTS_RETRY_MS);
+      eventsRetry = setTimeout(() => {
+        if (id === eventsRequest && gen === sessionGeneration) void loadEvents();
+      }, EVENTS_RETRY_MS);
     },
   );
 }
 
 let socket: ReconnectingSocket | null = null;
+let offUnauthorized: (() => void) | null = null;
+
+const handleOffline = () => {
+  socket?.markOffline();
+};
 
 export function startSession(): ReconnectingSocket {
   if (socket) return socket;
@@ -113,7 +146,9 @@ export function startSession(): ReconnectingSocket {
     useConnection.setState(state);
   });
   socket = s;
+  offUnauthorized = onUnauthorized(() => { s.markUnauthorized(); });
   window.addEventListener('online', retryConnection);
+  window.addEventListener('offline', handleOffline);
   s.start();
   return s;
 }
@@ -123,7 +158,18 @@ export function retryConnection(): void {
 }
 
 export function stopSession(): void {
+  sessionGeneration++;
+  eventsRequest++;
+  if (eventsRetry) {
+    clearTimeout(eventsRetry);
+    eventsRetry = null;
+  }
+  offUnauthorized?.();
+  offUnauthorized = null;
   socket?.stop();
   socket = null;
   window.removeEventListener('online', retryConnection);
+  window.removeEventListener('offline', handleOffline);
+  useConnection.setState(INITIAL_CONN_STATE);
+  notifySessionChange();
 }

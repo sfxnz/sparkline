@@ -203,7 +203,9 @@ class Cluster:
                 droppable=True,
             )
         try:
-            self.alerts.evaluate_sample(src.node_id, s, src.state.info)
+            self.alerts.evaluate_sample(
+                src.node_id, s, src.state.info, flat=src.latest_flat(), now_mono=src.last_sample_mono
+            )
         except Exception:
             log.exception("alert evaluation failed for %s", src.node_id)
 
@@ -218,42 +220,48 @@ class Cluster:
         if new.status == old.status:
             return
         try:  # outages are recorded by the node_offline alert (one alert + one recovery), not separate events
-            self._evaluate_status(src, time.time())
+            self._evaluate_status(src, time.time(), time.monotonic())
         except Exception:
             log.exception("status handling failed for %s", src.node_id)
 
-    def _evaluate_status(self, src: NodeSource, now: float) -> None:
+    def _evaluate_status(self, src: NodeSource, now: float, now_mono: float | None = None) -> None:
         """node_offline for a node that has answered this console at least once. One that never has is not
         connected yet, which is not an outage: no alert, no event, no notification."""
         if src.state.first_seen is not None:
-            self.alerts.evaluate_status(src.node_id, src.state.status, src.state.error, now)
+            self.alerts.evaluate_status(
+                src.node_id, src.state.status, src.state.error, now, now_mono=now_mono
+            )
 
     # -- background loops ---------------------------------------------------------------------------
     async def _watchdog(self) -> None:
-        last_ping = last_session_check = time.time()
+        last_ping = last_session_check = time.monotonic()
         while True:
             await asyncio.sleep(1.0)
             now = time.time()
+            mono = time.monotonic()
             for src in list(self.sources.values()):
                 try:
-                    self._check(src, now)
+                    self._check(src, now, mono)
                 except Exception:
                     log.exception("watchdog failed for %s", src.node_id)
-            if now - last_ping >= PING_S:
-                last_ping = now
+            if mono - last_ping >= PING_S:
+                last_ping = mono
                 self.hub.broadcast({"type": "ping", "ts": now}, droppable=True)
-            if now - last_session_check >= SESSION_CHECK_S:  # expired sign-ins stop streaming
-                last_session_check = now
+            if mono - last_session_check >= SESSION_CHECK_S:  # expired sign-ins stop streaming
+                last_session_check = mono
                 for c in list(self.hub.clients):
                     if c.session and not self.store.session_valid(c.session):
                         c.kick()
 
-    def _check(self, src: NodeSource, now: float) -> None:
+    def _check(self, src: NodeSource, now: float, now_mono: float | None = None) -> None:
         st = src.state
         if src.connected_at is not None:
             # never flag a gap the agent's own interval explains (interval_ms may be up to 5000)
             floor = 2 * (st.info.sample_interval_ms if st.info else 1000) / 1000 + 1
-            age = now - max(src.connected_at, st.last_sample_ts or 0.0)
+            if now_mono is not None and src.connected_mono is not None:
+                age = now_mono - max(src.connected_mono, src.last_sample_mono or 0.0)
+            else:
+                age = now - max(src.connected_at, st.last_sample_ts or 0.0)
             if age > max(self.settings.offline_after_s, floor):
                 src.force_reconnect(
                     "offline",
@@ -268,7 +276,7 @@ class Cluster:
                 )
             elif age > max(self.settings.stale_after_s, floor) and st.status == "online":
                 src.set_status("stale", None, None)
-        self._evaluate_status(src, now)
+        self._evaluate_status(src, now, now_mono)
 
     async def _housekeeping(self) -> None:
         while True:

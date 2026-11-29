@@ -4,13 +4,7 @@
 // every rule here is unit-tested in model.test.ts. Shapes are documented in spec 01; anything else is tolerated.
 import { AudioLines, CircleCheck, CircleDashed, CircleSlash, CircleX, Hourglass, type LucideIcon } from 'lucide-react';
 import type { BenchRun } from '../../../lib/types';
-import { formatValue } from '../model';
-
-type Obj = Record<string, unknown>;
-const obj = (v: unknown): Obj | null => (v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Obj) : null);
-const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
-const count = (v: unknown): number => Math.max(0, Math.round(num(v) ?? 0));
-const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+import { count, formatValue, num, obj, str } from '../model';
 
 /** The payload runs at most 32 streams; a malformed snapshot must not flood the page with cards. */
 const MAX_STREAMS = 64;

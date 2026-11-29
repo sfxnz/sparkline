@@ -12,6 +12,7 @@ import type { BenchSpec } from '../lib/types';
 import { useCluster } from '../store/cluster';
 import { reopenGuide } from '../store/guide';
 import { usePrefs } from '../store/prefs';
+import { onSessionChange } from '../store/session';
 import { useUi } from '../store/ui';
 import { NODE_TABS, paths, type NodeTab } from './routes';
 import './CommandPalette.css';
@@ -50,8 +51,10 @@ const metrics = (layout: MemoryLayout, nic: string | null): readonly { label: st
   { label: 'GPU energy and cost', tab: 'thermals', keywords: 'kwh power price' },
 ];
 
-/** The benchmark catalog, fetched the first time the palette opens (the benchmarks screen is a separate chunk). */
+/** The benchmark catalog, fetched the first time the palette opens and invalidated on session reset/reconnect. */
 let catalog: Promise<BenchSpec[]> | null = null;
+onSessionChange(() => { catalog = null; });
+
 function useCatalog(): BenchSpec[] {
   const [specs, setSpecs] = useState<BenchSpec[]>([]);
   useEffect(() => {
@@ -63,7 +66,7 @@ function useCatalog(): BenchSpec[] {
   return specs;
 }
 
-function useCommands(close: () => void, query: string): Command[] {
+function useCommands(query: string): Command[] {
   const [, navigate] = useLocation();
   const order = useCluster((s) => s.order);
   const nodes = useCluster((s) => s.nodes);
@@ -79,7 +82,7 @@ function useCommands(close: () => void, query: string): Command[] {
   const typing = query.trim() !== '';
 
   return useMemo(() => {
-    const go = (to: string) => () => { close(); navigate(to); };
+    const go = (to: string) => () => { navigate(to); };
     const cmds: Command[] = [
       { id: 'go-overview', group: 'Go to', label: 'Overview', icon: LayoutGrid, hint: 'G O', run: go(paths.overview) },
       { id: 'go-alerts', group: 'Go to', label: 'Alerts', keywords: 'events timeline rules', icon: Bell, hint: 'G A', run: go(paths.alerts) },
@@ -116,9 +119,9 @@ function useCommands(close: () => void, query: string): Command[] {
       { id: 'act-shortcuts', group: 'Actions', label: 'Keyboard shortcuts', keywords: 'help keys', icon: Keyboard, hint: '?', run: () => { setHelp(true); } },
       { id: 'act-single-keys', group: 'Actions', label: singleKeys ? 'Turn off single-key shortcuts' : 'Turn on single-key shortcuts', keywords: 'keyboard keys speech accessibility', icon: Keyboard, run: () => { setPrefs({ singleKeyShortcuts: !singleKeys }); } },
     );
-    if (hasGuide) cmds.push({ id: 'act-guide', group: 'Actions', label: 'Open getting started', keywords: 'guide welcome onboarding tour help first steps', icon: Compass, run: () => { close(); void reopenGuide(); navigate(paths.overview); } });
+    if (hasGuide) cmds.push({ id: 'act-guide', group: 'Actions', label: 'Open getting started', keywords: 'guide welcome onboarding tour help first steps', icon: Compass, run: () => { void reopenGuide(); navigate(paths.overview); } });
     return cmds;
-  }, [hasGuide, order, nodes, theme, reduceTransparency, collapsed, singleKeys, navigate, close, setPrefs, cycleTheme, setHelp, specs, typing]);
+  }, [hasGuide, order, nodes, theme, reduceTransparency, collapsed, singleKeys, navigate, setPrefs, cycleTheme, setHelp, specs, typing]);
 }
 
 /** ⌘K / Ctrl+K palette: combobox + listbox with grouped options and fuzzy filtering. */
@@ -137,7 +140,7 @@ export function CommandPalette() {
 
 function PaletteBody({ close, inputRef }: { close: () => void; inputRef: RefObject<HTMLInputElement | null> }) {
   const [query, setQuery] = useState('');
-  const commands = useCommands(close, query);
+  const commands = useCommands(query);
   const singleKeys = usePrefs((s) => s.singleKeyShortcuts); // every hint is a single-key shortcut
   const [active, setActive] = useState(0);
   const listId = useId();
@@ -146,12 +149,21 @@ function PaletteBody({ close, inputRef }: { close: () => void; inputRef: RefObje
   const results = useMemo(() => fuzzyFilter(commands, query, (c) => `${c.label} ${c.keywords ?? ''} ${c.group}`), [commands, query]);
   const groups = useMemo(() => {
     const g = new Map<Command['group'], Command[]>();
-    for (const c of results) g.set(c.group, [...(g.get(c.group) ?? []), c]);
+    for (const c of results) {
+      let list = g.get(c.group);
+      if (!list) {
+        list = [];
+        g.set(c.group, list);
+      }
+      list.push(c);
+    }
     return [...g.entries()];
   }, [results]);
   // Options in display order (grouped), so arrow keys follow what is on screen.
   const flat = useMemo(() => groups.flatMap(([, cs]) => cs), [groups]);
-  const current = flat[Math.min(active, flat.length - 1)];
+  const indexById = useMemo(() => new Map(flat.map((c, i) => [c.id, i])), [flat]);
+  const clampedActive = flat.length ? Math.min(active, flat.length - 1) : 0;
+  const current = flat[clampedActive];
   const currentId = current ? optId(current.id) : undefined;
 
   useEffect(() => {
@@ -169,7 +181,10 @@ function PaletteBody({ close, inputRef }: { close: () => void; inputRef: RefObje
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
       if (!n) return;
-      setActive((a) => (e.key === 'ArrowDown' ? (a + 1) % n : (a - 1 + n) % n));
+      setActive((a) => {
+        const cur = Math.min(a, n - 1);
+        return e.key === 'ArrowDown' ? (cur + 1) % n : (cur - 1 + n) % n;
+      });
     } else if (e.key === 'Enter') {
       e.preventDefault();
       run(current);
@@ -216,7 +231,9 @@ function PaletteBody({ close, inputRef }: { close: () => void; inputRef: RefObje
                     role="option"
                     aria-selected={selected}
                     className={`palette__option${selected ? ' is-active' : ''}`}
-                    onPointerMove={() => { if (!selected) setActive(flat.indexOf(c)); }}
+                    onPointerMove={() => {
+                      if (!selected) setActive(indexById.get(c.id) ?? 0);
+                    }}
                     onClick={() => { run(c); }}
                   >
                     <Icon className="palette__icon" aria-hidden="true" />

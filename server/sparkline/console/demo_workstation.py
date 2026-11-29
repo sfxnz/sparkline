@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import threading
 import time
 
 from ..common.schema import (
@@ -94,6 +95,7 @@ class WorkstationModel:
         self.boot = t0 - 2.4 * 86400 - 3600 * (1 + _h(node_id, "boot"))
         self.info = self._info()
         self._cum: dict[tuple[str, int], list[float]] = {}
+        self._cum_lock = threading.Lock()
         self.bench_windows: list[BenchWindow] = []
         self.disk_windows: list[list[float]] = []
         self.serving: list[ModelServerSample] = []
@@ -169,13 +171,19 @@ class WorkstationModel:
         origin = self.driver_loaded(t)
         return self._integral("boot" if origin == self.boot else "prev", i, origin, max(t, origin))
 
+    def gpu_energy_j(self, index: int, t: float) -> float | None:
+        return float(round(self.energy_at(index, t), 1)) if 0 <= index < GPUS else None
+
     def _integral(self, name: str, i: int, origin: float, t: float) -> float:
         step = self.ENERGY_STEP_S if name == "boot" else 4 * self.ENERGY_STEP_S
-        cum = self._cum.setdefault((name, i), [0.0])
         k = int((t - origin) // step)
-        while len(cum) <= k:
-            n = len(cum) - 1
-            cum.append(cum[-1] + self.power_at(i, origin + (n + 0.5) * step) * step)
+        cum = self._cum.get((name, i))
+        if cum is None or len(cum) <= k:
+            with self._cum_lock:
+                cum = self._cum.setdefault((name, i), [0.0])
+                while len(cum) <= k:
+                    n = len(cum) - 1
+                    cum.append(cum[-1] + self.power_at(i, origin + (n + 0.5) * step) * step)
         return cum[k] + self.power_at(i, origin + (k + 0.5) * step) * (t - origin - k * step)
 
     def worker_gpu_mem(self, i: int, t: float) -> int:
@@ -299,7 +307,7 @@ class WorkstationModel:
         ]
 
         rd_root, wr_root = 1.5e6 + 1e6 * j("dr"), 9e6 + 6e6 * j("dw")
-        for a, z, brd, bwr in self.disk_windows:
+        for a, z, brd, bwr in list(self.disk_windows):
             if a <= t < z:
                 rd_root, wr_root = rd_root + brd, wr_root + bwr
         rd_data = 0.4e6 + 0.3e6 * j("dd") + (3.1e9 * (disk_x - 0.75) / 0.25 if disk_x > 0.75 else 0.0)

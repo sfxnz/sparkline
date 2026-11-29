@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Iterable
+from functools import lru_cache
 from typing import NamedTuple
 
 from ..common.metrics import GPU_TOTALS, flatten
@@ -179,6 +180,7 @@ def _rule(key: str, family: Family) -> _Rule:
 _RULES = tuple(_rule(key, family) for key, family in EXPORTED.items())
 
 
+@lru_cache(maxsize=2048)
 def _match(key: str) -> tuple[_Rule, tuple[tuple[str, str], ...]] | None:
     for rule in _RULES:
         if m := rule.key.fullmatch(key):
@@ -229,7 +231,7 @@ def render(nodes: Iterable[NodeState], samples: Iterable[Sample]) -> str:
                 add(rule.family, node + labels, value * rule.scale)
         for srv in s.llm or []:
             server = (*node, ("port", srv.port), ("software", srv.software), ("version", srv.version))
-            models: list[str | None] = [m.name for m in srv.models]
+            models: list[str | None] = list(dict.fromkeys(m.name for m in srv.models))
             for model in models or [None]:
                 add(MODEL_SERVER_INFO, (*server, ("model", model)), 1.0)
 

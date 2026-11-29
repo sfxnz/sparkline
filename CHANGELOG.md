@@ -7,6 +7,17 @@ version. [docs/RELEASING.md](docs/RELEASING.md) says how to cut a release.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-29
+
+### Upgrading
+
+Run `sudo sparkline update` on the console host. It updates the console first and then every node, keeping each
+node's `--enable-benchmarks`, `--enable-tune`, and `--enable-serving` choices. No config edit is required.
+
+To roll back to `0.3.0`, run `sudo sparkline update --version 0.3.0 --allow-downgrade --this-host` on each host
+(or reinstall from the `v0.3.0` tag); `0.4.0` introduces no incompatible config keys or schema changes, so
+downgrading to `0.3.0` works cleanly.
+
 ### Added
 
 - `--version` CLI flag on `sparkline`, `sparkline-agent`, and `sparkline-capture` (including the 12-character
@@ -22,6 +33,56 @@ version. [docs/RELEASING.md](docs/RELEASING.md) says how to cut a release.
   the binaries, and flips `/opt/sparkline/venv` atomically while keeping the previous venv for recovery.
 - `ghcr.io/sfxnz/sparkline:latest` and `:X.Y` now track stable release tags only; `:main` tracks `main`.
 - `deploy/docker-compose.yml` defaults `image` to `${SPARKLINE_IMAGE:-ghcr.io/sfxnz/sparkline:latest}`.
+- **Explicit lifecycle state machines.** Benchmark runs, model serving, node connections, and WebSocket/auth
+  sessions now run on explicit finite-state transitions, eliminating ad-hoc flag races across backend and
+  frontend components.
+- **Unified frontend telemetry and design primitives.** Consolidated duplicate view helpers, shared design
+  components, and telemetry formatting onto a single layer with a shared clock and bounded live buffers.
+
+### Fixed
+
+- **Benchmark orphan jobs (TLA+-verified).** Fixed start/cancel/disconnect races between `BenchManager` and
+  `BenchRunner` that could leave orphan benchmark jobs running on agents after cancellation or network drops,
+  verified against a 9-invariant TLA+ model (`formal/bench-lifecycle/BenchLifecycle.tla`) and replay tests.
+- **Serving shutdown and workload exclusion.** Bounded `ServeManager` stop timeouts so wedged containers
+  cannot hang shutdown, and enforced symmetric mutual exclusion between benchmark runs and serving recipes on
+  the same node.
+- **Linux `/proc` reads and file descriptor leaks.** Fixed truncation on `/proc` files larger than 4 KiB
+  (such as `/proc/stat` and `/proc/meminfo` on many-core hosts) and closed collector/process file descriptors
+  cleanly across restarts and error paths.
+- **Agent sampler and history boundaries.** Serialized `Sampler` writes through a single writer to prevent
+  interleaved samples, and fixed `Store.query()` time-window boundary handling.
+- **Collector retry storms and model-server backoff.** Eliminated 1 Hz collector retry storms on unavailable
+  subsystems and added backoff to `ModelServerCollector` when probing unreachable or idle ports.
+- **SQLite query performance.** Added missing SQLite indexes and removed N+1 query patterns when listing runs
+  and querying history/events.
+- **Frontend WebSocket and auth deadlocks.** Fixed reconnection/authentication state deadlocks where expired
+  sessions or dropped sockets could stall reconnects indefinitely.
+- **Benchmark RunView jitter and scroll-yank.** Stopped `RunView` from redrawing full layouts and yanking
+  scroll position on 1 Hz live ticks, and fixed duplicate `Stream timeline` landmarks on multi-node runs.
+- **Tool-eval board tooltips.** Fixed `tooleval/Board` tooltip positioning and lifecycle so hover tooltips stay
+  accurate and clean up properly.
+- **Getting started guide overhead.** Stopped `Guide` from holding unnecessary background store subscriptions
+  when dismissed or hidden.
+- **Settings concurrent-save clobber.** Prevented overlapping settings saves from silently overwriting newer
+  edits.
+- **Alert notification test banner.** Fixed `NotifyChannels` showing a false-positive success banner when a
+  test notification request failed.
+- **Node panels and cluster totals.** Resolved infinite loading skeletons on Node tabs when metrics are
+  unavailable, and fixed `Totals` unit conversions and excluded-node GPU power/energy accounting.
+
+### Security
+
+- **Strict numeric input validation.** Enforced `allow_inf_nan=False` across schema/JSON boundaries so `NaN`
+  and `Infinity` payloads are rejected instead of poisoning telemetry or alert evaluation.
+- **Cloud metadata SSRF protection.** Blocked outbound requests to cloud metadata endpoints
+  (`169.254.169.254` and `fd00:ec2::254`) in egress checks across console and agent HTTP paths.
+- **Agent HTTP proxy isolation.** Set `trust_env=False` on agent HTTP clients so ambient proxy environment
+  variables cannot hijack local or loopback requests.
+- **Command-line redaction.** Fixed `redact_argv` to redact secret values that begin with `-` instead of
+  mistaking them for flags.
+- **Updater download and redirect hardening.** Re-validated redirect target hosts in the updater and enforced
+  strict download size and installer caps.
 
 ## [0.3.0] - 2026-11-29
 
@@ -406,7 +467,8 @@ gives the upgrade commands.
 - The web tests' copy of undici, which jsdom pulls in, moves from 8.11.2 to 8.12.3 and gets the security fixes
   of undici 8.12.2. The built web app does not include undici (#73).
 
-[Unreleased]: https://github.com/sfxnz/sparkline/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/sfxnz/sparkline/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/sfxnz/sparkline/releases/tag/v0.4.0
 [0.3.0]: https://github.com/sfxnz/sparkline/releases/tag/v0.3.0
 [0.2.0]: https://github.com/sfxnz/sparkline/releases/tag/v0.2.0
 [0.1.2]: https://github.com/sfxnz/sparkline/releases/tag/v0.1.2

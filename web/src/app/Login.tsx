@@ -5,14 +5,20 @@ import { Button, IconButton } from '../design/components/Button';
 import { CommandLine } from '../design/components/CommandLine';
 import { InlineCode } from '../design/components/InlineCode';
 import { ApiError, api, problemOf } from '../lib/api';
-import { sentence } from '../lib/gpu';
+import { sentence } from '../lib/format';
 import { hasSignInToken, onSignInLink, takeSignInToken } from '../lib/signInLink';
 import { useConnection } from '../store/connection';
 import { retryConnection, useAuthInfo } from '../store/session';
 import { ConnectionIndicator } from './ConnectionIndicator';
+import { takeReturnPath } from './routes';
 import './Login.css';
 
 type LoginError = { title: string; detail: string } | null;
+
+type AuthPhase =
+  | { kind: 'idle'; error: LoginError }
+  | { kind: 'submitting'; via: 'link' | 'typed'; reqId: number }
+  | { kind: 'succeeded' };
 
 export function loginErrorCopy(e: unknown): NonNullable<LoginError> {
   if (e instanceof ApiError && (e.kind === 'unauthorized' || e.status === 403)) {
@@ -53,65 +59,97 @@ export function Login() {
   const [token, setToken] = useState('');
   const [reveal, setReveal] = useState(false);
   // Opened from a sign-in link: the page starts signing in, with nothing to type.
-  const [signingIn, setSigningIn] = useState<'link' | 'typed' | null>(() => (hasSignInToken() ? 'link' : null));
-  const busy = signingIn !== null;
+  const [phase, setPhase] = useState<AuthPhase>(() =>
+    hasSignInToken() ? { kind: 'submitting', via: 'link', reqId: 0 } : { kind: 'idle', error: null },
+  );
+  const signingIn = phase.kind === 'submitting' ? phase.via : null;
+  const busy = phase.kind === 'submitting' || phase.kind === 'succeeded';
+  const error = phase.kind === 'idle' ? phase.error : null;
+
   const firstRunNow = useAuthInfo((s) => s.firstRun);
   // What the page was when a link first signed in on it. /auth/me can answer meanwhile and the link can be wrong:
   // the title stays for the rest of the visit, and the page under "Signing in…" until that ends.
   const [atLink, setAtLink] = useState<boolean | null>(() => (signingIn === 'link' ? firstRunNow : null));
   const welcome = atLink ?? firstRunNow;
   const firstRun = signingIn === 'link' ? welcome : firstRunNow;
-  const [error, setError] = useState<LoginError>(null);
+
   const field = useRef<HTMLInputElement>(null);
+  const reqIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  /** Holds an arrival link token across React StrictMode's dev unmount/remount until the exchange settles. */
+  const arrivalTokenRef = useRef<string | null>(null);
   const fieldId = useId();
   const errorId = useId();
   const hintId = useId();
   const whereId = useId();
 
-  const exchange = (secret: string) =>
-    void api.login(secret)
-      .then(
-        () => {
-          retryConnection();
-          navigate('/', { replace: true });
-        },
-        (err: unknown) => {
-          setError(loginErrorCopy(err));
-          // A clicked "Sign in" loses focus when it is disabled for the request: the next thing to do is retype.
-          field.current?.focus();
-        },
-      )
-      .finally(() => { setSigningIn(null); });
-  const signIn = (how: 'link' | 'typed', secret: string) => {
-    setSigningIn(how);
-    setError(null);
-    exchange(secret);
+  const runExchange = (secret: string, reqId: number) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    void api.login(secret, controller.signal).then(
+      () => {
+        if (reqId !== reqIdRef.current) return;
+        arrivalTokenRef.current = null;
+        setPhase({ kind: 'succeeded' });
+        retryConnection();
+        navigate(takeReturnPath() ?? '/', { replace: true });
+      },
+      (err: unknown) => {
+        if (reqId !== reqIdRef.current || controller.signal.aborted) return;
+        arrivalTokenRef.current = null;
+        setPhase({ kind: 'idle', error: loginErrorCopy(err) });
+        // A clicked "Sign in" loses focus when it is disabled for the request: the next thing to do is retype.
+        field.current?.focus();
+      },
+    );
+  };
+
+  const startExchange = (via: 'link' | 'typed', secret: string) => {
+    const reqId = ++reqIdRef.current;
+    setPhase({ kind: 'submitting', via, reqId });
+    runExchange(secret, reqId);
   };
 
   // On arrival the page already shows "Signing in…" (the state above starts that way).
   const arrivedByLink = useEffectEvent(() => {
-    const linked = takeSignInToken();
-    if (linked) exchange(linked);
+    const linked = arrivalTokenRef.current ?? takeSignInToken();
+    if (linked) {
+      arrivalTokenRef.current = linked;
+      runExchange(linked, ++reqIdRef.current);
+    } else if (phase.kind === 'submitting' && phase.via === 'link') {
+      // Defensive: if the token was consumed elsewhere before mount, never stay locked in 'submitting'.
+      queueMicrotask(() => { setPhase({ kind: 'idle', error: null }); });
+    }
   });
   // The link opened in this tab while the sign-in page was already showing.
   const linkOpenedHere = useEffectEvent(() => {
     const later = takeSignInToken();
     if (!later) return;
     setAtLink((was) => was ?? firstRunNow);
-    signIn('link', later);
+    startExchange('link', later);
   });
   useEffect(() => {
     arrivedByLink();
-    return onSignInLink(() => { linkOpenedHere(); });
+    const off = onSignInLink(() => { linkOpenedHere(); });
+    return () => {
+      off();
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
   }, []);
 
   const submit = (e: SubmitEvent) => {
     e.preventDefault();
+    if (busy) return;
     if (!token.trim()) {
-      setError({ title: 'Enter your console token.', detail: 'It is the `token` value in `/etc/sparkline/console.toml`, generated by `install.sh`.' });
+      setPhase({
+        kind: 'idle',
+        error: { title: 'Enter your console token.', detail: 'It is the `token` value in `/etc/sparkline/console.toml`, generated by `install.sh`.' },
+      });
       return;
     }
-    signIn('typed', token.trim());
+    startExchange('typed', token.trim());
   };
 
   return (
@@ -138,7 +176,10 @@ export function Login() {
               spellCheck={false}
               autoCapitalize="off"
               value={token}
-              onChange={(e) => { setToken(e.target.value); if (error) setError(null); }}
+              onChange={(e) => {
+                setToken(e.target.value);
+                if (error) setPhase({ kind: 'idle', error: null });
+              }}
               aria-invalid={error ? true : undefined}
               aria-describedby={error ? errorId : firstRun ? `${whereId} ${hintId}` : hintId}
               // The only field on a dedicated sign-in page.

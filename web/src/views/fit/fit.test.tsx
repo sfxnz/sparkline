@@ -639,6 +639,30 @@ describe('Will it fit', () => {
     await screen.findByRole('region', { name: 'Result' });
     expect(sent(spy).facts).toEqual({ ...QWEN, repo: null, weights_bytes: 16_500_000_000 });
   });
+
+  it('indicates when inputs changed after results were computed and resets submitted errors on lookup', async () => {
+    const user = userEvent.setup();
+    fakeConsole();
+    render(<Fit />);
+    // Submit empty form to set submitted = true (shows validation errors).
+    await user.click(screen.getByRole('button', { name: 'Estimate' }));
+    expect(screen.getAllByText('Enter a whole number above 0')).toHaveLength(3);
+
+    // Partial refusal resets submitted so freshly cleared Weights does not immediately flash a red error.
+    await user.type(screen.getByRole('textbox', { name: 'Hugging Face repo' }), 'some/big-index{Enter}');
+    await screen.findByText('Shape read from some/big-index. The size is typed by hand.');
+    expect(screen.queryByText('Enter a size above 0, for example 9.98')).not.toBeInTheDocument();
+
+    // Estimate, then edit Context length: Result must flag that inputs changed.
+    await user.type(screen.getByRole('textbox', { name: 'Weights' }), '16');
+    await user.click(screen.getByRole('button', { name: 'Estimate' }));
+    const result = await screen.findByRole('region', { name: 'Result' });
+    expect(within(result).queryByText('Inputs changed since this estimate')).not.toBeInTheDocument();
+
+    await user.clear(screen.getByRole('textbox', { name: 'Context length' }));
+    await user.type(screen.getByRole('textbox', { name: 'Context length' }), '65536');
+    expect(within(result).getByText('Inputs changed since this estimate')).toBeInTheDocument();
+  });
 });
 
 describe('fit form model', () => {
@@ -647,7 +671,7 @@ describe('fit form model', () => {
     expect(parseCount(' 8,190,735,360 ')).toBe(8_190_735_360);
     expect(parseCount('8.19B')).toBe(8_190_000_000);
     expect(parseCount('32k')).toBe(32_000);
-    for (const bad of ['', '0', '-3', '1e9', '8 billion', '0.4']) expect(parseCount(bad), bad).toBeNull();
+    for (const bad of ['', '0', '-3', '1e9', '8 billion', '0.4', '32.5']) expect(parseCount(bad), bad).toBeNull();
   });
 
   it('sends the size a lookup found as it came', () => {

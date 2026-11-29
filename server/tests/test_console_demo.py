@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import ipaddress
 import json
+import math
 import re
 import time
+import weakref
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,13 +16,34 @@ from platforms import AMD_THREADRIPPER
 from sparkline.agent.config import AgentConfig
 from sparkline.agent.info import Collectors
 from sparkline.agent.sources import recorded
-from sparkline.common.metrics import flatten
-from sparkline.common.schema import LLM_FIELDS, ConsoleSettings, NodeInfo, Sample
+from sparkline.common.metrics import (
+    BITMASK_KEYS_SUFFIX,
+    COUNTER_KEYS_SUFFIX,
+    SUM_KEYS_SUFFIX,
+    flatten,
+)
+from sparkline.common.schema import (
+    LLM_FIELDS,
+    ConsoleSettings,
+    HistoryResponse,
+    ModelServerSample,
+    NodeInfo,
+    Sample,
+)
 from sparkline.common.throttle import POWER_CAP_BIT
 from sparkline.console.app import create_app
 from sparkline.console.cluster import Cluster
 from sparkline.console.config import ConsoleConfig
-from sparkline.console.demo import FIRST_RUN_CALM_S, DemoModel, DemoSource, demo_history
+from sparkline.console.demo import (
+    _HISTORY_CACHE,
+    FIRST_RUN_CALM_S,
+    MAX_HISTORY_BUCKET_CACHE,
+    MAX_HISTORY_RESPONSE_CACHE,
+    BenchWindow,
+    DemoModel,
+    DemoSource,
+    demo_history,
+)
 from sparkline.console.demo_fleets import FLEETS
 from sparkline.console.demo_workstation import POWER_DROPOUT_S
 from sparkline.console.hub import Hub
@@ -588,3 +612,201 @@ def test_the_first_run_demo_holds_every_scripted_failure_back_until_well_after_t
     plain = DemoModel("spark1", t0)
     assert plain.thermal(t0 + 80) > 0 and plain.scen(t0 + 80) == 80 and plain.scen(t0 - 500) == -500
     assert models["spark1"].scen(t0 - 500) == -500
+
+
+def _uncached_demo_history(
+    model, keys: list[str] | None, t_from: float, t_to: float, points: int, now: float
+) -> HistoryResponse:
+    t_to = min(t_to, now)
+    t_from = max(t_from, now - 30 * 86400)
+    base = 10 if t_from >= now - 7 * 86400 else 60
+    res = max(base, math.ceil(max(t_to - t_from, 0) / max(points, 1) / base) * base)
+    ts: list[float] = []
+    series: dict[str, list[float | None]] = {}
+    mins: dict[str, list[float | None]] = {}
+    maxs: dict[str, list[float | None]] = {}
+    want = set(keys) if keys else None
+    b = math.floor(t_from / res) * res
+    while b <= t_to - res and len(ts) < 5000:
+        subs = [flatten(model.sample_at(b + res * f)) for f in (0.15, 0.5, 0.85)]
+        idx = len(ts)
+        ts.append(float(b + res / 2))
+        for k in want if want is not None else subs[1].keys():
+            vals = [s[k] for s in subs if k in s]
+            for d in (series, mins, maxs):
+                v = d.setdefault(k, [])
+                v.extend([None] * (idx + 1 - len(v)))
+            if not vals:
+                continue
+            if k.endswith(COUNTER_KEYS_SUFFIX):
+                avg = vals[-1]
+            elif k.endswith(BITMASK_KEYS_SUFFIX):
+                avg = float(int(vals[0]) | int(vals[1 % len(vals)]) | int(vals[-1]))
+            elif k.endswith(SUM_KEYS_SUFFIX):
+                avg = sum(vals) / len(vals) * res
+            else:
+                avg = sum(vals) / len(vals)
+            series[k][idx], mins[k][idx], maxs[k][idx] = avg, min(vals), max(vals)
+        b += res
+    for d in (series, mins, maxs):
+        for v in d.values():
+            v.extend([None] * (len(ts) - len(v)))
+    return HistoryResponse(node_id=model.node_id, resolution_s=res, ts=ts, series=series, min=mins, max=maxs)
+
+
+def test_demo_history_cache_matches_uncached_bit_for_bit():
+    now = T0 + 3600
+    cases = [
+        (DemoModel("spark1", T0), DemoModel("spark1", T0), ["gpu0.energy_j"], now - 75000, now, 600),
+        (DemoModel("spark1", T0), DemoModel("spark1", T0), None, now - 1800, now, 120),
+        (DemoModel("spark2", T0), DemoModel("spark2", T0), None, T0, T0 + 1800, 120),
+        (
+            DemoModel("spark2", T0),
+            DemoModel("spark2", T0),
+            ["disk.nvme0n1.busy_pct", "gpu0.util", "gpu0.fan_pct"],
+            T0,
+            T0 + 1800,
+            120,
+        ),
+        (ws1(), ws1(), ["gpu0.energy_j", "gpu2.energy_j"], now - 75000, now, 600),
+        (ws1(), ws1(), ["gpu2.power_w", "gpu.power_w", "gpu2.energy_j"], T0, T0 + 1200, 120),
+        (ws1(), ws1(), None, T0, T0 + 1200, 120),
+    ]
+    for cached_m, ref_m, keys, t_from, t_to, points in cases:
+        cold = demo_history(cached_m, keys, t_from, t_to, points, now=t_to)
+        warm = demo_history(cached_m, keys, t_from, t_to, points, now=t_to)
+        ref = _uncached_demo_history(ref_m, keys, t_from, t_to, points, now=t_to)
+        assert cold == ref
+        assert warm == ref
+
+
+def test_demo_history_cache_reuses_buckets_on_sliding_window_and_response_hits(monkeypatch):
+    m = DemoModel("spark1", T0)
+    now = T0 + 75000
+    # 1) Energy fast-path: warm response hit does 0 evaluations; sliding by +res computes only 1 new bucket.
+    energy_calls = 0
+    orig_energy = m.gpu_energy_j
+
+    def spy_energy(index: int, t: float) -> float | None:
+        nonlocal energy_calls
+        energy_calls += 1
+        return orig_energy(index, t)
+
+    monkeypatch.setattr(m, "gpu_energy_j", spy_energy)
+    h1 = demo_history(m, ["gpu0.energy_j"], now - 75000, now, 600, now=now)
+    res = h1.resolution_s
+    assert energy_calls == len(h1.ts) * 3
+
+    energy_calls = 0
+    h1_again = demo_history(m, ["gpu0.energy_j"], now - 75000, now, 600, now=now)
+    assert h1_again == h1 and energy_calls == 0
+
+    energy_calls = 0
+    h2 = demo_history(m, ["gpu0.energy_j"], now - 75000, now + res, 600, now=now + res)
+    assert h2.resolution_s == res and len(h2.ts) == len(h1.ts) + 1
+    assert energy_calls == 3  # only the 1 new bucket (3 sub-samples)
+    assert h2 == _uncached_demo_history(
+        DemoModel("spark1", T0), ["gpu0.energy_j"], now - 75000, now + res, 600, now=now + res
+    )
+
+    # 2) Full-bucket path: warm response hit does 0 sample_at calls; sliding by +res computes 1 new bucket.
+    m2 = DemoModel("spark1", T0)
+    sample_calls = 0
+    orig_sample = DemoModel.sample_at
+
+    def spy_sample(self: DemoModel, t: float, seq: int = 0, procs: bool = False) -> Sample:
+        nonlocal sample_calls
+        if self is m2:
+            sample_calls += 1
+        return orig_sample(self, t, seq, procs)
+
+    monkeypatch.setattr(DemoModel, "sample_at", spy_sample)
+    f1 = demo_history(m2, ["gpu0.util"], now - 3600, now, 120, now=now)
+    f_res = f1.resolution_s
+    assert sample_calls == len(f1.ts) * 3
+
+    sample_calls = 0
+    assert demo_history(m2, ["gpu0.util"], now - 3600, now, 120, now=now) == f1
+    assert sample_calls == 0
+
+    # Different key set over the same buckets reuses the cached buckets with 0 new sample_at calls.
+    sample_calls = 0
+    f_other = demo_history(m2, ["cpu.util"], now - 3600, now, 120, now=now)
+    assert sample_calls == 0
+    assert f_other == _uncached_demo_history(
+        DemoModel("spark1", T0), ["cpu.util"], now - 3600, now, 120, now=now
+    )
+
+    sample_calls = 0
+    f2 = demo_history(m2, ["gpu0.util"], now - 3600 + f_res, now + f_res, 120, now=now + f_res)
+    assert sample_calls == 3
+    assert f2 == _uncached_demo_history(
+        DemoModel("spark1", T0), ["gpu0.util"], now - 3600 + f_res, now + f_res, 120, now=now + f_res
+    )
+
+
+def test_demo_history_cache_isolates_models_and_invalidates_on_mutable_state():
+    now = T0 + 1800
+    m1 = DemoModel("spark1", T0)
+    m2 = DemoModel("spark3", T0)
+    h1 = demo_history(m1, ["gpu0.util"], T0, now, 60, now=now)
+    h2 = demo_history(m2, ["gpu0.util"], T0, now, 60, now=now)
+    assert h1.node_id == "spark1" and h2.node_id == "spark3" and h1.series != h2.series
+
+    # Mutating bench_windows invalidates cache.
+    m1.bench_windows.append(BenchWindow(T0, now, 1.0))
+    h1_bench = demo_history(m1, ["gpu0.util"], T0, now, 60, now=now)
+    ref_bench = DemoModel("spark1", T0)
+    ref_bench.bench_windows.append(BenchWindow(T0, now, 1.0))
+    assert h1_bench == _uncached_demo_history(ref_bench, ["gpu0.util"], T0, now, 60, now=now)
+    assert h1_bench != h1
+
+    # Mutating disk_windows invalidates cache.
+    hd_before = demo_history(m1, ["disk.nvme0n1.read_bps"], T0, now, 60, now=now)
+    m1.disk_windows.append([T0, now, 1e9, 0.0])
+    hd_after = demo_history(m1, ["disk.nvme0n1.read_bps"], T0, now, 60, now=now)
+    assert hd_after != hd_before
+
+    # Mutating serving invalidates cache.
+    hs_before = demo_history(m1, ["llm.8099.up"], T0, now, 60, now=now)
+    assert all(v is None for v in hs_before.series["llm.8099.up"])
+    m1.serving.append(
+        ModelServerSample(
+            port=8099,
+            adapter="prometheus",
+            software="vLLM",
+            prefix="vllm:",
+            values={"up": 1.0},
+            started_ts=T0,
+            scraped_ts=T0,
+        )
+    )
+    hs_after = demo_history(m1, ["llm.8099.up"], T0, now, 60, now=now)
+    assert all(v == 1.0 for v in hs_after.series["llm.8099.up"])
+
+    # Mutating calm_s invalidates cache.
+    hc_before = demo_history(m1, ["gpu0.temp_c"], T0, T0 + 300, 30, now=T0 + 300)
+    m1.calm_s = FIRST_RUN_CALM_S
+    hc_after = demo_history(m1, ["gpu0.temp_c"], T0, T0 + 300, 30, now=T0 + 300)
+    assert hc_after != hc_before
+
+
+def test_demo_history_cache_is_bounded_and_gc_friendly():
+    m = DemoModel("spark1", T0)
+    ref = weakref.ref(m)
+    now = T0 + 30 * 86400
+    # Exceed MAX_HISTORY_RESPONSE_CACHE distinct responses.
+    for i in range(MAX_HISTORY_RESPONSE_CACHE + 12):
+        t_end = T0 + 1000 + i * 10
+        demo_history(m, ["gpu0.energy_j"], t_end - 30, t_end, 3, now=t_end)
+    cache = _HISTORY_CACHE[m]
+    assert len(cache.responses) == MAX_HISTORY_RESPONSE_CACHE
+
+    # Exceed MAX_HISTORY_BUCKET_CACHE energy buckets.
+    demo_history(m, ["gpu0.energy_j"], now - 25000, now, 2500, now=now)
+    assert len(cache.energy_buckets) == MAX_HISTORY_BUCKET_CACHE
+
+    # Dropping the model releases its WeakKeyDictionary cache entry.
+    del cache, m
+    gc.collect()
+    assert ref() is None

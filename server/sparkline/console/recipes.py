@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import re
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -30,6 +32,8 @@ from ..common.recipe import MAX_MANIFEST_BYTES, Manifest, ManifestError, parse_m
 from ..common.schema import Problem, Recipe, RecipesView
 from .egress import USER_AGENT
 
+log = logging.getLogger("sparkline.console.recipes")
+
 CACHE_S = 600.0
 MAX_REPOS = 300
 PER_PAGE = 100
@@ -37,6 +41,9 @@ FETCHES_AT_ONCE = 8
 TIMEOUT_S = 15.0
 CONNECT_TIMEOUT_S = 5.0
 API_MAX_BYTES = 4 * 2**20  # a page of 100 repositories is about 600 KiB
+MAX_ETAGS = 64
+MAX_MANIFESTS = 512
+MAX_GATED = 512
 MANIFEST_PATH = "sparkline.toml"
 MANIFEST_DOCS = "docs/serve-manifest.md"
 REPO_NAME = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$"  # as ServeStart.repo, which an agent checks again
@@ -172,6 +179,13 @@ def _clock(ts: float) -> str:
     return datetime.fromtimestamp(ts, UTC).strftime("%H:%M UTC")
 
 
+def _lru_put[K, V](cache: OrderedDict[K, V], key: K, value: V, maxsize: int) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > maxsize:
+        cache.popitem(last=False)
+
+
 class GitHubCatalog:
     def __init__(
         self,
@@ -183,13 +197,15 @@ class GitHubCatalog:
         self.origins = origins or Origins()
         self._transport = transport  # made by the first request: a console that never lists recipes has none
         self._view = RecipesView(owner=owner)
-        self._tried_ts: float | None = None  # last fetch, good or failed: a failure is not retried at once
-        self._lock = asyncio.Lock()
-        self._etags: dict[str, tuple[str, bytes]] = {}  # GitHub API url -> (ETag, the body it names)
-        self._manifests: dict[str, tuple[str, bytes | None]] = {}  # repo -> (sha, its sparkline.toml)
-        self._gated: dict[str, tuple[float, bool]] = {}
+        self._tried_mono: float | None = None  # last fetch (monotonic): a failure is not retried at once
+        self._inflight: asyncio.Task[RecipesView] | None = None
+        self._etags: OrderedDict[str, tuple[str, bytes]] = OrderedDict()  # GitHub API url -> (ETag, body)
+        self._manifests: OrderedDict[str, tuple[str, bytes | None]] = OrderedDict()  # repo -> (sha, raw)
+        self._gated: OrderedDict[str, tuple[float, bool]] = OrderedDict()  # model -> (mono_ts, gated)
 
     async def close(self) -> None:
+        if self._inflight is not None and not self._inflight.done():
+            self._inflight.cancel()
         if self._transport is not None:
             await self._transport.aclose()
 
@@ -204,14 +220,16 @@ class GitHubCatalog:
         )
         if self._transport is None:
             self._transport = httpx.AsyncHTTPTransport(retries=0)
-        body = b""
+        chunks: list[bytes] = []
+        total = 0
         try:
             async with asyncio.timeout(TIMEOUT_S):
                 response = await self._transport.handle_async_request(request)
                 try:
                     async for chunk in response.aiter_bytes():
-                        body += chunk
-                        if len(body) > cap:
+                        chunks.append(chunk)
+                        total += len(chunk)
+                        if total > cap:
                             break
                 finally:
                     await response.aclose()
@@ -227,6 +245,7 @@ class GitHubCatalog:
                     "/etc/sparkline/console.toml",
                 ),
             ) from None
+        body = b"".join(chunks)
         return _Reply(response.status_code, response.headers, body[: cap + 1])
 
     @staticmethod
@@ -282,7 +301,7 @@ class GitHubCatalog:
         if len(r.body) > API_MAX_BYTES:
             raise self._unusable(url, f"More than {API_MAX_BYTES >> 20} MiB")
         if etag := r.headers.get("etag"):
-            self._etags[url] = (etag, r.body)
+            _lru_put(self._etags, url, (etag, r.body), MAX_ETAGS)
         return r.body
 
     async def _manifest(self, repo: str, ref: str) -> bytes | None:
@@ -297,16 +316,22 @@ class GitHubCatalog:
 
     # -- the list ---------------------------------------------------------------------------------
     async def view(self, refresh: bool = False) -> RecipesView:
-        async with self._lock:
-            if refresh or self._tried_ts is None or time.time() - self._tried_ts > CACHE_S:
-                self._tried_ts = time.time()
-                try:
-                    recipes = await self._fetch()
-                except ServeError as e:  # keep the last good list
-                    self._view = self._view.model_copy(update={"problem": e.problem})
-                else:
-                    self._view = RecipesView(owner=self.owner, fetched_ts=time.time(), recipes=recipes)
+        fresh = self._tried_mono is not None and time.monotonic() - self._tried_mono <= CACHE_S
+        if not refresh and fresh:
             return self._view
+        if self._inflight is None or self._inflight.done():
+            self._inflight = asyncio.create_task(self._refresh())
+        return await asyncio.shield(self._inflight)
+
+    async def _refresh(self) -> RecipesView:
+        self._tried_mono = time.monotonic()
+        try:
+            recipes = await self._fetch()
+        except ServeError as e:  # keep the last good list
+            self._view = self._view.model_copy(update={"problem": e.problem})
+        else:
+            self._view = RecipesView(owner=self.owner, fetched_ts=time.time(), recipes=recipes)
+        return self._view
 
     async def _fetch(self) -> list[Recipe]:
         no_owner = Problem(
@@ -337,22 +362,27 @@ class GitHubCatalog:
             async with gate:
                 return await self._manifest(r.name, r.default_branch)
 
-        raws = await asyncio.gather(*(manifest(r) for r in mine))
-        return [
-            described(
-                listed(
-                    self.owner,
-                    r.name,
-                    (r.description or "")[:300],
-                    f"https://github.com/{self.owner}/{r.name}",
-                    r.pushed_at.timestamp() if r.pushed_at else None,
-                    r.default_branch,
-                ),
-                raw,
-            )[0]
-            for r, raw in zip(mine, raws, strict=True)
-            if raw is not None or r.name.lower().endswith("-dgx-spark")
-        ]
+        results = await asyncio.gather(*(manifest(r) for r in mine), return_exceptions=True)
+        out: list[Recipe] = []
+        for r, res in zip(mine, results, strict=True):
+            base = listed(
+                self.owner,
+                r.name,
+                (r.description or "")[:300],
+                f"https://github.com/{self.owner}/{r.name}",
+                r.pushed_at.timestamp() if r.pushed_at else None,
+                r.default_branch,
+            )
+            if isinstance(res, BaseException):
+                if isinstance(res, ServeError):
+                    log.warning("recipes: failed to fetch manifest for %s: %s", r.name, res.problem.cause)
+                    if r.name.lower().endswith("-dgx-spark"):
+                        out.append(base.model_copy(update={"servable": res.problem}))
+                    continue
+                raise res
+            if res is not None or r.name.lower().endswith("-dgx-spark"):
+                out.append(described(base, res)[0])
+        return out
 
     # -- one recipe, at its head commit -----------------------------------------------------------
     async def head(self, recipe: Recipe) -> Head:
@@ -369,7 +399,9 @@ class GitHubCatalog:
         known = self._manifests.get(repo)
         if known is None or known[0] != commit.sha:
             known = (commit.sha, await self._manifest(repo, commit.sha))
-            self._manifests[repo] = known
+            _lru_put(self._manifests, repo, known, MAX_MANIFESTS)
+        else:
+            self._manifests.move_to_end(repo)
         fields = (recipe.description, recipe.url, recipe.pushed_ts, recipe.default_branch)
         at_head, manifest = described(listed(self.owner, repo, *fields), known[1])
         if manifest is None:
@@ -382,7 +414,8 @@ class GitHubCatalog:
     async def gated(self, models: list[str]) -> dict[str, bool | None]:
         async def one(model: str) -> bool | None:
             known = self._gated.get(model)
-            if known and time.time() - known[0] < CACHE_S:
+            if known and time.monotonic() - known[0] < CACHE_S:
+                self._gated.move_to_end(model)
                 return known[1]
             try:  # `model` passed the manifest's HfRepoId rule: org/name in letters, digits and ._-
                 r = await self._get(f"{self.origins.hf}/api/models/{model}", API_MAX_BYTES)
@@ -391,7 +424,7 @@ class GitHubCatalog:
                 answer = None
             if answer is None:
                 return None
-            self._gated[model] = (time.time(), bool(answer.gated))
+            _lru_put(self._gated, model, (time.monotonic(), bool(answer.gated)), MAX_GATED)
             return bool(answer.gated)
 
         return dict(zip(models, await asyncio.gather(*(one(m) for m in models)), strict=True))

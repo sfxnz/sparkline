@@ -47,12 +47,16 @@ from .cluster import Cluster
 from .nodes import AuthRejected, classify
 from .recipes import Catalog, Head, ServeError
 from .serve_store import ServeStore
+from .workload import ClusterWorkload
 
 log = logging.getLogger("sparkline.console.serve")
 
 TERMINAL = ("stopped", "failed")
+ServeLifecycle = Literal["starting", "serving", "stopping", "stopped", "failed"]
 POLL_S = 5.0
 STOP_POLL_S = 1.0
+START_TIMEOUT_S = 1800.0
+STOP_TIMEOUT_S = 120.0
 LIST_LIMIT = 50
 PREVIEW_ID = "preview"  # the serve id in the commands a preflight shows; a start gets its own
 GIB = 1 << 30
@@ -91,7 +95,7 @@ class AgentServeBackend:
 
     async def open(self) -> None:
         # A plan or a start has the agent fetch the recipe from GitHub before it answers.
-        self.http = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0))
+        self.http = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0), trust_env=False)
 
     async def close(self) -> None:
         if self.http:
@@ -500,14 +504,16 @@ def run_checks(f: Facts) -> list[Check]:
 @dataclass
 class _Active:
     serve: Serve
+    lifecycle: ServeLifecycle = "starting"
     requests: dict[str, ServeStart] = field(default_factory=dict)
     head_delay_s: float = 0.0
+    start_timeout_s: float = START_TIMEOUT_S
     reported: set[str] = field(default_factory=set)  # nodes that have reported this serve
     ending: bool = False  # every rank is being stopped
     task: asyncio.Task | None = None  # the start, then the stop
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     saved: tuple = ()
-    last_broadcast: float = 0.0
+    last_broadcast: float = 0.0  # monotonic
     flush: asyncio.TimerHandle | None = None
 
 
@@ -519,12 +525,14 @@ class ServeManager:
         backend: ServeBackend,
         catalog: Catalog,
         bench: BenchManager,
+        workload: ClusterWorkload | None = None,
     ):
         self.cluster = cluster
         self.store = store
         self.backend = backend
         self.catalog = catalog
         self.bench = bench
+        self.workload = workload or bench.workload
         self.active: dict[str, _Active] = {}
         self._asking: set[str] = set()
         self._tasks: set[asyncio.Task] = set()
@@ -537,13 +545,23 @@ class ServeManager:
         await self.backend.open()
         for serve in self.store.unfinished():
             # Its nodes are asked like any other's: one that no longer reports the serve fails it.
-            act = _Active(serve=serve, reported=set(serve.nodes), saved=self._signature(serve))
+            act = _Active(
+                serve=serve,
+                lifecycle=serve.status,
+                reported=set(serve.nodes),
+                saved=self._signature(serve),
+            )
             self.active[serve.id] = act
+            self._sync_workload(act)
             if serve.status == "stopping":
                 self._end(act)
         self._spawn(self._watch())
 
     async def close(self) -> None:
+        for act in self.active.values():
+            if act.flush is not None:
+                act.flush.cancel()
+                act.flush = None
         tasks = list(self._tasks)
         for t in tasks:
             t.cancel()
@@ -554,6 +572,18 @@ class ServeManager:
             self.store.save(act.serve)
         await self.backend.close()
         await self.catalog.close()
+
+    def _sync_workload(self, act: _Active) -> None:
+        serve = act.serve
+        if serve.id not in self.active or serve.status in TERMINAL:
+            self.workload.release_serve(serve.id)
+            return
+        live_nodes = [n for n, st in serve.nodes.items() if st.status not in TERMINAL]
+        done_nodes = [n for n, st in serve.nodes.items() if st.status in TERMINAL]
+        for n in done_nodes:
+            self.workload.release_serve_node(serve.id, n)
+        if live_nodes:
+            self.workload.set_serve(serve.id, serve.name, serve.status, live_nodes)
 
     def _spawn(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task:
         t = asyncio.create_task(coro)
@@ -597,23 +627,30 @@ class ServeManager:
             return e.problem
 
     def _taken(self) -> dict[str, Problem]:
-        out = {
-            n: Problem(
-                message=f"A benchmark is running on {n}",
-                cause=f"Run {a.run.id} ({a.run.bench_id}) is in progress, and a start would compete with it",
-                fix="Wait for it to finish, or cancel it on the Benchmarks page",
-            )
-            for a in self.bench.active.values()
-            for n in a.run.nodes
-        }
+        out = self.workload.serve_taken()
+        # Also honor any directly-injected active bench/serve entries (e.g. unit tests).
+        for a in self.bench.active.values():
+            for n in a.run.nodes:
+                out.setdefault(
+                    n,
+                    Problem(
+                        message=f"A benchmark is running on {n}",
+                        cause=(
+                            f"Run {a.run.id} ({a.run.bench_id}) is in progress, "
+                            "and a start would compete with it"
+                        ),
+                        fix="Wait for it to finish, or cancel it on the Benchmarks page",
+                    ),
+                )
         for act in self.active.values():
             s = act.serve
-            for n in s.nodes:
-                out[n] = Problem(
-                    message=f"{n} is already serving {s.name}",
-                    cause=f"A node serves one recipe at a time, and serve {s.id} is {s.status} there",
-                    fix="Stop it on the Recipes page, then start this recipe",
-                )
+            for n, st in s.nodes.items():
+                if st.status not in TERMINAL:
+                    out[n] = Problem(
+                        message=f"{n} is already serving {s.name}",
+                        cause=f"A node serves one recipe at a time, and serve {s.id} is {s.status} there",
+                        fix="Stop it on the Recipes page, then start this recipe",
+                    )
         return out
 
     async def _facts(self, head: Head) -> tuple[Facts, dict[str, list[PlannedStep]]]:
@@ -746,19 +783,23 @@ class ServeManager:
         )
         act = _Active(
             serve=serve,
+            lifecycle="starting",
             requests={n: self._request(serve_id, head, f.node_facts[n]) for n in f.chosen},
             head_delay_s=m.head_delay_s,
+            start_timeout_s=min(START_TIMEOUT_S, max(m.start_timeout_min * 60 + 300.0, 600.0)),
         )
         self.active[serve_id] = act
+        self._sync_workload(act)
         self._recompute(act)
         act.task = self._spawn(self._start(act))
         return serve.model_copy(deep=True)
 
     async def _start(self, act: _Active) -> None:
-        """The highest rank first. Each next one starts once the one before reports ``serving``: a failure
-        or a stop cancels this task while it waits."""
+        """The highest rank first. Each next one starts once the one before reports ``serving``: a failure,
+        a start timeout, or a stop ends this task while it waits."""
         serve = act.serve
         order = sorted(serve.nodes, key=lambda n: -serve.nodes[n].rank)
+        deadline = time.monotonic() + act.start_timeout_s
         for node in order:
             if node != order[0]:
                 await asyncio.sleep(act.head_delay_s)
@@ -769,8 +810,23 @@ class ServeManager:
                 return
             self.on_node_state(node, st)
             while serve.nodes[node].status == "starting":
+                if act.ending:
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._node_failed(
+                        act,
+                        node,
+                        Problem(
+                            message=f"{node} did not finish starting {serve.name} in time",
+                            cause=f"Still starting after {act.start_timeout_s:.0f} s",
+                            fix="Check the serve logs on the node and try again",
+                        ),
+                    )
+                    return
                 act.changed.clear()
-                await act.changed.wait()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(act.changed.wait(), timeout=min(remaining, POLL_S))
             if act.ending:
                 return
 
@@ -827,6 +883,8 @@ class ServeManager:
             phase = waiting.phase if waiting else "Waiting for the head node to report"
             serve.status = "starting"
             serve.phase = f"{waiting.node_id}: {phase}" if waiting and len(states) > 1 else phase
+        act.lifecycle = serve.status
+        self._sync_workload(act)
         if serve.status == "serving" and was != "serving":
             self._event(serve, f"Recipe serving: {serve.name} on {', '.join(serve.nodes)}", "info")
         act.changed.set()
@@ -842,16 +900,32 @@ class ServeManager:
     # -- stop -------------------------------------------------------------------------------------
     def _end(self, act: _Active) -> None:
         act.ending = True
+        act.lifecycle = "stopping"
         if act.task is not None and act.task is not asyncio.current_task():
             act.task.cancel()
         act.task = self._spawn(self._stop_all(act))
 
     async def _stop_all(self, act: _Active) -> None:
         """Rank 0 first. Every node is asked, started or not: a start whose answer was lost may have run.
-        A node that does not answer is asked again, and never holds up the others."""
+        A node that does not answer is asked again up to ``STOP_TIMEOUT_S``, and never holds up the others:
+        healthy peers that stop are released immediately so they are free for new serves."""
         serve = act.serve
         pending = sorted(serve.nodes, key=lambda n: serve.nodes[n].rank)
+        deadline = time.monotonic() + STOP_TIMEOUT_S
         while pending:
+            # If we adopted a worker rank before discovering the head, ask other connected nodes too so
+            # we do not leave an undiscovered head running.
+            if not serve.head:
+                for other, src in self.cluster.sources.items():
+                    if other not in serve.nodes and src.connected_at is not None:
+                        with contextlib.suppress(ServeError):
+                            cur = (await self.backend.info(other, None)).current
+                            if cur is not None and cur.serve_id == serve.id:
+                                serve.nodes[other] = cur.model_copy(update={"node_id": other})
+                                if cur.rank == 0:
+                                    serve.head = other
+                                if other not in pending:
+                                    pending.insert(0 if cur.rank == 0 else len(pending), other)
             for node in list(pending):
                 try:
                     st = await self.backend.stop(node, serve.id)
@@ -859,6 +933,7 @@ class ServeManager:
                     if e.status == 503:  # unreachable is not stopped: the container outlives the connection
                         continue
                     self._node_failed(act, node, e.problem)
+                    self.workload.release_serve_node(serve.id, node)
                     pending.remove(node)
                     continue
                 if st is None:
@@ -867,12 +942,32 @@ class ServeManager:
                     )
                 self.on_node_state(node, st)
                 if st.status in TERMINAL:
+                    self.workload.release_serve_node(serve.id, node)
                     pending.remove(node)
-            if pending:
-                await asyncio.sleep(STOP_POLL_S)
+            if not pending:
+                break
+            if time.monotonic() >= deadline:
+                for node in list(pending):
+                    self._node_failed(
+                        act,
+                        node,
+                        Problem(
+                            message=f"{node} could not be reached to stop {serve.name}",
+                            cause=f"No answer to stop requests within {STOP_TIMEOUT_S:.0f} s",
+                            fix=f"Once {node} is reachable, stop it on the Recipes page or run "
+                            f"`docker rm -f sparkline-serve-{serve.id}-*` on {node}",
+                        ),
+                    )
+                    self.workload.release_serve_node(serve.id, node)
+                    pending.remove(node)
+                break
+            await asyncio.sleep(STOP_POLL_S)
+        act.lifecycle = "failed" if serve.error else "stopped"
         self.active.pop(serve.id, None)
-        if act.flush:
+        self.workload.release_serve(serve.id)
+        if act.flush is not None:
             act.flush.cancel()
+            act.flush = None
         serve.status = "failed" if serve.error else "stopped"
         serve.phase = "Failed" if serve.error else "Stopped"
         serve.finished_ts = time.time()
@@ -919,6 +1014,18 @@ class ServeManager:
         if st is None or st.status in TERMINAL:
             return
         if st.serve_id not in self.active:
+            existing = self.store.get(st.serve_id)
+            if existing is not None and existing.status in TERMINAL:
+                # Never re-adopt or overwrite a terminal serve row (e.g. a node came back after a stop
+                # timeout or a lost-start race): ask the agent to stop its stray container instead.
+                log.warning(
+                    "stray container for finished serve %s on %s; asking node to stop it",
+                    st.serve_id,
+                    node,
+                )
+                with contextlib.suppress(ServeError):
+                    await self.backend.stop(node, st.serve_id)
+                return
             serve = Serve(
                 id=st.serve_id,
                 owner=st.owner,
@@ -930,19 +1037,31 @@ class ServeManager:
                 status="starting",
                 created_ts=st.started_ts or time.time(),
             )
-            self.active[serve.id] = _Active(serve=serve)
+            self.active[serve.id] = _Active(serve=serve, lifecycle="starting")
             log.info("adopted serve %s of %s/%s, which %s reports", serve.id, st.owner, st.repo, node)
+            if st.rank != 0:
+                # Worker reported before head: proactively ask other connected nodes for the head rank.
+                for other, src in self.cluster.sources.items():
+                    if other != node and other not in self._asking and src.connected_at is not None:
+                        self._spawn(self._ask(other))
         self.on_node_state(node, st)
 
     async def _poll(self, act: _Active) -> None:
         serve = act.serve
-        for node in [n for n, s in serve.nodes.items() if n in act.reported and s.status not in TERMINAL]:
-            if act.ending or serve.id not in self.active:  # the stop asks each node itself
-                return
+        targets = [n for n, s in serve.nodes.items() if n in act.reported and s.status not in TERMINAL]
+        if not targets or act.ending or serve.id not in self.active:
+            return
+
+        async def poll_one(node: str) -> tuple[str, NodeServeState | None, bool]:
             try:
-                cur = (await self.backend.info(node, None)).current
+                return node, (await self.backend.info(node, None)).current, True
             except ServeError:
-                continue  # unreachable is not gone
+                return node, None, False  # unreachable is not gone
+
+        results = await asyncio.gather(*(poll_one(n) for n in targets))
+        for node, cur, ok in results:
+            if not ok or act.ending or serve.id not in self.active:
+                continue
             if cur is not None and cur.serve_id == serve.id:
                 self.on_node_state(node, cur)
             elif not act.ending:
@@ -959,8 +1078,8 @@ class ServeManager:
 
     # -- persistence / fan-out --------------------------------------------------------------------
     def _changed(self, act: _Active) -> None:
-        since = time.time() - act.last_broadcast
-        if since >= BROADCAST_MIN_S:
+        since = time.monotonic() - act.last_broadcast
+        if act.last_broadcast == 0.0 or since >= BROADCAST_MIN_S:
             self._broadcast(act)
         elif act.flush is None:
             act.flush = asyncio.get_running_loop().call_later(BROADCAST_MIN_S - since, self._flush, act)
@@ -971,7 +1090,7 @@ class ServeManager:
             self._broadcast(act)
 
     def _broadcast(self, act: _Active) -> None:
-        act.last_broadcast = time.time()
+        act.last_broadcast = time.monotonic()
         self.cluster.hub.broadcast({"type": "serve", "serve": act.serve.model_dump(mode="json")})
 
     def _event(

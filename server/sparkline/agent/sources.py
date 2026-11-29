@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import contextlib
 import glob
 import json
 import os
 import shutil
 import socket
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -27,6 +29,7 @@ class RootFs:
     def __init__(self, root: str | Path = "/") -> None:
         self.root = "" if str(root) == "/" else os.path.realpath(root)
         self._fds: dict[str, int] = {}
+        self._lock = threading.Lock()
 
     def host_path(self, p: str) -> str:
         return self.root + p
@@ -34,29 +37,40 @@ class RootFs:
     def read(self, p: str) -> str:
         """Read a /proc or /sys file, keeping its fd open between calls (pread at offset 0 regenerates it)."""
         path = self.root + p
-        fd = self._fds.get(path)
-        if fd is None:
-            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
-            self._fds[path] = fd
-        try:
-            chunks = []
-            off = 0
-            while True:
-                b = os.pread(fd, 65536, off)
-                chunks.append(b)
-                if len(b) < 65536:
-                    break
-                off += len(b)
-            return b"".join(chunks).decode(errors="replace")
-        except OSError:
-            os.close(fd)
-            del self._fds[path]
-            raise
+        with self._lock:
+            fd = self._fds.get(path)
+            if fd is None:
+                fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+                self._fds[path] = fd
+            try:
+                chunks: list[bytes] = []
+                off = 0
+                while True:
+                    b = os.pread(fd, 65536, off)
+                    if not b:
+                        break
+                    chunks.append(b)
+                    off += len(b)
+                return b"".join(chunks).decode(errors="replace")
+            except OSError:
+                if self._fds.get(path) == fd:
+                    del self._fds[path]
+                os.close(fd)
+                raise
+
+    def close(self) -> None:
+        """Close all cached file descriptors."""
+        with self._lock:
+            fds = list(self._fds.values())
+            self._fds.clear()
+        for fd in fds:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
     def read_once(self, p: str) -> str | None:
         """Plain read for static files; None if missing/unreadable."""
         try:
-            with open(self.root + p) as f:
+            with open(self.root + p, encoding="utf-8", errors="replace") as f:
                 return f.read().strip()
         except OSError:
             return None
@@ -144,7 +158,7 @@ def refuse_http(url: str, headers: Mapping[str, str]) -> HttpReply:
 
 
 def live() -> Sources:
-    from .collectors.procs import docker_get
+    from .docker_client import CachedDocker
     from .ethtool import EthtoolStats
 
     return Sources(
@@ -154,7 +168,7 @@ def live() -> Sources:
         if_addrs=psutil.net_if_addrs,
         statvfs=os.statvfs,
         ethtool=EthtoolStats,
-        docker=docker_get,
+        docker=CachedDocker(),
         which=shutil.which,
         http=live_http,
     )

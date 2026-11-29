@@ -1,9 +1,10 @@
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { NodeInfo, NodeState } from '../../lib/types';
+import type { ConsoleSettings, NodeInfo, NodeState } from '../../lib/types';
 import { useCluster } from '../../store/cluster';
 import gb10Info from '../../test/fixtures/platforms/gb10/info.json';
 import wsInfo from '../../test/fixtures/platforms/workstation/info.json';
+import Settings from '../Settings';
 import { AboutSection } from './AboutSection';
 import { DataSection } from './DataSection';
 import { PrometheusSection, scrapeConfig } from './PrometheusSection';
@@ -85,9 +86,15 @@ describe('Prometheus', () => {
     expect(section.querySelector('pre')?.textContent).toBe(scrapeConfig('192.168.1.11:9700', false));
     expect(within(section).getByRole('button', { name: 'Copy scrape job' })).toBeInTheDocument();
     expect(within(section).getByText('metrics_token')).toBeInTheDocument();
-    expect(within(section).getByRole('link', { name: 'Series, units and setup in the README' })).toHaveAttribute('href', 'https://github.com/sfxnz/sparkline#prometheus');
+    expect(within(section).getByRole('link', { name: 'Series, units and setup in the README (opens in a new tab)' })).toHaveAttribute('href', 'https://github.com/sfxnz/sparkline#prometheus');
     // An address is pasted, not run: no shell prompt before it.
     expect(section.querySelector('.cmd__prompt')).toBeNull();
+  });
+
+  it('handles opaque or invalid origins without throwing', () => {
+    render(<PrometheusSection origin="null" />);
+    const section = screen.getByRole('region', { name: 'Prometheus' });
+    expect(within(section).getByText('http://localhost:9700/metrics')).toBeInTheDocument();
   });
 
   it('comes into view with focus on its title when the guide links to it', () => {
@@ -98,5 +105,58 @@ describe('Prometheus', () => {
     expect(scrolled).toHaveBeenCalled();
     expect(screen.getByRole('heading', { name: 'Prometheus' })).toHaveFocus();
     window.history.replaceState(null, '', '/');
+  });
+});
+
+describe('Server settings concurrency and in-flight edits', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it('serializes concurrent section saves so later saves merge onto latest state, and preserves in-flight edits', async () => {
+    const user = userEvent.setup();
+    const initial: ConsoleSettings = { energy_rate_per_kwh: 0.28, currency: '£', stale_after_s: 5, offline_after_s: 30, regression_pct: 5 };
+    const puts: ConsoleSettings[] = [];
+    let releaseFirst: () => void = () => undefined;
+    const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : '';
+      if (url === '/api/v1/settings' && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify(initial), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url === '/api/v1/settings' && init?.method === 'PUT') {
+        const body = JSON.parse(init.body as string) as ConsoleSettings;
+        puts.push(body);
+        if (puts.length === 1) await firstGate;
+        return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+
+    render(<Settings />);
+    const rateInput = await screen.findByLabelText('Electricity price');
+    const offlineInput = screen.getByLabelText('Mark “Offline” after');
+
+    await user.clear(rateInput);
+    await user.type(rateInput, '0.40');
+    await user.clear(offlineInput);
+    await user.type(offlineInput, '60');
+
+    const energyRegion = screen.getByRole('region', { name: 'Energy' });
+    const freshnessRegion = screen.getByRole('region', { name: 'Data freshness' });
+
+    // Start Energy save (in-flight), then start Freshness save concurrently, AND edit rate while saving.
+    await user.click(within(energyRegion).getByRole('button', { name: 'Save' }));
+    await user.click(within(freshnessRegion).getByRole('button', { name: 'Save' }));
+    await user.clear(rateInput);
+    await user.type(rateInput, '0.55');
+
+    releaseFirst();
+    await waitFor(() => { expect(puts).toHaveLength(2); });
+
+    // Second PUT must carry the first PUT's energy_rate_per_kwh (0.4) AND the second section's offline_after_s (60).
+    expect(puts[0]).toMatchObject({ energy_rate_per_kwh: 0.4, offline_after_s: 30 });
+    expect(puts[1]).toMatchObject({ energy_rate_per_kwh: 0.4, offline_after_s: 60 });
+    // The user's in-flight edit ('0.55') must NOT be overwritten by the resolved '0.4'.
+    expect(rateInput).toHaveValue('0.55');
   });
 });

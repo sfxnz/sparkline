@@ -4,39 +4,18 @@ tool-eval-bench."""
 from __future__ import annotations
 
 import importlib.util
-import json
 import os
 import re
 import shutil
-import socket
 from dataclasses import dataclass, field
-from typing import Any
 
 from ...common.netutil import rails
 from ...common.schema import GpuInfo, GpuOption, NodeInfo, Problem
 from ..collectors.gpu.nvml import NO_DRIVER
+from ..collectors.llm_find import parse_proc_net_tcp
+from ..docker_client import DOCKER_SOCK, docker_request
 
-DOCKER_SOCK = "/var/run/docker.sock"
 IB_SYSFS = "/sys/class/infiniband"
-
-
-def docker_request(
-    method: str, path: str, sock_path: str = DOCKER_SOCK, timeout: float = 2.0
-) -> tuple[int, Any]:
-    """Minimal HTTP/1.0 request to the Docker Engine API. Returns (status, parsed JSON body or None)."""
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(timeout)
-        s.connect(sock_path)
-        s.sendall(f"{method} {path} HTTP/1.0\r\nHost: docker\r\n\r\n".encode())
-        chunks = []
-        while b := s.recv(65536):
-            chunks.append(b)
-    head, _, body = b"".join(chunks).partition(b"\r\n\r\n")
-    status = int(head.split(b" ", 2)[1])
-    try:
-        return status, json.loads(body) if body.strip() else None
-    except ValueError:
-        return status, None
 
 
 def image_id(image: str, sock_path: str = DOCKER_SOCK) -> str | None:
@@ -74,26 +53,36 @@ def port_listening(port: int, proc_root: str = "/proc") -> bool:
     for name in ("tcp", "tcp6"):
         try:
             with open(os.path.join(proc_root, "net", name)) as f:
-                lines = f.readlines()[1:]
+                text = f.read()
         except OSError:
             continue
-        for line in lines:
-            cols = line.split()
-            if len(cols) > 3 and cols[3] == "0A" and int(cols[1].rsplit(":", 1)[1], 16) == port:
-                return True
+        if any(li.port == port for li in parse_proc_net_tcp(text)):
+            return True
     return False
 
 
 def cpu_quota(proc_root: str = "/proc", cgroup_root: str = "/sys/fs/cgroup") -> float | None:
-    """CPUs this process's cgroup v2 may use (cpu.max), None if uncapped or unknown."""
+    """Effective CPUs this process's cgroup v2 hierarchy may use (min cpu.max across leaf and ancestors),
+    or None if uncapped or unknown."""
     try:
         with open(os.path.join(proc_root, "self", "cgroup")) as f:
-            path = next(ln.split(":", 2)[2].strip() for ln in f if ln.startswith("0::"))
-        with open(os.path.join(cgroup_root, path.lstrip("/"), "cpu.max")) as f:
-            quota, period = f.read().split()
-        return None if quota == "max" else int(quota) / int(period)
-    except (OSError, StopIteration, ValueError):
+            rel = next(ln.split(":", 2)[2].strip() for ln in f if ln.startswith("0::"))
+    except (OSError, StopIteration):
         return None
+    parts = [p for p in rel.strip("/").split("/") if p]
+    caps: list[float] = []
+    for depth in range(len(parts), -1, -1):
+        sub = os.path.join(cgroup_root, *parts[:depth], "cpu.max")
+        try:
+            with open(sub) as f:
+                quota, period = f.read().split()
+            if quota != "max":
+                p = int(period)
+                if p > 0:
+                    caps.append(int(quota) / p)
+        except (OSError, ValueError):
+            continue
+    return min(caps) if caps else None
 
 
 _LOST = re.compile(r"gpu(\d+)")

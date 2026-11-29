@@ -41,7 +41,7 @@ def main() -> None:
     sync = torch.cuda.synchronize if dev == "cuda" else (lambda: None)
     batch = 1
     cold = True
-    t_start = time.perf_counter()
+    t_start: float | None = None
     pts: list[tuple[float, float]] = []
     while True:
         t0 = time.perf_counter()
@@ -55,6 +55,8 @@ def main() -> None:
         if cold or (not pts and dt < 0.5):
             cold = False  # the first call (cuBLAS/allocator set-up) and sizing windows are not measurements
             continue
+        if t_start is None:
+            t_start = t0  # start timing from the first measured window, not cold cuBLAS init
         el = time.perf_counter() - t_start
         pts.append((el, tf))
         emit(gauge={"tflops": round(tf, 3)})

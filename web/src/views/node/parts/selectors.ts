@@ -1,7 +1,8 @@
 // Stable selectors for useLatest (module scope, so subscriptions keep their identity across renders).
 import { gpuTotals, type GpuReading, type ReadingTotal } from '../../../lib/metrics';
-import type { NetIfInfo, NodeInfo, Sample } from '../../../lib/types';
+import type { NodeInfo, Sample } from '../../../lib/types';
 import { answeredGpu, gpuAt, gpuIndexes } from '../../../lib/gpu';
+export { cabledRails } from '../../shared/live';
 
 type Select<T> = (s: Sample | null) => T;
 const readings = new Map<string, Select<number | null>>();
@@ -42,12 +43,6 @@ export const mem = (s: Sample | null) => s?.mem ?? null;
 export function rootUsedPct(s: Sample | null): number | null {
   const f = s?.fs.find((x) => x.mount === '/');
   return f && f.used + f.free > 0 ? (100 * f.used) / (f.used + f.free) : null; // like df
-}
-
-/** Interconnect rails cabled to a peer node: the same rule as the Overview card and Wall mode, so every screen agrees
- *  on "No direct link". A port with a negotiated speed but no peer is not a link to another node. */
-export function cabledRails(info: NodeInfo | null | undefined): NetIfInfo[] {
-  return (info?.net ?? []).filter((n) => n.role === 'interconnect' && n.peer);
 }
 
 /** Sum of one direction over the given interfaces (null when none reports). */

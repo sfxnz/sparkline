@@ -1,6 +1,7 @@
 // Small presentational pieces shared by the benchmark screens.
 import {
   ArrowDownRight,
+  ArrowLeft,
   ArrowUpRight,
   Cable,
   Cpu,
@@ -17,12 +18,13 @@ import {
   Zap,
   type LucideIcon,
 } from 'lucide-react';
+import { Link } from 'wouter';
 import { InlineCode } from '../../design/components/InlineCode';
 import { nodeDisplayStatus, statusLabel, StatusPill, type Status } from '../../design/components/StatusPill';
 import { Tooltip } from '../../design/components/Tooltip';
 import { isNewNode } from '../../lib/onboarding';
 import type { BenchImpact, NodeState, Problem, RunStatus } from '../../lib/types';
-import { Banner } from '../alerts/parts/Banner';
+import { Banner } from '../../design/components/Banner';
 import { IMPACT_LABEL, modelledNote, STATUS_LOOK, type Category, type DeltaLook, type Modelled } from './model';
 
 export const CATEGORY_ICON: Record<Category, LucideIcon> = {
@@ -150,5 +152,15 @@ export function BetterHint({ better }: { better: 'higher' | 'lower' }) {
       <Icon aria-hidden="true" />
       {better === 'higher' ? 'Higher is better' : 'Lower is better'}
     </span>
+  );
+}
+
+/** Back navigation link shared by the run and compare screens. */
+export function BackLink() {
+  return (
+    <Link href="/benchmarks" className="bench-back">
+      <ArrowLeft aria-hidden="true" />
+      All benchmarks
+    </Link>
   );
 }

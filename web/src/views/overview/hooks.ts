@@ -1,70 +1,36 @@
 // Overview data hooks. Live values are read from the LiveStore's flattened rings (which also hold the history seeded
-// on connect), so an offline node still shows its last known values after a reload. Each hook re-renders only its
-// own leaf, and only when its (quantised) value changes.
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
+// on connect), so an offline node still shows its last known values after a reload. Re-exports shared live primitives
+// for compatibility with guide/ and tests while narrowing cluster subscriptions to primitive keys.
+import { useEffect, useMemo, useState, type RefObject } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { gapAcross, type NotReported } from '../../lib/capabilities';
 import { gpuCountText, gpuSetGap, nodeGpuKey, nodeTotalGap, totalFrom } from '../../lib/gpu';
 import { guideStage, isNewNode } from '../../lib/onboarding';
-import type { HistoryResponse, NodeInfo, NodeState, NodeStatus } from '../../lib/types';
+import type { HistoryResponse, NodeInfo, NodeState } from '../../lib/types';
+import { quietGpusOf, silentForOf, useLiveConditions } from '../../store/attention';
 import { useCluster } from '../../store/cluster';
 import { useConnection } from '../../store/connection';
+import { openAlerts, useEvents } from '../../store/events';
 import { liveStore } from '../../store/live';
 import { energyKeys, gpuStops, sameStops, sumCounters, type GpuStop } from '../shared/energy';
-import { loadSpan } from '../shared/live';
-import { useShallow } from 'zustand/react/shallow';
-import { quietGpusOf, silentForOf, useLiveConditions } from '../../store/attention';
-import { openAlerts, useEvents } from '../../store/events';
+import {
+  joinSpanRefresh,
+  loadSpan,
+  shallowEqual,
+  useAcross,
+  useLiveValue,
+  useNodeFreshness,
+  type Freshness,
+} from '../shared/live';
 import { breathLevel, clusterHealth, clusterTotals, openAlertCounts, welcomeSentence, type Health, type NodeNumbers } from './model';
 
-const quantise = (v: number | null, q: number | undefined) => (v === null || !q ? v : Math.round(v / q) * q);
-
-/** Latest value of one flattened metric key, optionally rounded to `quantum` (fewer renders for jittery values). */
-export function useLiveValue(node: string, key: string, quantum?: number): number | null {
-  const subscribe = useCallback((cb: () => void) => liveStore.subscribe(node, key, cb), [node, key]);
-  const get = () => quantise(liveStore.latestValue(node, key), quantum);
-  return useSyncExternalStore(subscribe, get, get);
-}
-
-/**
- * A value derived from several nodes' live data. `compute` runs at most once per store notification (and when
- * `depsKey` changes); the previous result is kept while `isEqual` says nothing visible changed.
- */
-export function useAcross<T>(ids: readonly string[], compute: () => T, isEqual: (a: T, b: T) => boolean, depsKey = ''): T {
-  const version = useRef(0);
-  const cache = useRef<{ v: number; key: string; value: T } | null>(null);
-  const idsKey = ids.join('\u0000');
-  const subscribe = useCallback(
-    (cb: () => void) => {
-      const offs = idsKey
-        .split('\u0000')
-        .filter(Boolean)
-        .map((id) =>
-          liveStore.subscribeSample(id, () => {
-            version.current++;
-            cb();
-          }),
-        );
-      return () => { offs.forEach((off) => { off(); }); };
-    },
-    [idsKey],
-  );
-  const key = `${idsKey}|${depsKey}`;
-  const get = () => {
-    const c = cache.current;
-    if (c?.v === version.current && c.key === key) return c.value;
-    const next = compute();
-    const value = c && isEqual(c.value, next) ? c.value : next;
-    cache.current = { v: version.current, key, value };
-    return value;
-  };
-  return useSyncExternalStore(subscribe, get, get);
-}
-
-/** Shallow equality for plain objects of primitives. */
-export function shallowEqual<T extends object>(a: T, b: T): boolean {
-  const ka = Object.keys(a) as (keyof T)[];
-  return ka.length === Object.keys(b).length && ka.every((k) => Object.is(a[k], b[k]));
-}
+export {
+  shallowEqual,
+  useAcross,
+  useLiveValue,
+  useNodeFreshness as useFreshness,
+  type Freshness,
+};
 
 export interface ClusterGpuNow {
   util: number | null;
@@ -128,56 +94,43 @@ export function clusterGpuNow(ids: readonly string[], nodes: Readonly<Record<str
   };
 }
 
-/** True once the browser holds any sample for the node (live or seeded). */
-export function useHasData(node: string): boolean {
-  return useAcross([node], () => liveStore.lastTs(node) !== null, Object.is);
-}
-
-export type Freshness = 'live' | 'waiting' | 'stale' | 'down';
-
-/** live: current data; waiting: nothing yet but expected (skeletons); stale: not live, last values shown dimmed;
- *  down: offline/error (last values dimmed, if any). */
-export function useFreshness(node: string): { freshness: Freshness; status: NodeStatus | undefined } {
-  const status = useCluster((s) => s.nodes[node]?.status);
-  const consoleLive = useConnection((s) => s.status === 'live');
-  const hasData = useHasData(node);
-  let freshness: Freshness;
-  if (status === 'offline' || status === 'error') freshness = 'down';
-  else if (!hasData) freshness = 'waiting';
-  else if (!consoleLive || status === 'stale') freshness = 'stale';
-  else freshness = status === 'online' ? 'live' : 'stale';
-  return { freshness, status };
-}
-
 /** Ids of the nodes whose data is current (online, and the browser is connected to the console). */
 export function useOnlineIds(): string[] {
-  const order = useCluster((s) => s.order);
-  const nodes = useCluster((s) => s.nodes);
   const consoleLive = useConnection((s) => s.status === 'live');
-  const key = consoleLive ? order.filter((id) => nodes[id]?.status === 'online').join('\u0000') : '';
-  // Stable array identity while the membership is unchanged.
+  const key = useCluster((s) => (consoleLive ? s.order.filter((id) => s.nodes[id]?.status === 'online').join('\u0000') : ''));
   return useMemo(() => (key ? key.split('\u0000') : []), [key]);
 }
 
-/** The cluster sentence and pill (Overview hero, Wall): node states, live GPU flags and open alerts. `welcome` is
- *  the sentence the Overview shows in its place on a first visit (model.ts welcomeSentence), else null. */
+/** The cluster sentence and pill (Overview hero, Wall): node states, live GPU flags and open alerts. */
 export function useClusterHealth(): Health & { welcome: string | null } {
   const order = useCluster((s) => s.order);
-  const nodes = useCluster((s) => s.nodes);
+  // Narrow subscription: re-render only when any node's status or first_seen state changes, not on unrelated fields.
+  const stateKey = useCluster((s) =>
+    s.order.map((id) => `${id}:${s.nodes[id]?.status ?? ''}:${isNewNode(s.nodes[id]) ? '1' : '0'}`).join('\u0000'),
+  );
   const consoleLive = useConnection((s) => s.status === 'live');
-  const notLiveIds = order.filter((id) => nodes[id]?.status !== 'online');
+  const notLiveIds = useMemo(() => {
+    const nodes = useCluster.getState().nodes;
+    return order.filter((id) => nodes[id]?.status !== 'online');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [order, stateKey]);
   const alerts = useEvents(useShallow((s) => openAlertCounts(s.events, notLiveIds)));
   const open = useEvents(useShallow((s) => openAlerts(s.events)));
   const conditions = useLiveConditions(order);
   const firstVisit = useCluster((s) => guideStage(s.onboarding) === 'first');
-  const inputs = order.map((id) => ({ id, status: nodes[id]?.status, conditions: conditions[id] ?? null, alerts: open.filter((e) => e.node_id === id), isNew: isNewNode(nodes[id]) }));
+  const nodes = useCluster.getState().nodes;
+  const inputs = order.map((id) => ({
+    id,
+    status: nodes[id]?.status,
+    conditions: conditions[id] ?? null,
+    alerts: open.filter((e) => e.node_id === id),
+    isNew: isNewNode(nodes[id]),
+  }));
   const health = clusterHealth(inputs, alerts, consoleLive);
   return { ...health, welcome: consoleLive ? welcomeSentence(inputs, health, firstVisit) : null };
 }
 
 // ------------------------------------------------------------------------------------------------ energy today
-
-const ENERGY_REFRESH_MS = 60_000;
 
 export interface EnergyToday {
   joules: number | null;
@@ -195,51 +148,89 @@ const sameNodeStops = (a: Record<string, GpuStop[]>, b: Record<string, GpuStop[]
 
 /**
  * GPU (rail) energy since local midnight, summed over `ids` and each node's GPUs, computed exactly as the Thermals
- * tab does (sumCounters): the counters' history since midnight, refreshed every minute, extended with the live
- * readings. A node that stops reporting keeps its last good history, so the day's total never goes down; it counts
- * up to its last reading and is listed in `until`. A quiet GPU of a node still reporting counts up to its counter's
- * last move (`stops`). Left out: a node whose history never loaded (`missing`), whose history holds no energy reading
- * (`empty`), and a node with a GPU that has no energy counter (a partial sum would understate).
+ * tab does (sumCounters). Skips nodes whose `energy_j` is unsupported or that have 0 GPUs so empty-key history
+ * requests are never sent.
  */
 export function useEnergyToday(ids: readonly string[]): EnergyToday {
-  const nodes = useCluster((s) => s.nodes);
-  const keysOf = (id: string) => energyKeys(nodes[id]?.info);
-  const idsKey = ids.map((id) => `${id}\u0001${keysOf(id).join('\u0001')}`).join('\u0000');
+  const idsListKey = ids.join('\u0000');
+  // Observe live GPU indexes so nodes with empty info.gpus that still send GPU samples (minimal info / older agents)
+  // poll energy history as soon as their first sample arrives, while genuinely 0-GPU nodes stay silent.
+  const sampleGpuKey = useAcross(
+    ids,
+    () =>
+      ids
+        .map((id) => {
+          const g = liveStore.latest(id)?.gpu;
+          return g?.length ? g.map((x) => x.index).join(',') : '';
+        })
+        .join('\u0000'),
+    Object.is,
+  );
+  // Narrow subscription: only re-render when energy keys, support flags, or node online status change.
+  const metaKey = useCluster((s) =>
+    ids
+      .map((id) => {
+        const n = s.nodes[id];
+        const info = n?.info;
+        const unsupported = gpuSetGap(info, 'energy_j', 'every') !== null;
+        const keys = unsupported ? [] : energyKeys(info).filter(Boolean);
+        return `${id}\u0001${n?.status ?? ''}\u0001${String(n?.last_sample_ts ?? '')}\u0001${unsupported ? '1' : '0'}\u0001${keys.join(',')}`;
+      })
+      .join('\u0000'),
+  );
+  const currentNodes = useCluster.getState().nodes;
+  const fetchKey = ids
+    .flatMap((id) => {
+      const info = currentNodes[id]?.info;
+      if (gpuSetGap(info, 'energy_j', 'every') !== null) return [];
+      const keys = energyKeys(info, liveStore.latest(id)).filter(Boolean);
+      return keys.length ? [`${id}\u0001${keys.join('\u0001')}`] : [];
+    })
+    .join('\u0000');
+
   // Per node: undefined = not loaded yet, null = history unavailable and nothing loaded before.
   const [bases, setBases] = useState<{ key: string; at: number; data: Record<string, HistoryResponse | null | undefined> }>({ key: '', at: 0, data: {} });
 
   useEffect(() => {
-    const list = (idsKey ? idsKey.split('\u0000') : []).map((entry) => entry.split('\u0001'));
+    if (!fetchKey) return;
+    const list = fetchKey.split('\u0000').map((entry) => entry.split('\u0001'));
     let cancelled = false;
     const put = (id: string, v: HistoryResponse | null) => {
       if (cancelled) return;
       setBases((prev) => {
-        const data = prev.key === idsKey ? prev.data : {};
+        const data = prev.key === fetchKey ? prev.data : {};
         // A failed refresh keeps the last good history: energy already used does not disappear.
         if (v === null && data[id]) return prev;
-        return { key: idsKey, at: Date.now(), data: { ...data, [id]: v } };
+        return { key: fetchKey, at: Date.now(), data: { ...data, [id]: v } };
       });
     };
     const load = () => {
       for (const [id = '', ...keys] of list) {
+        if (!id || !keys.length) continue;
         loadSpan(id, keys, 'today')
           .then((r) => { put(id, Array.isArray(r.ts) && typeof r.series === 'object' ? r : null); })
           .catch(() => { put(id, null); });
       }
     };
     load();
-    const t = setInterval(load, ENERGY_REFRESH_MS);
+    const stop = joinSpanRefresh('today', load);
     return () => {
       cancelled = true;
-      clearInterval(t);
+      stop();
     };
-  }, [idsKey]);
+  }, [fetchKey]);
 
-  const data = bases.key === idsKey ? bases.data : {};
-  const loaded = ids.some((id) => data[id] !== undefined);
+  const data = bases.key === fetchKey ? bases.data : {};
+  const fetchableIds = useMemo(
+    () => (fetchKey ? fetchKey.split('\u0000').map((entry) => entry.split('\u0001')[0] ?? '').filter(Boolean) : []),
+    [fetchKey],
+  );
+  const loaded = fetchableIds.length === 0 || fetchableIds.some((id) => data[id] !== undefined);
+
   const sums = useAcross(
     ids,
     () => {
+      const nodes = useCluster.getState().nodes;
       let sum: number | null = null;
       const empty: string[] = [];
       const stops: Record<string, GpuStop[]> = {};
@@ -247,7 +238,9 @@ export function useEnergyToday(ids: readonly string[]): EnergyToday {
         const info = nodes[id]?.info;
         const r = data[id];
         if (!r || gpuSetGap(info, 'energy_j', 'every')) continue;
-        const j = sumCounters(r, keysOf(id), (k, t) => liveStore.window(id, [k], t).values[0] ?? []);
+        const keys = energyKeys(info, liveStore.latest(id)).filter(Boolean);
+        if (!keys.length) continue;
+        const j = sumCounters(r, keys, (k, t) => liveStore.window(id, [k], t).values[0] ?? []);
         if (j === null) {
           empty.push(id);
           continue;
@@ -260,9 +253,11 @@ export function useEnergyToday(ids: readonly string[]): EnergyToday {
       return { joules: sum === null ? null : Math.round(sum / 360) * 360, empty: empty.join('\n'), stops };
     },
     (a, b) => a.joules === b.joules && a.empty === b.empty && sameNodeStops(a.stops, b.stops),
-    `${bases.key}|${String(bases.at)}`,
+    `${idsListKey}|${sampleGpuKey}|${metaKey}|${bases.key}|${String(bases.at)}`,
   );
-  const missing = ids.filter((id) => data[id] === null);
+
+  const nodes = useCluster.getState().nodes;
+  const missing = fetchableIds.filter((id) => data[id] === null);
   const empty = sums.empty ? sums.empty.split('\n') : [];
   const until: Record<string, number> = {};
   for (const id of ids) {
@@ -271,7 +266,6 @@ export function useEnergyToday(ids: readonly string[]): EnergyToday {
     const last = liveStore.lastTs(id) ?? nodes[id]?.last_sample_ts ?? null;
     if (last !== null) until[id] = last;
   }
-  // Filtered on each render, not in the cached sum, so a node that stops reporting moves to `until` at once.
   const stops = Object.fromEntries(Object.entries(sums.stops).filter(([id]) => nodes[id]?.status === 'online'));
   return { joules: sums.joules, missing, empty, until, stops, loading: !loaded };
 }

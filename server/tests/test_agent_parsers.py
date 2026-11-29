@@ -426,7 +426,7 @@ def test_hwmon_sensors():
     assert s["acpitz.0"].label == "ACPI zone 0" and s["acpitz.0"].group == "soc"
     assert s["nvme.composite"].label == "NVMe Composite" and s["nvme.composite"].crit_c == 84.85
     assert s["nvme.sensor_1"].group == "nvme"
-    assert [i for i in s if i.startswith("mlx5")] == ["mlx5.0"] and s["mlx5.0"].label == "ConnectX-7 ASIC"
+    assert [i for i in s if i.startswith("mlx5")] == ["mlx5.0"] and s["mlx5.0"].label == "Mellanox NIC ASIC"
     assert [p for i, p in built if i.id == "mlx5.0"][0] == [
         (f"/sys/class/hwmon/hwmon{n}", 1) for n in (2, 3, 4, 5)
     ]

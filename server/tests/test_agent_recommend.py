@@ -210,13 +210,16 @@ def test_gpu_cap_is_unknown_when_systemd_does_not_say_whether_the_unit_is_active
 
 
 @NO_ROOT
-def test_gpu_cap_is_unknown_when_a_unit_file_cannot_be_read(m: Machine) -> None:
+def test_gpu_cap_skips_private_unit_file_and_unknown_on_non_permission_error(m: Machine) -> None:
     m.unit("private.service").chmod(0)
-    assert m.read("gpu-clock-cap") == (
-        "unknown",
-        "Cannot read /etc/systemd/system/private.service: Permission denied",
-        False,
-    )
+    assert m.read("gpu-clock-cap")[0] == "not-applied"
+    m.unit("nvidia-lock-clocks.service")
+    m.clock = 2177.0
+    assert m.read("gpu-clock-cap")[0] == "applied"
+    (m.root / UNITS / "broken.service").mkdir()
+    state, detail, _ = m.read("gpu-clock-cap")
+    assert state == "unknown"
+    assert detail.startswith("Cannot read /etc/systemd/system/broken.service:")
 
 
 def test_a_dangling_unit_link_is_skipped(m: Machine) -> None:

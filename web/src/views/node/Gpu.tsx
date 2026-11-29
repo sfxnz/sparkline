@@ -1,37 +1,36 @@
-import { CircleCheck, Clock, Unplug } from 'lucide-react';
-import { useId, useMemo, type ReactNode } from 'react';
+import { CircleCheck, Cpu, Unplug } from 'lucide-react';
+import { createContext, useCallback, useContext, useId, useMemo, type ReactNode } from 'react';
 import { TimeSeriesChart, type SeriesSpec, type Threshold } from '../../charts/TimeSeriesChart';
 import { gpuColor } from '../../charts/theme';
 import { EmptyState } from '../../design/components/EmptyState';
 import { Panel } from '../../design/components/Panel';
-import { Stat } from '../../design/components/Stat';
 import { Skeleton } from '../../design/components/Skeleton';
+import { Stat } from '../../design/components/Stat';
 import '../../design/components/StatusPill.css';
-import { useNow } from '../../design/useNow';
-import { lostGpu, notReported, type NotReported } from '../../lib/capabilities';
 import { NoData, Unsupported } from '../../design/components/Unsupported';
-import { energyParts, formatAgo, formatFreq, formatPercent, formatTemp, formatWatts, percentParts, tempParts, wattsParts, type Formatter } from '../../lib/format';
+import { lostGpu, notReported, type NotReported } from '../../lib/capabilities';
+import { energyParts, formatFreq, formatPercent, formatTemp, formatWatts, percentParts, sentence, tempParts, wattsParts, type Formatter } from '../../lib/format';
+import { gpuAt, gpuIndexes, stillReport } from '../../lib/gpu';
 import { gpuKey, type GpuField, type GpuReading } from '../../lib/metrics';
-import { decodeThrottle } from '../../lib/throttle';
-import type { GpuInfo, NodeInfo } from '../../lib/types';
-import { useCluster } from '../../store/cluster';
-import { liveStore, useLatest } from '../../store/live';
-import { formatEnergyAuto, formatEnergyCost, historyEnergy } from '../shared/energy';
-import { mean, peak } from './parts/gpu';
-import { TempFooter } from './parts/TempFooter';
-import { RANGE_PHRASE, spanPhrase } from '../shared/live';
-import { serverNow } from '../../store/cluster';
 import type { TimeRange } from '../../lib/prefs';
-import { useFreshness, useRangeData, type RangeData } from './parts/hooks';
+import { decodeThrottle } from '../../lib/throttle';
+import type { GpuInfo, NodeInfo, Sample } from '../../lib/types';
+import { serverNow, useCluster } from '../../store/cluster';
+import { useLatest } from '../../store/live';
+import { formatEnergyAuto, formatEnergyCost, historyEnergy } from '../shared/energy';
+import { RANGE_PHRASE, spanPhrase, useNodeFreshness } from '../shared/live';
+import { UpdatedAgo } from '../shared/UpdatedAgo';
+import { mean, peak } from './parts/gpu';
+import { GpuAttention, gpuSectionId } from './parts/GpuAttention';
+import { useRangeData, type RangeData } from './parts/hooks';
 import { LiveStat } from './parts/LiveStat';
-import { NowLabel } from './parts/NowLabel';
 import { clockLevel, CollectorErrors, selectReporting, SEVERITY_META, throttleBadge, throttleHeadline, ThrottleRows } from './parts/Notices';
+import { NowLabel } from './parts/NowLabel';
 import { ProcTable } from './parts/ProcTable';
 import { gpuAnswered, gpuSelector } from './parts/selectors';
-import type { NodeTabProps } from './tabs';
-import { gpuAt, sentence, stillReport } from '../../lib/gpu';
+import { TempFooter } from './parts/TempFooter';
 import { useGpuGap } from './parts/useGpuGap';
-import { GpuAttention, gpuSectionId } from './parts/GpuAttention';
+import type { NodeTabProps } from './tabs';
 
 const pct = (n: number) => formatPercent(n);
 const pct1 = (n: number) => formatPercent(n, n > 0 && n < 10 ? 1 : 0);
@@ -43,6 +42,22 @@ const formatGhz = (mhz: number) => `${(mhz / 1000).toFixed(2)}\u00a0GHz`;
 const series = (index: number, field: GpuReading, label: string): SeriesSpec => ({ key: gpuKey(index, field), label });
 const rangeKeys = (index: number) => (['power_w', 'energy_j', 'power_capped_pct', 'thermal_capped_pct'] as const).map((f) => gpuKey(index, f));
 
+/** Shared range data per GPU so PowerPeak, PowerTypical, RangeEnergy, and CappedShare share ONE query. */
+const GpuRangeCtx = createContext<{ range: TimeRange; data: RangeData | null; error: boolean } | null>(null);
+
+function GpuRangeProvider({ nodeId, index, children }: { nodeId: string; index: number; children: ReactNode }) {
+  const keys = useMemo(() => rangeKeys(index), [index]);
+  const res = useRangeData(nodeId, keys);
+  return <GpuRangeCtx.Provider value={res}>{children}</GpuRangeCtx.Provider>;
+}
+
+function useGpuRange(nodeId: string, index: number) {
+  const ctx = useContext(GpuRangeCtx);
+  const keys = useMemo(() => (ctx ? [] : rangeKeys(index)), [ctx, index]);
+  const fallback = useRangeData(nodeId, keys);
+  return ctx ?? fallback;
+}
+
 /** "2.17 / 3.00 GHz": the current SM clock over the GPU's maximum. */
 function smOverMax(maxMhz: number | null | undefined): Formatter {
   if (!maxMhz) return (n) => ({ value: (n / 1000).toFixed(2), unit: 'GHz' });
@@ -52,7 +67,6 @@ function smOverMax(maxMhz: number | null | undefined): Formatter {
 
 function tempThresholds(slowdown: number | null, shutdown: number | null): Threshold[] {
   const t: Threshold[] = [];
-  // Only 4 °C apart: the chart draws the lines and keys their labels in its legend row, so they never collide.
   if (slowdown != null) t.push({ value: slowdown, label: `Slowdown ${formatTemp(slowdown)}`, tone: 'warn' });
   if (shutdown != null) t.push({ value: shutdown, label: `Shutdown ${formatTemp(shutdown)}`, tone: 'crit' });
   return t;
@@ -147,8 +161,21 @@ export default function Gpu({ nodeId }: NodeTabProps) {
   const currency = useCluster((s) => s.cluster?.settings.currency ?? '£');
   const rate = useCluster((s) => s.cluster?.settings.energy_rate_per_kwh ?? null);
   const gpus = info?.gpus ?? [];
+  if (info && gpus.length === 0) {
+    return (
+      <div className="view">
+        <CollectorErrors nodeId={nodeId} only={['gpu']} />
+        <Panel label="GPU">
+          <EmptyState icon={Cpu} title={`No GPUs reported on ${nodeId}`}>
+            The agent on {nodeId} did not find any GPUs to monitor.
+          </EmptyState>
+        </Panel>
+      </div>
+    );
+  }
   if (gpus.length > 1) return <MultiGpu nodeId={nodeId} info={info} gpus={gpus} currency={currency} rate={rate} />;
-  return <SingleGpu c={{ nodeId, index: 0, gpu: gpuAt(gpus, 0), info, multi: false, currency, rate }} />;
+  const firstIndex = gpuIndexes(info)[0] ?? 0;
+  return <SingleGpu c={{ nodeId, index: firstIndex, gpu: gpuAt(gpus, firstIndex), info, multi: false, currency, rate }} />;
 }
 
 function SingleGpu({ c }: { c: GpuCtx }) {
@@ -160,64 +187,64 @@ function SingleGpu({ c }: { c: GpuCtx }) {
   const gap = useGpuGap(nodeId, index);
 
   return (
-    <div className="view">
-      <CollectorErrors nodeId={nodeId} only={['gpu']} />
-      <Panel label={`${gpu?.name ?? 'GPU'} now`}>
-        <NowLabel />
-        <div className="nstats ngpu__stats">
-          <GpuStats c={c} />
-        </div>
-      </Panel>
-
-      {/* One panel. Left: why the clocks are limited now, then how much of the range they were (averages, said so).
-          Right: the per-sample history; its legend is the latest sample ("now") or the one under the cursor. */}
-      <Panel title="Clock limits" subtitle="Why the GPU is not running at full clock, from the driver">
-        <div className="ngpu__throttle">
-          <div className="nclock">
-            <ThrottleNow nodeId={nodeId} index={index} smMax={smMax} gap={gap(gpuKey(index, 'throttle_mask'))} />
-            <CappedShare nodeId={nodeId} index={index} info={c.info} />
+    <GpuRangeProvider nodeId={nodeId} index={index}>
+      <div className="view">
+        <CollectorErrors nodeId={nodeId} only={['gpu']} />
+        <Panel label={`${gpu?.name ?? 'GPU'} now`}>
+          <NowLabel />
+          <div className="nstats ngpu__stats">
+            <GpuStats c={c} />
           </div>
-          <div className="nclock-time">
-            <h3 className="nclock-time__title">Time clock-limited</h3>
-            <p className="nclock-time__sub">Share of each sample interval the GPU spent power- or thermal-capped</p>
+        </Panel>
+
+        <Panel title="Clock limits" subtitle="Why the GPU is not running at full clock, from the driver">
+          <div className="ngpu__throttle">
+            <div className="nclock">
+              <ThrottleNow nodeId={nodeId} index={index} smMax={smMax} gap={gap(gpuKey(index, 'throttle_mask'))} />
+              <CappedShare nodeId={nodeId} index={index} info={c.info} />
+            </div>
+            <div className="nclock-time">
+              <h3 className="nclock-time__title">Time clock-limited</h3>
+              <p className="nclock-time__sub">Share of each sample interval the GPU spent power- or thermal-capped</p>
+              <TimeSeriesChart
+                node={nodeId}
+                title="Time clock-limited"
+                series={[series(index, 'power_capped_pct', 'Power-capped'), series(index, 'thermal_capped_pct', 'Thermal-capped')]}
+                format={pct1}
+                yMin={0}
+                yMax={100}
+                height={164}
+              />
+            </div>
+          </div>
+        </Panel>
+
+        <div className="ngpu__charts">
+          <Panel title="Utilisation" subtitle="Share of time the GPU was busy">
+            <TimeSeriesChart node={nodeId} title="GPU utilisation" series={[series(index, 'util', 'Utilisation')]} format={pct} yMin={0} yMax={100} />
+          </Panel>
+          <Panel title="SM clock" subtitle={smMax ? `Chart top is the ${formatFreq(smMax)} maximum` : undefined}>
+            <TimeSeriesChart node={nodeId} title="SM clock" series={[series(index, 'sm_mhz', 'SM clock')]} format={formatGhz} yMin={0} yMax={smMax ?? undefined} />
+          </Panel>
+          <Panel title="Temperature" subtitle="Dashed: the GPU’s slowdown and shutdown points">
             <TimeSeriesChart
               node={nodeId}
-              title="Time clock-limited"
-              series={[series(index, 'power_capped_pct', 'Power-capped'), series(index, 'thermal_capped_pct', 'Thermal-capped')]}
-              format={pct1}
-              yMin={0}
-              yMax={100}
-              height={164}
+              title="GPU temperature"
+              series={[series(index, 'temp_c', 'GPU temperature')]}
+              format={formatTemp}
+              thresholds={thresholds}
+              yMin={30}
+              yMax={shutdown != null ? shutdown + 4 : undefined}
             />
-          </div>
+          </Panel>
+          <Panel title="GPU power" subtitle="GPU rail only, not whole-system power">
+            <TimeSeriesChart node={nodeId} title="GPU power" series={[series(index, 'power_w', 'GPU power')]} format={formatWatts} yMin={0} />
+          </Panel>
         </div>
-      </Panel>
 
-      <div className="ngpu__charts">
-        <Panel title="Utilisation" subtitle="Share of time the GPU was busy">
-          <TimeSeriesChart node={nodeId} title="GPU utilisation" series={[series(index, 'util', 'Utilisation')]} format={pct} yMin={0} yMax={100} />
-        </Panel>
-        <Panel title="SM clock" subtitle={smMax ? `Chart top is the ${formatFreq(smMax)} maximum` : undefined}>
-          <TimeSeriesChart node={nodeId} title="SM clock" series={[series(index, 'sm_mhz', 'SM clock')]} format={formatGhz} yMin={0} yMax={smMax ?? undefined} />
-        </Panel>
-        <Panel title="Temperature" subtitle="Dashed: the GPU’s slowdown and shutdown points">
-          <TimeSeriesChart
-            node={nodeId}
-            title="GPU temperature"
-            series={[series(index, 'temp_c', 'GPU temperature')]}
-            format={formatTemp}
-            thresholds={thresholds}
-            yMin={30}
-            yMax={shutdown != null ? shutdown + 4 : undefined}
-          />
-        </Panel>
-        <Panel title="GPU power" subtitle="GPU rail only, not whole-system power">
-          <TimeSeriesChart node={nodeId} title="GPU power" series={[series(index, 'power_w', 'GPU power')]} format={formatWatts} yMin={0} />
-        </Panel>
+        <GpuProcesses nodeId={nodeId} />
       </div>
-
-      <GpuProcesses nodeId={nodeId} />
-    </div>
+    </GpuRangeProvider>
   );
 }
 
@@ -289,7 +316,7 @@ function MultiGpu({ nodeId, info, gpus, currency, rate }: MultiProps) {
 function GpuSection({ c }: { c: GpuCtx }) {
   const { nodeId, index, gpu } = c;
   const answered = useLatest(nodeId, gpuAnswered(index));
-  const { waiting } = useFreshness(nodeId);
+  const { waiting } = useNodeFreshness(nodeId);
   const gap = useGpuGap(nodeId, index);
   const silent = gap(`gpu${index}`);
   const reportingKey = useLatest(nodeId, selectReporting);
@@ -297,44 +324,46 @@ function GpuSection({ c }: { c: GpuCtx }) {
   const others = down && reportingKey ? reportingKey.split(',').map(Number).filter((i) => i !== index) : [];
   const name = `GPU ${index}`;
   return (
-    <Panel
-      id={gpuSectionId(nodeId, index)}
-      className="ngpu-section"
-      label={name}
-      title={
-        <>
-          <span className="ngpu-section__swatch" style={{ background: gpuColor(index) }} aria-hidden="true" />
-          {name}
-        </>
-      }
-      subtitle={gpu?.name === name ? undefined : gpu?.name}
-      actions={down ? null : <GpuStatus nodeId={nodeId} index={index} />}
-      busy={waiting}
-    >
-      {down ? (
-        <EmptyState icon={Unplug} title={`${name} not responding`} compact>
-          {sentence(silent?.detail ?? 'The latest sample has no entry for this GPU')}
-          {others.length ? ` ${stillReport(others)}` : null}
-        </EmptyState>
-      ) : (
-        <>
-          <div className="nstats ngpu-section__stats">
-            <GpuStats c={c} />
-          </div>
-          <div className="nclock ngpu-section__clock">
-            <ThrottleNow nodeId={nodeId} index={index} smMax={gpu?.sm_mhz_max ?? null} gap={gap(gpuKey(index, 'throttle_mask'))} showInfoReasons={false} />
-            <CappedShare nodeId={nodeId} index={index} info={c.info} />
-          </div>
-        </>
-      )}
-    </Panel>
+    <GpuRangeProvider nodeId={nodeId} index={index}>
+      <Panel
+        id={gpuSectionId(nodeId, index)}
+        className="ngpu-section"
+        label={name}
+        title={
+          <>
+            <span className="ngpu-section__swatch" style={{ background: gpuColor(index) }} aria-hidden="true" />
+            {name}
+          </>
+        }
+        subtitle={gpu?.name === name ? undefined : gpu?.name}
+        actions={down ? null : <GpuStatus nodeId={nodeId} index={index} />}
+        busy={waiting}
+      >
+        {down ? (
+          <EmptyState icon={Unplug} title={`${name} not responding`} compact>
+            {sentence(silent?.detail ?? 'The latest sample has no entry for this GPU')}
+            {others.length ? ` ${stillReport(others)}` : null}
+          </EmptyState>
+        ) : (
+          <>
+            <div className="nstats ngpu-section__stats">
+              <GpuStats c={c} />
+            </div>
+            <div className="nclock ngpu-section__clock">
+              <ThrottleNow nodeId={nodeId} index={index} smMax={gpu?.sm_mhz_max ?? null} gap={gap(gpuKey(index, 'throttle_mask'))} showInfoReasons={false} />
+              <CappedShare nodeId={nodeId} index={index} info={c.info} />
+            </div>
+          </>
+        )}
+      </Panel>
+    </GpuRangeProvider>
   );
 }
 
 function GpuStatus({ nodeId, index }: { nodeId: string; index: number }) {
   const mask = useLatest(nodeId, gpuSelector(index, 'throttle_mask'));
-  const { stale } = useFreshness(nodeId);
-  if (stale) return <StaleSince nodeId={nodeId} />;
+  const { stale } = useNodeFreshness(nodeId);
+  if (stale) return <UpdatedAgo node={nodeId} variant="pill" />;
   if (mask === null) return null;
   const badge = throttleBadge(decodeThrottle(mask));
   const meta = badge.severity === 'ok' ? null : SEVERITY_META[badge.severity];
@@ -343,17 +372,6 @@ function GpuStatus({ nodeId, index }: { nodeId: string; index: number }) {
     <span className={`status status--pill status--sm ${meta?.tone ?? 'tone-ok'}`}>
       <Icon className="status__icon" aria-hidden="true" strokeWidth={2.25} />
       <span className="status__label">{badge.label}</span>
-    </span>
-  );
-}
-
-function StaleSince({ nodeId }: { nodeId: string }) {
-  useNow(1000);
-  const last = liveStore.lastTs(nodeId);
-  return (
-    <span className="status status--pill status--sm tone-stale">
-      <Clock className="status__icon" aria-hidden="true" strokeWidth={2.25} />
-      <span className="status__label">{last ? `Updated ${formatAgo(last, serverNow())}` : 'No recent data'}</span>
     </span>
   );
 }
@@ -367,9 +385,10 @@ function GpuProcesses({ nodeId }: { nodeId: string }) {
 }
 
 function ThrottleNow({ nodeId, index, smMax, gap, showInfoReasons = true }: { nodeId: string; index: number; smMax: number | null; gap: NotReported | null; showInfoReasons?: boolean }) {
-  const { waiting } = useFreshness(nodeId);
+  const { waiting } = useNodeFreshness(nodeId);
   const mask = useLatest(nodeId, gpuSelector(index, 'throttle_mask'));
-  const clocks = useLatest(nodeId, (s) => clockLevel(s, smMax, index));
+  const selectClocks = useCallback((s: Sample | null) => clockLevel(s, smMax, index), [smMax, index]);
+  const clocks = useLatest(nodeId, selectClocks);
   const reasons = decodeThrottle(mask);
   const head = throttleHeadline(reasons, clocks);
   const meta = head.severity === 'ok' ? null : SEVERITY_META[head.severity];
@@ -401,15 +420,8 @@ function ThrottleNow({ nodeId, index, smMax, gap, showInfoReasons = true }: { no
   );
 }
 
-// Range aggregates live in small leaves, so a range refresh re-renders only the numbers that use it.
-
 /** "last 15 min", or the span the data really covers ("last 3 min") when it is shorter. */
 const phraseOf = (range: TimeRange, data: RangeData | null) => spanPhrase(range, data?.ts[0], serverNow());
-
-function useGpuRange(nodeId: string, index: number) {
-  const keys = useMemo(() => rangeKeys(index), [index]);
-  return useRangeData(nodeId, keys);
-}
 
 function PowerPeak({ nodeId, index, idle }: { nodeId: string; index: number; idle: string | null }) {
   const { range, data } = useGpuRange(nodeId, index);
@@ -424,8 +436,6 @@ function PowerTypical({ nodeId, index }: { nodeId: string; index: number }) {
   return avg != null ? <>Typical {formatWatts(avg)} · {phraseOf(range, data)}</> : null;
 }
 
-/** `glue` keeps the span phrase ("last 11 min") whole and the "·" with it, so a narrow GPU section never splits
- *  the span or starts a line with "·". */
 function RangeEnergy({ nodeId, index, currency, rate, glue = false }: { nodeId: string; index: number; currency: string; rate: number | null; glue?: boolean }) {
   const { range, data, error } = useGpuRange(nodeId, index);
   if (error) return <>Range total unavailable</>;

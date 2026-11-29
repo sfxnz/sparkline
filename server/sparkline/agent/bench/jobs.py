@@ -262,9 +262,9 @@ def fio_argv(fio: str, path: str, p: StorageParams) -> list[str]:
 
 
 async def storage(job: Job, p: StorageParams) -> None:
-    job.make_dir()
+    await asyncio.to_thread(job.make_dir)
     path = str(job.dir / "sparkline-io.test")
-    free = shutil.disk_usage(job.dir).free
+    free = (await asyncio.to_thread(shutil.disk_usage, job.dir)).free
     need = p.size_mib * 2**20
     if free < need * 1.1 + GIB:
         raise BenchError(
@@ -338,14 +338,18 @@ async def tool_eval(job: Job, p: ToolEvalParams) -> None:
 
 async def _every_sample(job: Job, fn: Callable[[Sample], None], stop: asyncio.Event) -> None:
     """Call fn once per new agent sample until stop is set."""
-    last = None
+    last: float | None = None
+    wait_next = getattr(job.runner.latest, "wait_next", None)
     while not stop.is_set():
         s = job.runner.latest()
         if s is not None and s.ts != last:
             last = s.ts
             fn(s)
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(stop.wait(), 0.25)
+        if wait_next is not None:
+            await wait_next(last, stop)
+        else:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), 0.25)
 
 
 async def _with_sampling(job: Job, coro: Awaitable[Any], fn: Callable[[Sample], None]) -> Any:
@@ -448,7 +452,8 @@ async def llm_inference(job: Job, p: LlmInferenceParams) -> None:
     parts = urlsplit(p.base_url)
     port = parts.port or (443 if parts.scheme == "https" else 80)
     serving, how = (None, "endpoint is on another host")
-    if parts.hostname in ("127.0.0.1", "localhost") or parts.hostname in _local_ips():
+    local_ips = await asyncio.to_thread(_local_ips)
+    if parts.hostname in ("127.0.0.1", "localhost") or parts.hostname in local_ips:
         latest = await _procs_sample(job, with_procs[0] if with_procs else None)
         serving, how = await asyncio.to_thread(serving_gpu_mem, port, latest, labels["model"])
     if serving is None:

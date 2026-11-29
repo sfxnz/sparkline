@@ -22,8 +22,14 @@ interface DialogProps {
 export function Dialog({ open, onClose, title, description, children, footer, size = 'md', initialFocus, className, hideTitle }: DialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
   const opener = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  const backdropDownRef = useRef(false);
   const titleId = useId();
   const descId = useId();
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   useEffect(() => {
     const d = ref.current;
@@ -42,7 +48,7 @@ export function Dialog({ open, onClose, title, description, children, footer, si
     if (!d) return;
     const onCancel = (e: Event) => {
       e.preventDefault(); // keep React in control of `open`
-      onClose();
+      onCloseRef.current();
     };
     const onClosed = () => {
       const el = opener.current;
@@ -57,7 +63,7 @@ export function Dialog({ open, onClose, title, description, children, footer, si
       d.removeEventListener('cancel', onCancel);
       d.removeEventListener('close', onClosed);
     };
-  }, [onClose]);
+  }, []);
 
   // Unmounted while open (a parent that renders `{open ? <Dialog open /> : null}`): no 'close' event fires, so
   // return focus to the opener here too.
@@ -78,7 +84,12 @@ export function Dialog({ open, onClose, title, description, children, footer, si
       className={`dialog dialog--${size}${className ? ` ${className}` : ''}`}
       aria-labelledby={titleId}
       aria-describedby={description ? descId : undefined}
-      onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
+      onMouseDown={(e) => { backdropDownRef.current = e.target === e.currentTarget; }}
+      onClick={(e) => {
+        const originatedOnBackdrop = backdropDownRef.current;
+        backdropDownRef.current = false;
+        if (originatedOnBackdrop && e.target === e.currentTarget) onCloseRef.current();
+      }}
     >
       {open ? (
         <div className="dialog__sheet material-thick">
@@ -115,7 +126,15 @@ interface ConfirmProps {
 export function ConfirmDialog({ open, onCancel, onConfirm, title, consequences, details, confirmLabel, destructive, confirmPhrase, busy }: ConfirmProps) {
   const cancelRef = useRef<HTMLButtonElement>(null);
   const [typed, setTyped] = useState('');
+  const [wasOpen, setWasOpen] = useState(open);
   const phraseId = useId();
+
+  // Reset confirmation phrase whenever the dialog closes (even externally via open={false}).
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (!open && typed !== '') setTyped('');
+  }
+
   const ready = !confirmPhrase || typed.trim() === confirmPhrase;
 
   const cancel = () => {

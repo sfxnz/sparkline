@@ -10,7 +10,7 @@ import { Bell, BookOpen, ChartLine, Gauge, Layers, Lightbulb, Scale, Server, typ
 import { paths } from '../../app/routes';
 import { isNewNode, needsSetup } from '../../lib/onboarding';
 import type { NodeState } from '../../lib/types';
-import { listNodes } from '../overview/model';
+import { listNodes } from '../shared/live';
 
 /** What the rows are derived from. Every field is something the console or a node reported: nothing here is stored
  *  by the guide except `seen` (Onboarding.seen on the console). */

@@ -6,8 +6,6 @@ export type SettingsKey = keyof ConsoleSettings;
 export type Draft = Record<SettingsKey, string>;
 export type Errors = Partial<Record<SettingsKey, string>>;
 
-export const NUMERIC: readonly SettingsKey[] = ['energy_rate_per_kwh', 'stale_after_s', 'offline_after_s', 'regression_pct'];
-
 export function toDraft(s: ConsoleSettings): Draft {
   const n = (v: number) => String(Math.round(v * 10_000) / 10_000);
   return {
@@ -49,6 +47,7 @@ export function validate(d: Draft, fields: readonly SettingsKey[] = Object.keys(
   }
   if (has('offline_after_s')) {
     if (offline === null) e.offline_after_s = 'Enter a number of seconds.';
+    else if (offline <= 0) e.offline_after_s = 'Use more than 0 seconds.';
     else if (offline > 3600) e.offline_after_s = 'Use at most 3600 seconds (1 h).';
     else if (stale !== null && offline <= stale) e.offline_after_s = 'Must be longer than the stale delay.';
   }

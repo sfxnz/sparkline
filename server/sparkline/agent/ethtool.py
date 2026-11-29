@@ -36,11 +36,16 @@ class EthtoolStats:
     def __init__(self, ifname: str, wanted: list[str]) -> None:
         self.ifname = ifname
         self.wanted = wanted
-        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._build_index()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM | getattr(socket, "SOCK_CLOEXEC", 0))
+        try:
+            self._build_index()
+        except BaseException:
+            self.close()
+            raise
 
     def close(self) -> None:
-        self._sock.close()
+        if self._sock.fileno() != -1:
+            self._sock.close()
 
     def _ifreq(self, buf: bytearray) -> bytes:
         """struct ifreq {char name[16]; void *data;} pointing at buf (which must then not be resized)."""

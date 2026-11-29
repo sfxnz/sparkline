@@ -13,10 +13,22 @@ CREATE TABLE IF NOT EXISTS bench_runs (
   id TEXT PRIMARY KEY, bench_id TEXT NOT NULL, status TEXT NOT NULL, created_ts REAL NOT NULL,
   nodes TEXT NOT NULL, params_key TEXT NOT NULL, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS bench_runs_created ON bench_runs(created_ts);
+CREATE INDEX IF NOT EXISTS bench_runs_status ON bench_runs(status);
+CREATE INDEX IF NOT EXISTS bench_runs_bench_status ON bench_runs(bench_id, status, created_ts);
 CREATE TABLE IF NOT EXISTS bench_baselines (
   bench_id TEXT NOT NULL, params_key TEXT NOT NULL, run_id TEXT NOT NULL, set_ts REAL NOT NULL,
   PRIMARY KEY (bench_id, params_key));
 """
+
+_SUMMARY_DATA = (
+    "json_set(r.data, '$.node_states', json_object(), '$.series', json((SELECT"
+    " json_group_object(key, json(value)) FROM json_each(r.data, '$.series')"
+    " WHERE key NOT GLOB 'telemetry.*')))"
+)
+_BASELINE_JOIN = (
+    " FROM bench_runs r"
+    " LEFT JOIN bench_baselines b ON b.bench_id = r.bench_id AND b.params_key = r.params_key"
+)
 
 
 class BenchStore:
@@ -39,14 +51,24 @@ class BenchStore:
             ),
         )
 
-    def _load(self, data: str) -> BenchRun:
+    @staticmethod
+    def _load(data: str, is_baseline: bool) -> BenchRun:
         run = BenchRun.model_validate_json(data)
-        run.baseline_for = self.baseline_id(run.bench_id, run.params_key) == run.id
+        run.baseline_for = bool(is_baseline)
         return run
 
     def get(self, run_id: str) -> BenchRun | None:
-        row = self.db.execute("SELECT data FROM bench_runs WHERE id=?", (run_id,)).fetchone()
-        return self._load(row[0]) if row else None
+        row = self.db.execute(
+            f"SELECT r.data, (b.run_id = r.id){_BASELINE_JOIN} WHERE r.id=?", (run_id,)
+        ).fetchone()
+        return self._load(row[0], bool(row[1])) if row else None
+
+    def get_summary(self, run_id: str) -> BenchRun | None:
+        """Load one run without per-node states or telemetry.* overlays (for list/compare)."""
+        row = self.db.execute(
+            f"SELECT {_SUMMARY_DATA}, (b.run_id = r.id){_BASELINE_JOIN} WHERE r.id=?", (run_id,)
+        ).fetchone()
+        return self._load(row[0], bool(row[1])) if row else None
 
     def run_list(
         self,
@@ -57,29 +79,26 @@ class BenchStore:
     ) -> list[BenchRun]:
         where, args = [], []
         if bench_id:
-            where.append("bench_id = ?")
+            where.append("r.bench_id = ?")
             args.append(bench_id)
         if status:
-            where.append("status = ?")
+            where.append("r.status = ?")
             args.append(status)
         if node:
-            where.append("EXISTS (SELECT 1 FROM json_each(bench_runs.nodes) WHERE value = ?)")
+            where.append("EXISTS (SELECT 1 FROM json_each(r.nodes) WHERE value = ?)")
             args.append(node)
-        sql = (
-            "SELECT json_set(data, '$.node_states', json_object(), '$.series', json((SELECT"
-            " json_group_object(key, json(value)) FROM json_each(data, '$.series')"
-            " WHERE key NOT GLOB 'telemetry.*'))) FROM bench_runs"
-        )
+        sql = f"SELECT {_SUMMARY_DATA}, (b.run_id = r.id){_BASELINE_JOIN}"
         if where:
             sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY created_ts DESC, id DESC LIMIT ?"
-        return [self._load(r[0]) for r in self.db.execute(sql, [*args, limit]).fetchall()]
+        sql += " ORDER BY r.created_ts DESC, r.id DESC LIMIT ?"
+        return [self._load(r[0], bool(r[1])) for r in self.db.execute(sql, [*args, limit]).fetchall()]
 
     def unfinished(self) -> list[BenchRun]:
         rows = self.db.execute(
-            "SELECT data FROM bench_runs WHERE status IN ('queued','running') ORDER BY created_ts"
+            f"SELECT r.data, (b.run_id = r.id){_BASELINE_JOIN}"
+            " WHERE r.status IN ('queued','running') ORDER BY r.created_ts"
         ).fetchall()
-        return [self._load(r[0]) for r in rows]
+        return [self._load(r[0], bool(r[1])) for r in rows]
 
     def count(self) -> int:
         return self.db.execute("SELECT COUNT(*) FROM bench_runs").fetchone()[0]

@@ -1,5 +1,6 @@
-import { act, render, screen } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { useCallback, useRef, type ComponentType } from 'react';
 import { Router } from 'wouter';
 import { memoryLocation } from 'wouter/memory-location';
 import sampleJson from '../test/fixtures/sample.json';
@@ -9,16 +10,18 @@ import { announcer } from '../design/components/LiveAnnouncer';
 import { useCluster } from '../store/cluster';
 import { useConnection } from '../store/connection';
 import { useEvents } from '../store/events';
+import { usePrefs } from '../store/prefs';
 import { useServes } from '../store/serve';
 import { liveStore } from '../store/live';
 import { dispatch } from '../store/session';
 import { useUi } from '../store/ui';
 import { serve } from '../views/recipes/fixtures';
+import { CommandPaletteSlot, useGlobalShortcuts } from './App';
 import { CommandPalette } from './CommandPalette';
 import { ConnectionIndicator, connectionLabel } from './ConnectionIndicator';
 import { problemCopy } from './ConnectionProblem';
 import { loginErrorCopy } from './Login';
-import { documentTitle, pageTitle } from './routes';
+import { documentTitle, isNodeRouteActive, pageKey, pageTitle } from './routes';
 
 const cluster: ClusterState = {
   nodes: ['spark1', 'spark2'].map((id) => ({ node_id: id, url: `http://${id}:9750`, status: 'online', since: 0, last_sample_ts: null, error: null, info: null, next_retry_ts: null })),
@@ -52,6 +55,9 @@ describe('connection copy', () => {
     // A console from before 0.3.0 sends no first_seen: its nodes have answered.
     act(() => { useCluster.getState().setHello(cluster); });
     expect(pill).toHaveTextContent(/^Live$/);
+    // An empty live cluster (0 configured nodes) also reads "Live", not "Connected".
+    act(() => { useCluster.getState().setHello({ ...cluster, demo: false, nodes: [] }); });
+    expect(pill).toHaveTextContent(/^Live$/);
   });
   it('explains the no-backend state with a concrete fix', () => {
     expect(problemCopy({ status: 'reconnecting', lastError: 'unreachable' })).toMatchObject({ title: 'Can’t reach Sparkline' });
@@ -78,6 +84,10 @@ describe('connection copy', () => {
     expect(documentTitle('/wall')).toBe('Wall mode · Sparkline');
     expect(documentTitle('/login')).toBe('Sign in · Sparkline');
     expect(documentTitle('/nowhere')).toBe('Sparkline');
+    expect(pageTitle('/node/%E0%A4%A')).toBe('%E0%A4%A');
+    expect(isNodeRouteActive('/node/spark10', 'spark1')).toBe(false);
+    expect(isNodeRouteActive('/node/spark1/gpu', 'spark1')).toBe(true);
+    expect(pageKey('/benchmarks/runs/abc')).toBe('/benchmarks');
   });
 });
 
@@ -238,6 +248,117 @@ describe('CommandPalette', () => {
     act(() => { useUi.getState().setPalette(true); });
     await user.type(screen.getByRole('combobox', { name: /Search views/ }), 'getting started');
     expect(screen.queryByRole('option', { name: /Open getting started/ })).toBeNull();
+    act(() => { useUi.getState().setPalette(false); });
+  });
+});
+
+describe('CommandPaletteSlot', () => {
+  it('warms the palette chunk on mount so opening it is synchronous', async () => {
+    useUi.getState().setPalette(false);
+    useCluster.getState().setHello(cluster);
+    const load = vi.fn(() => Promise.resolve(CommandPalette));
+    render(
+      <Router hook={memoryLocation({ path: '/' }).hook}>
+        <CommandPaletteSlot load={load} />
+      </Router>,
+    );
+    expect(load).toHaveBeenCalledTimes(1);
+    await act(async () => { await Promise.resolve(); });
+    act(() => { useUi.getState().setPalette(true); });
+    expect(screen.getByRole('combobox', { name: /Search views/ })).toHaveFocus();
+    act(() => { useUi.getState().setPalette(false); });
+  });
+
+  it('resets modal state on chunk error and retries cleanly on the next open', async () => {
+    useUi.getState().setPalette(false);
+    useCluster.getState().setHello(cluster);
+    let attempt = 0;
+    const load = vi.fn(() => {
+      attempt++;
+      return attempt < 3 ? Promise.reject(new Error('chunk failed')) : Promise.resolve(CommandPalette);
+    });
+    render(
+      <Router hook={memoryLocation({ path: '/' }).hook}>
+        <CommandPaletteSlot load={load} />
+      </Router>,
+    );
+    // Initial mount attempt fails once and does not loop while closed.
+    await waitFor(() => { expect(load).toHaveBeenCalledTimes(1); });
+    expect(useUi.getState().modal).toBe('none');
+
+    // First Ctrl+K retries, fails again, and closes the modal so shortcuts stay unblocked.
+    act(() => { useUi.getState().setPalette(true); });
+    await waitFor(() => { expect(load).toHaveBeenCalledTimes(2); });
+    await waitFor(() => { expect(useUi.getState().modal).toBe('none'); });
+
+    // Second Ctrl+K retries once network recovers and opens the palette.
+    act(() => { useUi.getState().setPalette(true); });
+    expect(await screen.findByRole('combobox', { name: /Search views/ })).toBeInTheDocument();
+    expect(load).toHaveBeenCalledTimes(3);
+    act(() => { useUi.getState().setPalette(false); });
+  });
+
+  it('keeps global shortcuts unblocked while a palette chunk retry is pending, and blocks them once loaded', async () => {
+    const user = userEvent.setup();
+    useUi.getState().setPalette(false);
+    useCluster.getState().setHello(cluster);
+    usePrefs.getState().set({ theme: 'dark', singleKeyShortcuts: true });
+
+    let rejectPendingRetry!: (err: Error) => void;
+    let attempt = 0;
+    const load = vi.fn<() => Promise<ComponentType>>(() => {
+      attempt++;
+      if (attempt === 1) return Promise.reject(new Error('initial preload failed'));
+      if (attempt === 2) {
+        return new Promise<ComponentType>((_resolve, reject) => {
+          rejectPendingRetry = reject;
+        });
+      }
+      return Promise.resolve(CommandPalette);
+    });
+
+    function Harness() {
+      const readyRef = useRef(false);
+      const isReady = useCallback(() => readyRef.current, []);
+      const onReadyChange = useCallback((ready: boolean) => { readyRef.current = ready; }, []);
+      useGlobalShortcuts(isReady);
+      return <CommandPaletteSlot load={load} onReadyChange={onReadyChange} />;
+    }
+
+    const loc = memoryLocation({ path: '/', record: true });
+    render(
+      <Router hook={loc.hook}>
+        <Harness />
+      </Router>,
+    );
+
+    // Wait for initial mount preload to fail.
+    await waitFor(() => { expect(load).toHaveBeenCalledTimes(1); });
+
+    // Press Ctrl+K: sets modal='palette' and kicks off an in-flight retry that has NOT settled yet.
+    await user.keyboard('{Control>}k{/Control}');
+    await waitFor(() => { expect(load).toHaveBeenCalledTimes(2); });
+    expect(useUi.getState().modal).toBe('palette');
+    expect(screen.queryByRole('combobox', { name: /Search views/ })).toBeNull();
+
+    // Immediately pressing 't' and '2' while retry is still pending must NOT be swallowed.
+    await user.keyboard('t');
+    expect(usePrefs.getState().theme).toBe('light');
+    await user.keyboard('2');
+    expect(loc.history.at(-1)).toBe('/node/spark2');
+
+    // Now the pending retry fails and clears modal state.
+    act(() => { rejectPendingRetry(new Error('retry failed')); });
+    await waitFor(() => { expect(useUi.getState().modal).toBe('none'); });
+
+    // Once the chunk recovers and loads, pressing Ctrl+K opens the palette and blocks single-key shortcuts.
+    await user.keyboard('{Control>}k{/Control}');
+    expect(await screen.findByRole('combobox', { name: /Search views/ })).toBeInTheDocument();
+    const themeBefore = usePrefs.getState().theme;
+    // Dispatch directly on window (even before focus moves to the input) to verify modalOpen() blocks 't'.
+    act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 't', bubbles: true })); });
+    expect(usePrefs.getState().theme).toBe(themeBefore);
+
     act(() => { useUi.getState().setPalette(false); });
   });
 });

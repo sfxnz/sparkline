@@ -1532,7 +1532,10 @@ def signalled_while_archiving(signum: int, *, while_cleaning_up: bool = False) -
 )
 def test_sigterm_or_a_closed_terminal_keeps_nothing_like_ctrl_c(signum, code, while_cleaning_up, tmp_path):
     out = tmp_path / "out"
-    run = run_the_command(out, signalled_while_archiving(signum, while_cleaning_up=while_cleaning_up))
+    default_sig = f"import signal\nsignal.signal({int(signum)}, signal.SIG_DFL)\n"
+    run = run_the_command(
+        out, default_sig + signalled_while_archiving(signum, while_cleaning_up=while_cleaning_up)
+    )
     assert run.returncode == code
     assert run.stderr == "sparkline-capture stopped. It keeps no partial recording.\n"
     assert not out.exists()
@@ -1557,7 +1560,8 @@ def test_a_stop_after_the_recording_is_complete_lets_the_command_finish(tmp_path
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGHUP, signal.SIGTERM], ids=lambda s: s.name)
 def test_a_stop_after_the_command_finished_while_python_shuts_down_is_ignored(signum, tmp_path):
     out = tmp_path / "out"
-    run = run_the_command(out, "", after=f"import os\nos.kill(os.getpid(), {int(signum)})\n")
+    default_sig = f"import signal\nsignal.signal({int(signum)}, signal.SIG_DFL)\n"
+    run = run_the_command(out, default_sig, after=f"import os\nos.kill(os.getpid(), {int(signum)})\n")
     assert run.returncode == 0
     assert run.stderr == ""
     assert (out / "recording.tgz").exists()

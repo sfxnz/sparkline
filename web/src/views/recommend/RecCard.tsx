@@ -1,16 +1,17 @@
 // One recommended setting: what it is, what each node says about it (with Apply and Undo where a click can do it),
 // what owners claim for it, whether Sparkline measured it, what could go wrong, the commands by hand and the sources.
 import { Check, CircleCheck, CircleHelp, CircleSlash, Copy, Lightbulb, MessagesSquare, TriangleAlert, type LucideIcon } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
+import { Banner, ProblemBanner } from '../../design/components/Banner';
 import { Button } from '../../design/components/Button';
-import { InlineCode } from '../../design/components/InlineCode';
 import { Panel } from '../../design/components/Panel';
 import '../../design/components/StatusPill.css';
 import { Table, type Column } from '../../design/components/Table';
-import { copyText } from '../../lib/clipboard';
-import type { NodeRecState, Problem, RecGoal, RecMeasurement, RecMetric, RecState, Recommendation } from '../../lib/types';
+import { useCopy } from '../../design/copy';
+import { sentence } from '../../lib/format';
+import type { Problem, RecGoal, RecMeasurement, RecMetric, RecState, Recommendation } from '../../lib/types';
 import { actionFor, byHandNote, survivesReboot, takesEffect, type NodeRow, type Standing, type Verb } from './model';
-import type { RowStatus } from './useRecommendations';
+import { rowKey, type RowStatus } from './useRecommendations';
 
 /** Where the evidence files (docs/recommendations/<id>.md) can be read. */
 const EVIDENCE_BASE = 'https://github.com/sfxnz/sparkline/blob/main/';
@@ -61,19 +62,26 @@ function standingLook(standing: Standing, rows: readonly NodeRow[]): Look {
   return unknown ? { ...STATE.unknown, label: 'Not known on every node' } : { ...STATE['not-applicable'], label: 'Nothing to apply' };
 }
 
-function ProblemLines({ problem, alert }: { problem: Problem; alert?: boolean }) {
-  return (
-    <div className="rec-problem" role={alert ? 'alert' : undefined}>
-      <p className="rec-problem__message">{problem.message}</p>
-      {problem.cause ? <p><InlineCode text={problem.cause} /></p> : null}
-      {problem.fix ? <p><InlineCode text={problem.fix} /></p> : null}
-    </div>
-  );
+function PassiveProblem({ problem }: { problem: Problem }) {
+  const text = [problem.cause, problem.fix].filter(Boolean).map(sentence).join(' ');
+  return <Banner tone="warn" title={problem.message} text={text} />;
 }
 
-type Ask = (node: string, item: NodeRecState, verb: Verb) => void;
+export type AskHandler = (recId: string, node: string, verb: Verb) => void;
 
-function NodeItem({ rec, row, status, onAsk }: { rec: Recommendation; row: NodeRow; status: RowStatus | null; onAsk: Ask }) {
+function NodeItem({
+  rec,
+  row,
+  status,
+  onAsk,
+  onDismissError,
+}: {
+  rec: Recommendation;
+  row: NodeRow;
+  status: RowStatus | null;
+  onAsk: AskHandler;
+  onDismissError: (node: string, recId: string) => void;
+}) {
   const item = row.item;
   const pending = status && 'pending' in status ? status.pending : null;
   const verb = pending ?? actionFor(rec, row);
@@ -99,16 +107,21 @@ function NodeItem({ rec, row, status, onAsk }: { rec: Recommendation; row: NodeR
             ) : null}
             {noHelper ? (
               <>
-                <ProblemLines problem={noHelper} />
+                <PassiveProblem problem={noHelper} />
                 <p className="rec-node__note">The commands are under “{BY_HAND}” below.</p>
               </>
             ) : null}
             {!rec.one_click && item.state === 'not-applied' ? <p className="rec-node__note">Not a one-click setting: follow the steps under “{BY_HAND}” below.</p> : null}
           </>
         ) : (
-          <ProblemLines problem={row.problem} />
+          <PassiveProblem problem={row.problem} />
         )}
-        {status && 'problem' in status ? <ProblemLines problem={status.problem} alert /> : null}
+        {status && 'problem' in status ? (
+          <ProblemBanner
+            problem={status.problem}
+            action={<Button size="sm" variant="ghost" onClick={() => { onDismissError(row.node, rec.id); }}>Dismiss</Button>}
+          />
+        ) : null}
       </div>
       {item && verb ? (
         // aria-disabled, not disabled: the button keeps the focus that the closing dialog hands back to it.
@@ -118,7 +131,7 @@ function NodeItem({ rec, row, status, onAsk }: { rec: Recommendation; row: NodeR
           variant={verb === 'apply' ? 'primary' : 'secondary'}
           aria-disabled={pending ? true : undefined}
           aria-label={`${text} ${rec.title} on ${row.node}`}
-          onClick={() => { if (!pending) onAsk(row.node, item, verb); }}
+          onClick={() => { if (!pending) onAsk(rec.id, row.node, verb); }}
         >
           {text}
         </Button>
@@ -164,24 +177,15 @@ function Evidence({ title, measurement: m }: { title: string; measurement: RecMe
 
 function Commands({ label, name, commands }: { label: string; name: string; commands: readonly string[] }) {
   const text = commands.join('\n');
-  const [copied, setCopied] = useState<boolean | null>(null);
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  useEffect(() => () => { clearTimeout(timer.current); }, []);
-  const copy = () => {
-    void copyText(text).then((ok) => {
-      setCopied(ok);
-      clearTimeout(timer.current);
-      timer.current = setTimeout(() => { setCopied(null); }, 2000);
-    });
-  };
+  const { copied, copy } = useCopy();
   return (
     <div className="rec-cmd">
       <div className="rec-cmd__head">
         <p className="rec-h">{label}</p>
-        <Button size="sm" variant="ghost" icon={copied ? <Check /> : <Copy />} aria-label={`Copy ${name}`} onClick={copy}>
-          {copied === null ? 'Copy' : copied ? 'Copied' : 'Not copied'}
+        <Button size="sm" variant="ghost" icon={copied?.ok ? <Check /> : <Copy />} aria-label={`Copy ${name}`} onClick={() => { copy('cmd', text); }}>
+          {copied === null ? 'Copy' : copied.ok ? 'Copied' : 'Not copied'}
         </Button>
-        <span className="visually-hidden" role="status">{copied === null ? '' : copied ? 'Copied' : 'The browser blocked the clipboard'}</span>
+        <span className="visually-hidden" role="status">{copied === null ? '' : copied.ok ? 'Copied' : 'The browser blocked the clipboard'}</span>
       </div>
       <pre className="rec-cmd__pre"><code>{text}</code></pre>
     </div>
@@ -192,14 +196,18 @@ interface Props {
   rec: Recommendation;
   rows: readonly NodeRow[];
   standing: Standing;
-  /** What a click is doing on a node's row, by node. */
-  statusOf: (node: string) => RowStatus | null;
-  onAsk: Ask;
+  /** Row status map keyed by `rowKey(node, rec.id)`. */
+  statuses: Readonly<Record<string, RowStatus | null>>;
+  onAsk: AskHandler;
+  onDismissError: (node: string, recId: string) => void;
 }
 
-export function RecCard({ rec, rows, standing, statusOf, onAsk }: Props) {
+export function RecCard({ rec, rows, standing, statuses, onAsk, onDismissError }: Props) {
   // Open from the start where typing the commands is the only way: not one-click, or a node without the helper.
   const byHandFirst = !rec.one_click || rows.some((r) => r.item && r.item.state === 'not-applied' && r.helper);
+  // Once the user explicitly toggles <details>, respect their choice across 15s polls.
+  const [manualOpen, setManualOpen] = useState<boolean | null>(null);
+  const detailsOpen = manualOpen ?? byHandFirst;
   const note = byHandNote(rec);
   return (
     <Panel className="rec-card" title={rec.title} subtitle={GOAL[rec.goal]} actions={<Pill {...standingLook(standing, rows)} />}>
@@ -208,7 +216,16 @@ export function RecCard({ rec, rows, standing, statusOf, onAsk }: Props) {
 
         {rows.length ? (
           <ul className="rec-nodes" aria-label={`${rec.title}: your nodes`}>
-            {rows.map((row) => <NodeItem key={row.node} rec={rec} row={row} status={statusOf(row.node)} onAsk={onAsk} />)}
+            {rows.map((row) => (
+              <NodeItem
+                key={row.node}
+                rec={rec}
+                row={row}
+                status={statuses[rowKey(row.node, rec.id)] ?? null}
+                onAsk={onAsk}
+                onDismissError={onDismissError}
+              />
+            ))}
           </ul>
         ) : (
           <p className="rec-node__note">No nodes are configured yet.</p>
@@ -245,7 +262,14 @@ export function RecCard({ rec, rows, standing, statusOf, onAsk }: Props) {
           </ul>
         </div>
 
-        <details className="rec-manual" open={byHandFirst}>
+        <details
+          className="rec-manual"
+          open={detailsOpen}
+          onToggle={(e) => {
+            const next = e.currentTarget.open;
+            if (next !== detailsOpen) setManualOpen(next);
+          }}
+        >
           <summary>{BY_HAND}</summary>
           {note ? <p className="rec-manual__note">{note}</p> : null}
           <Commands label="To apply" name={`the commands to apply ${rec.title}`} commands={rec.apply} />

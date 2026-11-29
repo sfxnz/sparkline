@@ -37,28 +37,44 @@ export function useFullscreen() {
   return { on, toggle, supported };
 }
 
-/** Keep a wall display awake (Screen Wake Lock) while this view is visible; silently does nothing if unsupported. */
+/** Keep a wall display awake (Screen Wake Lock) while this view is visible; safely handles rapid visibility toggles. */
 export function useWakeLock(): void {
   useEffect(() => {
     if (!('wakeLock' in navigator)) return;
     let lock: WakeLockSentinel | null = null;
     let disposed = false;
-    const acquire = () => {
-      if (document.visibilityState !== 'visible') return;
+    let reqId = 0;
+    const releaseCurrent = () => {
+      const cur = lock;
+      lock = null;
+      if (cur) void cur.release().catch(() => undefined);
+    };
+    const sync = () => {
+      if (document.visibilityState !== 'visible') {
+        reqId++;
+        releaseCurrent();
+        return;
+      }
+      const id = ++reqId;
       navigator.wakeLock
         .request('screen')
         .then((l) => {
-          if (disposed) void l.release().catch(() => undefined);
-          else lock = l;
+          if (disposed || id !== reqId || document.visibilityState !== 'visible') {
+            void l.release().catch(() => undefined);
+            return;
+          }
+          releaseCurrent();
+          lock = l;
         })
         .catch(() => undefined);
     };
-    acquire();
-    document.addEventListener('visibilitychange', acquire);
+    sync();
+    document.addEventListener('visibilitychange', sync);
     return () => {
       disposed = true;
-      document.removeEventListener('visibilitychange', acquire);
-      void lock?.release().catch(() => undefined);
+      reqId++;
+      document.removeEventListener('visibilitychange', sync);
+      releaseCurrent();
     };
   }, []);
 }

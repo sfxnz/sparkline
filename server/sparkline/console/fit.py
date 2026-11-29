@@ -769,12 +769,43 @@ class _Json(NamedTuple):
 
 
 async def _get_hf_json(
-    client: httpx.AsyncClient, path: str, by_status: dict[int, Refusal], what: str = "The answer"
+    client: httpx.AsyncClient | httpx.AsyncBaseTransport,
+    path: str,
+    by_status: dict[int, Refusal],
+    what: str = "The answer",
 ) -> _Json | Refusal:
     """One file of a repo as decoded JSON, or why not. ``what`` names the file in a problem about its size."""
     url = httpx.URL(HF_ORIGIN + path)
+    timeout = {"connect": 5.0, "read": 15.0, "write": 15.0, "pool": 15.0}
     try:
         for _ in range(MAX_REDIRECTS + 1):
+            if isinstance(client, httpx.AsyncBaseTransport):
+                req = httpx.Request("GET", url, extensions={"timeout": timeout})
+                r = await client.handle_async_request(req)
+                try:
+                    if r.has_redirect_location:
+                        url = url.join(r.headers["location"])
+                        if f"{url.scheme}://{url.netloc.decode()}" != HF_ORIGIN:
+                            return Reason.OFF_HOST.of(origin=HF_ORIGIN, host=url.host)
+                        if url.userinfo:
+                            return Reason.USER_NAME.of(origin=HF_ORIGIN)
+                        continue
+                    if r.status_code == 429:
+                        return Reason.RATE_LIMITED.of(url=HF_ORIGIN + path)
+                    if r.status_code != 200:
+                        return by_status.get(r.status_code) or Reason.HTTP_STATUS.of(
+                            status=r.status_code, url=HF_ORIGIN + path
+                        )
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in r.aiter_bytes():
+                        chunks.append(chunk)
+                        total += len(chunk)
+                        if total > MAX_RESPONSE_BYTES:
+                            return Reason.TOO_LARGE.of(what=what, cap=_CAP, url=HF_ORIGIN + path)
+                    return _Json(json.loads(b"".join(chunks)))
+                finally:
+                    await r.aclose()
             # The lookup signs in to nothing, so it keeps no cookie from an earlier answer or an earlier
             # lookup. httpx stores every Set-Cookie on the client and would send them back.
             client.cookies.clear()
@@ -794,15 +825,17 @@ async def _get_hf_json(
                     return by_status.get(r.status_code) or Reason.HTTP_STATUS.of(
                         status=r.status_code, url=HF_ORIGIN + path
                     )
-                body = b""
+                chunks = []
+                total = 0
                 async for chunk in r.aiter_bytes():
-                    body += chunk
-                    if len(body) > MAX_RESPONSE_BYTES:
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total > MAX_RESPONSE_BYTES:
                         return Reason.TOO_LARGE.of(what=what, cap=_CAP, url=HF_ORIGIN + path)
-                return _Json(json.loads(body))
+                return _Json(json.loads(b"".join(chunks)))
     except httpx.TimeoutException as e:
         return Reason.TIMED_OUT.of(error=type(e).__name__, url=HF_ORIGIN + path)
-    except httpx.HTTPError as e:
+    except (httpx.HTTPError, httpx.InvalidURL) as e:
         return Reason.UNREACHABLE.of(error=f"{type(e).__name__}: {e}".removesuffix(": "))
     # json.loads raises RecursionError, not ValueError, for an answer nested too deep to decode.
     except (ValueError, RecursionError):
@@ -935,7 +968,7 @@ def second_model(repo: RepoId, sizes: dict[str, int], config: dict[str, object] 
 
 
 async def weights_of(
-    client: httpx.AsyncClient,
+    client: httpx.AsyncClient | httpx.AsyncBaseTransport,
     repo: RepoId,
     sizes: dict[str, int],
     config: dict[str, object] | Refusal,
@@ -971,7 +1004,9 @@ async def weights_of(
     return weights if isinstance(weights, Refusal) else _Weights(weights, upper_bound)
 
 
-async def fetch_facts(client: httpx.AsyncClient, repo: RepoId) -> ModelFacts | LookupFailure:
+async def fetch_facts(
+    client: httpx.AsyncClient | httpx.AsyncBaseTransport, repo: RepoId
+) -> ModelFacts | LookupFailure:
     """Read the size of a public repo's weights and its shape, or say why not and what was still read.
 
     Three outcomes, and this function is the one place that decides between them: the size with the

@@ -1,19 +1,27 @@
+import { Button } from '../../design/components/Button';
+import { NumberField } from '../../design/components/NumberField';
 import { Panel } from '../../design/components/Panel';
+import { ProblemBanner } from '../../design/components/ProblemBanner';
 import type { ConsoleSettings } from '../../lib/types';
-import { ProblemBanner } from '../alerts/parts/Banner';
-import { NumberField } from '../alerts/parts/NumberField';
-import { costExample } from './model';
+import { costExample, type SettingsKey } from './model';
 import { SectionActions, SettingRow } from './parts';
-import { useSectionForm } from './useServerSettings';
+import { useSectionForm, type SaveSection } from './useServerSettings';
+
+const ENERGY_FIELDS: readonly SettingsKey[] = ['energy_rate_per_kwh', 'currency'];
+const FRESHNESS_FIELDS: readonly SettingsKey[] = ['stale_after_s', 'offline_after_s'];
+const BENCH_FIELDS: readonly SettingsKey[] = ['regression_pct'];
 
 interface Props {
   current: ConsoleSettings;
-  save: (s: ConsoleSettings) => Promise<ConsoleSettings>;
+  saveFields: SaveSection;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
-export function EnergySection({ current, save }: Props) {
-  const f = useSectionForm(current, ['energy_rate_per_kwh', 'currency'], save);
+export function EnergySection({ current, saveFields, onDirtyChange }: Props) {
+  const f = useSectionForm(current, ENERGY_FIELDS, saveFields, onDirtyChange);
   const example = costExample(f.draft.energy_rate_per_kwh, f.draft.currency);
+  const unit = `${f.draft.currency.trim() || '£'}/kWh`;
+  const rateWidth = `min(100%, calc(${Math.max(5, unit.length)}ch + 6.5rem))`;
   return (
     <Panel
       title="Energy"
@@ -21,12 +29,17 @@ export function EnergySection({ current, save }: Props) {
       actions={<SectionActions dirty={f.dirty} invalid={f.invalid} status={f.status} onSave={() => { void f.submit(); }} onRevert={f.revert} />}
     >
       <div className="set-rows">
-        {f.status.kind === 'error' ? <ProblemBanner problem={f.status.problem} /> : null}
+        {f.status.kind === 'error' ? (
+          <ProblemBanner
+            problem={f.status.problem}
+            action={<Button size="sm" variant="ghost" onClick={f.dismissError}>Dismiss</Button>}
+          />
+        ) : null}
         <SettingRow id="set-rate" htmlFor="set-rate-input" title="Electricity price" description={example ?? 'Price you pay per kilowatt-hour.'}>
-          <NumberField id="set-rate-input" describedBy="set-rate-desc" value={f.draft.energy_rate_per_kwh} onChange={(v) => { f.set('energy_rate_per_kwh', v); }} unit={`${f.draft.currency.trim() || '£'}/kWh`} error={f.errors.energy_rate_per_kwh} width="10rem" />
+          <NumberField id="set-rate-input" describedBy="set-rate-desc" value={f.draft.energy_rate_per_kwh} onChange={(v) => { f.set('energy_rate_per_kwh', v); }} unit={unit} error={f.errors.energy_rate_per_kwh} width={rateWidth} />
         </SettingRow>
         <SettingRow id="set-cur" htmlFor="set-cur-input" title="Currency" description="Symbol or code shown before costs, for example £, $, € or CHF.">
-          <span className="ops-numfield">
+          <span className="ds-numfield">
             <input
               id="set-cur-input"
               className="input set-text"
@@ -38,7 +51,7 @@ export function EnergySection({ current, save }: Props) {
               aria-invalid={f.errors.currency ? true : undefined}
               onChange={(e) => { f.set('currency', e.target.value); }}
             />
-            {f.errors.currency ? <span id="set-cur-err" className="ops-error">{f.errors.currency}</span> : null}
+            {f.errors.currency ? <span id="set-cur-err" className="ds-error">{f.errors.currency}</span> : null}
           </span>
         </SettingRow>
       </div>
@@ -46,8 +59,8 @@ export function EnergySection({ current, save }: Props) {
   );
 }
 
-export function FreshnessSection({ current, save }: Props) {
-  const f = useSectionForm(current, ['stale_after_s', 'offline_after_s'], save);
+export function FreshnessSection({ current, saveFields, onDirtyChange }: Props) {
+  const f = useSectionForm(current, FRESHNESS_FIELDS, saveFields, onDirtyChange);
   return (
     <Panel
       title="Data freshness"
@@ -55,7 +68,12 @@ export function FreshnessSection({ current, save }: Props) {
       actions={<SectionActions dirty={f.dirty} invalid={f.invalid} status={f.status} onSave={() => { void f.submit(); }} onRevert={f.revert} />}
     >
       <div className="set-rows">
-        {f.status.kind === 'error' ? <ProblemBanner problem={f.status.problem} /> : null}
+        {f.status.kind === 'error' ? (
+          <ProblemBanner
+            problem={f.status.problem}
+            action={<Button size="sm" variant="ghost" onClick={f.dismissError}>Dismiss</Button>}
+          />
+        ) : null}
         <SettingRow id="set-stale" htmlFor="set-stale-input" title="Mark “Not reporting” after" description="No sample for this long: the node shows Not reporting and its values dim with “updated N s ago”.">
           <NumberField id="set-stale-input" describedBy="set-stale-desc" value={f.draft.stale_after_s} onChange={(v) => { f.set('stale_after_s', v); }} unit="s" error={f.errors.stale_after_s} />
         </SettingRow>
@@ -67,8 +85,8 @@ export function FreshnessSection({ current, save }: Props) {
   );
 }
 
-export function BenchSection({ current, save }: Props) {
-  const f = useSectionForm(current, ['regression_pct'], save);
+export function BenchSection({ current, saveFields, onDirtyChange }: Props) {
+  const f = useSectionForm(current, BENCH_FIELDS, saveFields, onDirtyChange);
   return (
     <Panel
       title="Benchmarks"
@@ -76,7 +94,12 @@ export function BenchSection({ current, save }: Props) {
       actions={<SectionActions dirty={f.dirty} invalid={f.invalid} status={f.status} onSave={() => { void f.submit(); }} onRevert={f.revert} />}
     >
       <div className="set-rows">
-        {f.status.kind === 'error' ? <ProblemBanner problem={f.status.problem} /> : null}
+        {f.status.kind === 'error' ? (
+          <ProblemBanner
+            problem={f.status.problem}
+            action={<Button size="sm" variant="ghost" onClick={f.dismissError}>Dismiss</Button>}
+          />
+        ) : null}
         <SettingRow id="set-reg" htmlFor="set-reg-input" title="Regression threshold" description="Flag a result as a regression when it is worse than its baseline by more than this.">
           <NumberField id="set-reg-input" describedBy="set-reg-desc" value={f.draft.regression_pct} onChange={(v) => { f.set('regression_pct', v); }} unit="%" error={f.errors.regression_pct} />
         </SettingRow>

@@ -6,6 +6,7 @@ POST /api/v1/update."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import os
 import re
@@ -35,6 +36,8 @@ TUNE_PATH_UNIT = UNIT_DIR / "sparkline-tune.path"
 SERVING_DROPIN = UNIT_DIR / "sparkline-agent.service.d/20-serving.conf"
 CONSOLE_CONFIG = Path("etc/sparkline/console.toml")
 NODE_TIMEOUT_S = 600.0  # a node downloads the release and rebuilds its venv, then restarts its agent
+INSTALL_TIMEOUT_S = 600.0  # guard against an installer hanging on apt/uv/systemctl
+DOWNLOAD_MAX_BYTES = 256 * 2**20  # 256 MiB cap on release tarballs and checksum files
 POLL_S = 2.0
 
 Mode = Literal["console", "agent"]
@@ -268,14 +271,32 @@ def plan(
     return steps
 
 
-def download(client: httpx.Client, url: str, dest: Path) -> None:
+def download(
+    client: httpx.Client,
+    url: str,
+    dest: Path,
+    *,
+    api: str = RELEASES_API,
+    max_bytes: int = DOWNLOAD_MAX_BYTES,
+) -> None:
     try:
         with client.stream("GET", url) as r:
+            for hop in (*r.history, r):
+                if not trusted_asset(str(hop.url), api):
+                    raise UpdateError(f"download redirected to untrusted URL {hop.url}: nothing was changed")
             r.raise_for_status()
+            written = 0
             with dest.open("wb") as f:
                 for chunk in r.iter_bytes():
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise UpdateError(f"{url} exceeded {max_bytes // 2**20} MiB: nothing was changed")
                     f.write(chunk)
+    except UpdateError:
+        dest.unlink(missing_ok=True)
+        raise
     except httpx.HTTPError as e:
+        dest.unlink(missing_ok=True)
         raise UpdateError(f"cannot download {url}: {e}") from None
 
 
@@ -311,7 +332,17 @@ def extract(tarball: Path, dest: Path, release: Release) -> Path:
 def run_installers(tree: Path, steps: list[list[str]]) -> None:
     for i, args in enumerate(steps):
         print(f"\n==> sparkline update: install.sh {' '.join(args)}", flush=True)
-        code = subprocess.run(["bash", str(tree / "deploy/install.sh"), *args]).returncode
+        try:
+            code = subprocess.run(
+                ["bash", str(tree / "deploy/install.sh"), *args], timeout=INSTALL_TIMEOUT_S
+            ).returncode
+        except subprocess.TimeoutExpired:
+            done = ", ".join(s[0] for s in steps[:i]) or "nothing"
+            left = ", ".join(s[0] for s in steps[i + 1 :]) or "nothing"
+            raise UpdateError(
+                f"install.sh {args[0]} timed out after {INSTALL_TIMEOUT_S:.0f} s. Updated: {done}. "
+                f"Not attempted: {left}. Fix the cause and run: sudo sparkline update --reinstall"
+            ) from None
         if code:
             done = ", ".join(s[0] for s in steps[:i]) or "nothing"
             left = ", ".join(s[0] for s in steps[i + 1 :]) or "nothing"
@@ -377,11 +408,17 @@ def update_node(
     except httpx.TransportError as e:
         return NodeResult(node, Outcome.UNREACHABLE, f"{node.url}: {e}")
     if r.status_code == 409:
-        return NodeResult(
-            node,
-            Outcome.BUSY,
-            f"{show(before)}: a benchmark is running. Run sudo sparkline update when it ends",
-        )
+        detail = f"{show(before)}: a benchmark is running. Run sudo sparkline update when it ends"
+        try:
+            prob = r.json().get("problem")
+            if isinstance(prob, dict) and isinstance(prob.get("message"), str):
+                cause = prob.get("cause") if isinstance(prob.get("cause"), str) else ""
+                fix = prob.get("fix") if isinstance(prob.get("fix"), str) else ""
+                parts = [p for p in (prob["message"], cause, fix) if p]
+                detail = f"{show(before)}: {'. '.join(parts)}"
+        except (ValueError, AttributeError):
+            pass
+        return NodeResult(node, Outcome.BUSY, detail)
     if r.status_code == 404:  # an agent older than POST /api/v1/update
         return NodeResult(node, Outcome.NEEDS_MANUAL_UPDATE, manual_update(node, before))
     if r.status_code == 501:
@@ -569,7 +606,7 @@ def update(
                 )
             confirm(f"Update the {', then '.join(parts)} to {show(release.version)} and restart them?")
     if steps:
-        update_this_host(args, release, steps, client)
+        update_this_host(args, release, steps, client, api=api)
     ids = ", ".join(n.id for n in asking)
     if args.dry_run:
         if asking:
@@ -603,14 +640,19 @@ def update(
 
 
 def update_this_host(
-    args: argparse.Namespace, release: Release, steps: list[list[str]], client: httpx.Client
+    args: argparse.Namespace,
+    release: Release,
+    steps: list[list[str]],
+    client: httpx.Client,
+    *,
+    api: str = RELEASES_API,
 ) -> None:
     with tempfile.TemporaryDirectory(prefix="sparkline-update-") as tmp:
         tarball = Path(tmp) / release.tarball
         print(f"Downloading {release.tarball}", flush=True)
-        download(client, release.tarball_url, tarball)
+        download(client, release.tarball_url, tarball, api=api)
         sums = Path(tmp) / "SHA256SUMS"
-        download(client, release.sums_url, sums)
+        download(client, release.sums_url, sums, api=api)
         verify(tarball, sums.read_text())
         print(f"Checksum OK: {release.tarball} matches SHA256SUMS", flush=True)
         tree = extract(tarball, Path(tmp) / "tree", release)
@@ -663,10 +705,13 @@ def main(
     root = Path(env.get("SPARKLINE_UPDATE_ROOT") or "/")
     api = (env.get("SPARKLINE_RELEASES_API") or RELEASES_API).rstrip("/")
     try:
-        with (
-            client or httpx.Client(follow_redirects=True, timeout=30) as c,
-            agents or httpx.Client(timeout=10) as a,
-        ):
+        with contextlib.ExitStack() as stack:
+            c = (
+                client
+                if client is not None
+                else stack.enter_context(httpx.Client(follow_redirects=True, timeout=30))
+            )
+            a = agents if agents is not None else stack.enter_context(httpx.Client(timeout=10))
             return update(args, argv, root, api, env, c, a)
     except UpdateError as e:
         sys.stdout.flush()

@@ -10,9 +10,9 @@ import { memoryLayout } from '../../lib/memoryLayout';
 import type { Sample } from '../../lib/types';
 import { useCluster } from '../../store/cluster';
 import { useLatest } from '../../store/live';
-import { useRerenderOnBufferWrite, useFreshness } from './parts/hooks';
+import { useRerenderOnBufferWrite } from './parts/hooks';
 import { BYTE_INCRS } from '../../charts/theme';
-import { lastKnownValue } from '../shared/live';
+import { lastKnownValue, useNodeFreshness } from '../shared/live';
 import { LiveStat } from './parts/LiveStat';
 import { memoryPressure } from './parts/memory';
 import { MemoryHero } from './parts/MemoryHero';
@@ -86,7 +86,7 @@ const selectPsi = (s: Sample | null) => (s ? `${s.mem.psi_some ?? 'x'}|${s.mem.p
 function PressureNow({ nodeId }: { nodeId: string }) {
   const info = useCluster((s) => s.nodes[nodeId]?.info);
   const live = useLatest(nodeId, selectPsi);
-  const { waiting, stale } = useFreshness(nodeId);
+  const { waiting, stale } = useNodeFreshness(nodeId);
   useRerenderOnBufferWrite(nodeId, live === null && stale);
   const key = live ?? (stale ? `${lastKnownValue(nodeId, 'mem.psi_some') ?? 'x'}|${lastKnownValue(nodeId, 'mem.psi_full') ?? 'x'}` : null);
   if (key === null) {

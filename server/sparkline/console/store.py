@@ -22,13 +22,19 @@ log = logging.getLogger("sparkline.console.store")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (id_hash TEXT PRIMARY KEY, created REAL NOT NULL, expires REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, node_id TEXT, severity TEXT NOT NULL,
   kind TEXT NOT NULL, rule_id TEXT, title TEXT NOT NULL, detail TEXT NOT NULL, metric TEXT, value REAL,
   resolved_ts REAL, acked INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
+CREATE INDEX IF NOT EXISTS events_open_alerts ON events(kind, resolved_ts);
+CREATE INDEX IF NOT EXISTS events_node_ts ON events(node_id, ts);
+CREATE INDEX IF NOT EXISTS events_severity_ts ON events(severity, ts);
 """
+
+_UPDATABLE_EVENT_COLS = frozenset({"resolved_ts", "acked"})
 
 _EVENT_COLS = (
     "id",
@@ -53,6 +59,7 @@ def _hash(session_id: str) -> str:
 class Store:
     def __init__(self, path: Path | str):
         self.db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
+        self.db.execute("PRAGMA busy_timeout=5000")
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")  # durable with WAL; FULL fsyncs every event on the loop
         self.db.executescript(_SCHEMA)
@@ -115,10 +122,10 @@ class Store:
         return aside
 
     def kv_set(self, key: str, value: Any) -> None:
-        self.db.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (key, json.dumps(value)))
+        self.db.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (key, json.dumps(value, allow_nan=False)))
 
     def kv_set_atomically(self, rows: dict[str, Any]) -> None:
-        values = [(key, json.dumps(value)) for key, value in rows.items()]
+        values = [(key, json.dumps(value, allow_nan=False)) for key, value in rows.items()]
         self.db.execute("BEGIN")
         try:
             self.db.executemany("INSERT OR REPLACE INTO kv VALUES (?,?)", values)
@@ -144,6 +151,11 @@ class Store:
         return Event(**dict(zip(_EVENT_COLS, row, strict=True))) if row else None
 
     def update_event(self, event_id: int, **fields: Any) -> Event | None:
+        if not fields:
+            return self.get_event(event_id)
+        unknown = set(fields) - _UPDATABLE_EVENT_COLS
+        if unknown:
+            raise ValueError(f"cannot update event columns: {', '.join(sorted(unknown))}")
         sets = ",".join(f"{k}=?" for k in fields)
         self.db.execute(f"UPDATE events SET {sets} WHERE id=?", [*fields.values(), event_id])
         return self.get_event(event_id)

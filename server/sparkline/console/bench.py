@@ -20,7 +20,7 @@ import time
 from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import httpx
 from pydantic import ValidationError
@@ -42,8 +42,15 @@ from ..common.schema import (
 from .bench_store import BenchStore
 from .cluster import Cluster
 from .nodes import AuthRejected, classify
+from .workload import ClusterWorkload
 
 log = logging.getLogger("sparkline.console.bench")
+
+RunLifecycle = Literal["dispatching", "waiting_ready", "running", "cancelling", "finalized"]
+NodeTrack = Literal["unstarted", "start_in_flight", "live", "cancel_pending", "terminal"]
+_STATUS_RANK = {"queued": 0, "running": 1, "succeeded": 2, "failed": 2, "cancelled": 2}
+CANCEL_RETRY_BASE_S = 0.5
+CANCEL_RETRY_CAP_S = 30.0
 
 REGISTRY = [
     "gpu-matmul",
@@ -407,7 +414,7 @@ class AgentBackend:
         pass
 
     async def open(self) -> None:
-        self.http = httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0))
+        self.http = httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0), trust_env=False)
 
     async def close(self) -> None:
         if self.http:
@@ -514,28 +521,52 @@ def _own[T](per_node: dict[str, T], node: str) -> T | None:
 class _Active:
     run: BenchRun
     name: str
+    lifecycle: RunLifecycle = "dispatching"
     requests: dict[str, BenchStartRequest] = field(default_factory=dict)
+    node_track: dict[str, NodeTrack] = field(default_factory=dict)
+    ever_dispatched: set[str] = field(default_factory=set)
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
-    cancel_ts: float | None = None  # cancellation sent (user cancel or failure cascade)
+    cancel_ts: float | None = None  # monotonic timestamp when cancellation started
     user_cancel: bool = False
+    force_fail: bool = False  # run must finalize as "failed" even when nodes confirm cancel
     notes: list[str] = field(default_factory=list)
     tele_last: dict[str, float] = field(default_factory=dict)
     tele_prev: dict[str, dict[str, float]] = field(default_factory=dict)
-    last_broadcast: float = 0.0
+    last_broadcast: float = 0.0  # monotonic
     flush: asyncio.TimerHandle | None = None
-    last_persist: float = 0.0
+    last_persist: float = 0.0  # monotonic
+
+    def __post_init__(self) -> None:
+        for n in self.run.nodes:
+            if n not in self.node_track:
+                st = self.run.node_states.get(n)
+                if st is None:
+                    self.node_track[n] = "unstarted"
+                elif st.status in TERMINAL:
+                    self.node_track[n] = "terminal"
+                    self.ever_dispatched.add(n)
+                else:
+                    self.node_track[n] = "live"
+                    self.ever_dispatched.add(n)
 
 
 class BenchManager:
-    def __init__(self, cluster: Cluster, store: BenchStore, backend: BenchBackend):
+    def __init__(
+        self,
+        cluster: Cluster,
+        store: BenchStore,
+        backend: BenchBackend,
+        workload: ClusterWorkload | None = None,
+    ):
         self.cluster = cluster
         self.store = store
         self.backend = backend
+        self.workload = workload or ClusterWorkload()
         self.active: dict[str, _Active] = {}
-        self._recovering: set[str] = set()  # nodes of runs being recovered after a restart
         self._catalog: dict[str, tuple[float, float | None, list[BenchSpec]]] = {}
         self._tasks: set[asyncio.Task] = set()
+        self._pending_cancels: dict[tuple[str, str], asyncio.Task[None]] = {}
         backend.bind(self.on_node_state)
         for src in cluster.sources.values():
             src.on_bench = self.on_node_state
@@ -544,11 +575,19 @@ class BenchManager:
     async def start(self) -> None:
         await self.backend.open()
         for run in self.store.unfinished():
-            self._recovering.update(run.nodes)
+            self.workload.begin_bench_recovery(run.nodes)
             self._spawn(self._recover(run))
 
     async def stop(self) -> None:
-        tasks = [*self._tasks, *(a.task for a in self.active.values() if a.task)]
+        for a in self.active.values():
+            if a.flush is not None:
+                a.flush.cancel()
+                a.flush = None
+        tasks = [
+            *self._tasks,
+            *self._pending_cancels.values(),
+            *(a.task for a in self.active.values() if a.task),
+        ]
         for t in tasks:
             t.cancel()
         for t in tasks:
@@ -584,13 +623,14 @@ class BenchManager:
                 cause=f"{e.message}: {e.cause}" if e else "The console has no connection to its agent",
                 fix=e.fix if e else "Wait for the console to connect, or press Retry on the node",
             )
-        if cached and time.time() - cached[0] < CATALOG_TTL_S and cached[1] == src.connected_at:
+        now_mono = time.monotonic()
+        if cached and now_mono - cached[0] < CATALOG_TTL_S and cached[1] == src.connected_at:
             return specs, None
         try:
             fresh = await self.backend.catalog(node)
         except BenchError as e:
             return specs, e.problem
-        self._catalog[node] = (time.time(), src.connected_at, fresh)
+        self._catalog[node] = (time.monotonic(), src.connected_at, fresh)
         return fresh, None
 
     async def catalog(self) -> list[BenchSpec]:
@@ -690,13 +730,15 @@ class BenchManager:
             if (p := spec.availability.get(n)) is not None:
                 raise BenchError(400, p)
         for n in nodes:
+            if (busy := self.workload.bench_conflict(n)) is not None:
+                raise BenchError(409, busy)
             other = self._busy(n)
-            if other is not None or n in self._recovering:
+            if other is not None:
                 raise BenchError(
                     409,
                     Problem(
                         message=f"A benchmark is already running on {n}",
-                        cause=f"Run {other.id} ({other.bench_id})" if other else "A run is being recovered",
+                        cause=f"Run {other.id} ({other.bench_id})",
                         fix="Wait for it to finish, or cancel it",
                     ),
                 )
@@ -724,17 +766,31 @@ class BenchManager:
             metadata={"bench_name": spec.name},
             gpu_index={n: o.index for n, o in gpus.items()},
         )
-        act = _Active(run=run, name=spec.name, last_broadcast=now)  # nothing goes out while dispatching
+        act = _Active(
+            run=run,
+            name=spec.name,
+            lifecycle="dispatching",
+            last_broadcast=time.monotonic(),
+            last_persist=time.monotonic(),
+        )  # nothing goes out while dispatching
         self.active[run.id] = act  # reserves the nodes while dispatching
+        self.workload.reserve_bench(run.id, spec.id, nodes)
         try:
             await self._dispatch(act)
         except BaseException:
-            self.active.pop(run.id, None)
+            if run.id in self.active:
+                self.active.pop(run.id, None)
+                self.workload.release_bench(run.id, nodes)
+                if act.flush is not None:
+                    act.flush.cancel()
+                    act.flush = None
             raise
         if run.id not in self.active:  # finished while dispatching
             return run
         run.status = "running"
         run.started_ts = time.time()
+        if act.lifecycle == "dispatching":
+            act.lifecycle = "waiting_ready" if run.bench_id == "rdma-bw-lat" else "running"
         self._persist(act)
         self._event(run, f"Benchmark started: {spec.name} on {', '.join(nodes)}", self._params_text(run))
         self._changed(act)
@@ -797,27 +853,65 @@ class BenchManager:
         out = await asyncio.gather(*(self._start_node(act, n) for n in run.nodes), return_exceptions=True)
         errors = [e for e in out if isinstance(e, BaseException)]
         if errors:
-            started = [n for n, e in zip(run.nodes, out, strict=True) if not isinstance(e, BaseException)]
-            for n in started:
-                self._spawn(self._cancel_one(n, run.id, quiet=True))
+            for n, res in zip(run.nodes, out, strict=True):
+                # Cancel every node whose start succeeded OR failed ambiguously (timeout/network error
+                # where the agent may still accept and run the job). Explicit agent refusals (400/409/422)
+                # never launch a job.
+                if not isinstance(res, BaseException) or not (
+                    isinstance(res, BenchError) and res.status in (400, 409, 422)
+                ):
+                    self._ensure_cancel(n, run.id)
+            if run.id not in self.active:
+                # Another node already failed and finalized/saved/broadcast the run while dispatching:
+                # avoid split-brain HTTP 5xx after persisting the run.
+                return
             raise errors[0]
 
     async def _start_node(self, act: _Active, node: str) -> None:
-        st = await self.backend.start(node, act.requests[node])
+        act.ever_dispatched.add(node)
+        act.node_track[node] = "start_in_flight"
+        try:
+            st = await self.backend.start(node, act.requests[node])
+        except BenchError as e:
+            if e.status not in (400, 409, 422):
+                act.node_track[node] = "cancel_pending"
+                self._ensure_cancel(node, act.run.id)
+            raise
         if act.cancel_ts is not None or act.run.id not in self.active:  # cancelled/failed meanwhile
-            self._spawn(self._cancel_one(node, act.run.id, quiet=True))
+            act.node_track[node] = "cancel_pending"
+            self._ensure_cancel(node, act.run.id)
         self.on_node_state(node, st)
 
     # -- state updates ----------------------------------------------------------------------------
-    def on_node_state(self, node: str, st: NodeBenchState) -> None:
+    def on_node_state(self, node: str, st: NodeBenchState, *, from_poll: bool = False) -> None:
         act = self.active.get(st.run_id)
         if act is None or node not in act.run.nodes:
             return
         cur = act.run.node_states.get(node)
         if cur is not None and cur.status in TERMINAL:
             return
+        if cur is not None:
+            if _STATUS_RANK.get(st.status, 0) < _STATUS_RANK.get(cur.status, 0):
+                return
+            if st.status not in TERMINAL:
+                if st.progress < cur.progress:
+                    if st.ready and not cur.ready:
+                        st = st.model_copy(update={"progress": cur.progress})
+                    else:
+                        return
+                if cur.ready and not st.ready:
+                    st = st.model_copy(update={"ready": True})
+                if from_poll and st.progress == cur.progress and len(st.results) < len(cur.results):
+                    return
         st = st.model_copy(update={"node_id": node})
+        act.ever_dispatched.add(node)
         act.run.node_states[node] = st
+        if st.status in TERMINAL:
+            act.node_track[node] = "terminal"
+        elif act.cancel_ts is not None:
+            act.node_track[node] = "cancel_pending"
+        else:
+            act.node_track[node] = "live"
         if st.ready and act.requests.get(node) and act.requests[node].role == "server":
             act.ready.set()
         self._recompute(act)
@@ -844,6 +938,7 @@ class BenchManager:
                 "phase": phase or base.phase,
             }
         )
+        act.node_track[node] = "terminal"
         self._recompute(act)
 
     def _recompute(self, act: _Active) -> None:
@@ -868,7 +963,7 @@ class BenchManager:
         if all(s is not None and s.status in TERMINAL for s in states):
             self._finalize(act)
             return
-        run.phase = "Cancelling" if act.user_cancel else self._phase(act)
+        run.phase = "Cancelling" if act.user_cancel or act.cancel_ts is not None else self._phase(act)
         self._changed(act)
 
     def _phase(self, act: _Active) -> str:
@@ -889,35 +984,58 @@ class BenchManager:
         return f"{n}: {s.phase}"
 
     def _cancel_nodes(self, act: _Active) -> None:
-        act.cancel_ts = time.time()
+        act.cancel_ts = time.monotonic()
+        act.lifecycle = "cancelling"
         for n in act.run.nodes:
             st = act.run.node_states.get(n)
-            if st is None:  # never started (rdma client waiting for its server)
+            if st is None and n not in act.ever_dispatched:
+                # Truly never started (e.g. rdma client waiting for its server).
                 self._node_terminal(act, n, "cancelled", None, "Not started")
                 if act.run.id not in self.active:
                     return
-            elif st.status not in TERMINAL:
-                self._spawn(self._cancel_one(n, act.run.id))
+            elif st is None or st.status not in TERMINAL:
+                act.node_track[n] = "cancel_pending"
+                self._ensure_cancel(n, act.run.id)
 
-    async def _cancel_one(self, node: str, run_id: str, quiet: bool = False) -> None:
-        try:
-            await self.backend.cancel(node, run_id)
-            if not quiet and run_id in self.active:
-                st = await self.backend.get(node, run_id)
-                if st is not None:
-                    self.on_node_state(node, st)
-        except BenchError as e:
-            log.info("cancel of %s on %s failed: %s", run_id, node, e.problem.cause)
+    def _ensure_cancel(self, node: str, run_id: str) -> asyncio.Task[None]:
+        """Guarantee ``POST /runs/{run_id}/cancel`` is delivered to ``node`` (retrying with exponential
+        backoff on transient errors until the agent acknowledges it)."""
+        key = (node, run_id)
+        existing = self._pending_cancels.get(key)
+        if existing is not None and not existing.done():
+            return existing
+        t = asyncio.create_task(self._cancel_until_acked(node, run_id))
+        self._pending_cancels[key] = t
+        t.add_done_callback(lambda done: self._cancel_task_done(key, done))
+        return t
 
-    async def _cancel_lost(self, node: str, run_id: str) -> None:
-        """Best effort: the run may still be running on a node we lost; ask it to stop once reachable."""
-        deadline = time.time() + LOST_CANCEL_RETRY_S
-        while time.time() < deadline:
+    def _cancel_task_done(self, key: tuple[str, str], t: asyncio.Task[None]) -> None:
+        if self._pending_cancels.get(key) is t:
+            self._pending_cancels.pop(key, None)
+        if not t.cancelled() and t.exception() is not None:
+            log.error("cancel task failed for %s", key, exc_info=t.exception())
+
+    async def _cancel_until_acked(self, node: str, run_id: str) -> None:
+        delay = CANCEL_RETRY_BASE_S
+        while True:
             try:
                 await self.backend.cancel(node, run_id)
+                if run_id in self.active:
+                    with contextlib.suppress(BenchError):
+                        st = await self.backend.get(node, run_id)
+                        if st is not None:
+                            self.on_node_state(node, st, from_poll=True)
                 return
-            except BenchError:
-                await asyncio.sleep(POLL_S)
+            except BenchError as e:
+                log.info(
+                    "cancel of %s on %s failed (retrying in %.1f s): %s",
+                    run_id,
+                    node,
+                    delay,
+                    e.problem.cause,
+                )
+                await asyncio.sleep(delay)
+                delay = min(CANCEL_RETRY_CAP_S, delay * 2)
 
     # -- supervisor -------------------------------------------------------------------------------
     async def _supervise(self, act: _Active) -> None:
@@ -926,18 +1044,25 @@ class BenchManager:
             self._record_telemetry(act, time.time())
             if run.bench_id == "rdma-bw-lat":
                 await self._start_rdma_client(act)
-            last_poll = time.time()
+            if run.id in self.active and act.lifecycle == "waiting_ready":
+                act.lifecycle = "running"
+            last_poll = time.monotonic()
             while run.id in self.active:
                 await asyncio.sleep(TICK_S)
-                now = time.time()
-                self._record_telemetry(act, now)
+                now_wall = time.time()
+                now_mono = time.monotonic()
+                self._record_telemetry(act, now_wall)
                 self._check_lost(act)
                 if run.id not in self.active:
                     break
-                if now - last_poll >= (TICK_S if act.cancel_ts else POLL_S):
-                    last_poll = now
+                if now_mono - last_poll >= (TICK_S if act.cancel_ts is not None else POLL_S):
+                    last_poll = now_mono
                     await self._poll(act)
-                if act.cancel_ts and now - act.cancel_ts > CANCEL_TIMEOUT_S and run.id in self.active:
+                if (
+                    act.cancel_ts is not None
+                    and now_mono - act.cancel_ts > CANCEL_TIMEOUT_S
+                    and run.id in self.active
+                ):
                     for n in run.nodes:
                         st = run.node_states.get(n)
                         if st is None or st.status not in TERMINAL:
@@ -947,32 +1072,34 @@ class BenchManager:
                     for n in list(run.nodes):
                         if run.id in self.active:
                             self._node_terminal(act, n, "cancelled", None, "Cancelled")
-                if run.id in self.active and now - act.last_persist >= PERSIST_S:
+                if run.id in self.active and now_mono - act.last_persist >= PERSIST_S:
                     self._persist(act)
         except asyncio.CancelledError:
             raise
         except Exception:
             log.exception("benchmark supervisor failed for %s", run.id)
             if run.id in self.active:
-                for n in run.nodes:
+                act.force_fail = True
+                err = Problem(
+                    message="The console lost track of the run",
+                    cause="Internal error in the benchmark supervisor",
+                    fix="See the sparkline log, then run the benchmark again",
+                )
+                if run.error is None:
+                    run.error = err
+                # Cancel every live or in-flight node BEFORE marking them terminal so no job is orphaned.
+                if act.cancel_ts is None:
+                    self._cancel_nodes(act)
+                for n in list(run.nodes):
                     if run.id in self.active:
-                        self._node_terminal(
-                            act,
-                            n,
-                            "failed",
-                            Problem(
-                                message="The console lost track of the run",
-                                cause="Internal error in the benchmark supervisor",
-                                fix="See the sparkline log, then run the benchmark again",
-                            ),
-                        )
+                        self._node_terminal(act, n, "failed", err)
 
     async def _start_rdma_client(self, act: _Active) -> None:
         run = act.run
         client, server = run.nodes
         if client in run.node_states:  # recovered after a console restart: already started
             return
-        deadline = time.time() + READY_TIMEOUT_S
+        deadline = time.monotonic() + READY_TIMEOUT_S
         while True:
             if run.id not in self.active or act.cancel_ts is not None:
                 return
@@ -992,25 +1119,27 @@ class BenchManager:
                         ),
                     )
                 return
-            if time.time() > deadline:
-                self._node_terminal(
-                    act,
-                    server,
-                    "failed",
-                    Problem(
+            if time.monotonic() > deadline:
+                # Cancel the live server BEFORE finalizing: marking server terminal first would skip cancel
+                # and leave ib_write_bw orphaned on the server.
+                act.force_fail = True
+                if run.error is None:
+                    run.error = Problem(
                         message=f"RDMA server on {server} did not become ready",
                         cause=f"No ready signal within {READY_TIMEOUT_S:.0f} s of starting ib_write_bw",
                         fix=f"Check perftest on {server} (`ib_write_bw -d rocep1s0f1`) and "
-                        f"`journalctl -u sparkline-agent`",
-                    ),
-                )
+                        "`journalctl -u sparkline-agent`",
+                    )
+                self._cancel_nodes(act)
+                if run.id in self.active:
+                    self._recompute(act)
                 return
             try:
                 await asyncio.wait_for(act.ready.wait(), 1.0)
             except TimeoutError:
                 with contextlib.suppress(BenchError):
                     if (got := await self.backend.get(server, run.id)) is not None:
-                        self.on_node_state(server, got)
+                        self.on_node_state(server, got, from_poll=True)
         try:
             await self._start_node(act, client)
         except BenchError as e:
@@ -1024,7 +1153,7 @@ class BenchManager:
             src = self.cluster.sources[n]
             if src.state.status in ("offline", "error"):
                 e = src.state.error
-                self._spawn(self._cancel_lost(n, act.run.id))
+                self._ensure_cancel(n, act.run.id)
                 self._node_terminal(
                     act,
                     n,
@@ -1042,14 +1171,24 @@ class BenchManager:
                     return
 
     async def _poll(self, act: _Active) -> None:
-        for n in list(act.run.nodes):
-            st = act.run.node_states.get(n)
-            if st is None or st.status in TERMINAL or act.run.id not in self.active:
-                continue
+        targets = [
+            n
+            for n in act.run.nodes
+            if (st := act.run.node_states.get(n)) is not None and st.status not in TERMINAL
+        ]
+        if not targets or act.run.id not in self.active:
+            return
+
+        async def poll_one(node: str) -> tuple[str, NodeBenchState | None, bool]:
             try:
-                got = await self.backend.get(n, act.run.id)
+                return node, await self.backend.get(node, act.run.id), True
             except BenchError:
-                continue  # connection problems are handled by _check_lost
+                return node, None, False  # connection problems are handled by _check_lost
+
+        results = await asyncio.gather(*(poll_one(n) for n in targets))
+        for n, got, ok in results:
+            if not ok or act.run.id not in self.active:
+                continue
             if got is None:
                 self._node_terminal(
                     act,
@@ -1062,20 +1201,34 @@ class BenchManager:
                     ),
                 )
             else:
-                self.on_node_state(n, got)
+                self.on_node_state(n, got, from_poll=True)
+
+    def _recent_ring_rows(self, src: Any, last: float | None) -> list[tuple[float, Mapping[str, float]]]:
+        """Read only the newest ring entries since ``last`` via SampleRing's O(1)/O(k) tail API."""
+        if last is None:
+            latest_fn = getattr(src.ring, "latest", None)
+            if callable(latest_fn):
+                row = latest_fn()
+                return [] if row is None else [row]
+            return src.ring.rows()[-1:]
+        since_fn = getattr(src.ring, "since", None)
+        if callable(since_fn):
+            return since_fn(last)
+        return src.ring.rows(last)
 
     def _record_telemetry(self, act: _Active, now: float) -> None:
+        wall_now = time.time()
         for n in act.run.nodes:
             src = self.cluster.sources.get(n)
             if src is None:
                 continue
             last = act.tele_last.get(n)
-            # About one point a second, from every sample since the previous tick: the ticks (TICK_S plus
-            # the agent polls) drift against the agent's own 1 Hz, so a tick can find two new samples; keeping
-            # only the newest left 2 s holes in the run's charts. The first tick takes just the newest: older
-            # samples predate the run.
-            for ts, flat in src.ring.rows()[-1:] if last is None else src.ring.rows(last):
-                if (last is None or ts - last >= TELEMETRY_STEP_S) and now - ts <= 5:
+            # Console-clock freshness handles agent clock skew so skewed nodes don't silently drop telemetry.
+            console_fresh = (
+                src.state.last_sample_ts is not None and abs(wall_now - src.state.last_sample_ts) <= 5.0
+            )
+            for ts, flat in self._recent_ring_rows(src, last):
+                if (last is None or ts - last >= TELEMETRY_STEP_S) and (now - ts <= 5 or console_fresh):
                     self._append_telemetry(act, n, ts, flat)
                     last = ts
 
@@ -1099,12 +1252,15 @@ class BenchManager:
     def _finalize(self, act: _Active) -> None:
         run = act.run
         self._record_telemetry(act, time.time())
+        act.lifecycle = "finalized"
         self.active.pop(run.id, None)
-        if act.flush:
+        self.workload.release_bench(run.id, run.nodes)
+        if act.flush is not None:
             act.flush.cancel()
+            act.flush = None
         states = {n: run.node_states[n] for n in run.nodes}
         statuses = [s.status for s in states.values()]
-        if "failed" in statuses:
+        if "failed" in statuses or act.force_fail:
             run.status = "failed"
         elif all(s == "succeeded" for s in statuses):
             run.status = "succeeded"
@@ -1112,12 +1268,13 @@ class BenchManager:
             run.status = "cancelled"
         run.finished_ts = time.time()
         results, logs = [], []
+        per_node = max(1, LOG_TAIL // max(1, len(states)))
         for n, st in states.items():
             owner = None if run.bench_id in CLUSTER_RESULTS else n
             results += [r.model_copy(update={"node_id": owner}) for r in st.results]
             for k, v in st.series.items():
                 run.series[f"{n}.{k}"] = v
-            logs += [f"[{n}] {line}" for line in st.log_tail[-LOG_TAIL // max(1, len(states)) :]]
+            logs += [f"[{n}] {line}" for line in st.log_tail[-per_node:]]
         run.results = results if run.status == "succeeded" else []  # partial results are discarded
         run.metadata["nodes"] = {n: st.metadata for n, st in states.items()}
         run.log_tail = (logs + [f"[console] {x}" for x in act.notes])[-LOG_TAIL:]
@@ -1182,10 +1339,10 @@ class BenchManager:
     async def _recover(self, run: BenchRun) -> None:
         try:
             states: dict[str, NodeBenchState | None] = {}
-            deadline = time.time() + RECOVER_WAIT_S
+            deadline = time.monotonic() + RECOVER_WAIT_S
             for n in run.nodes:
                 src = self.cluster.sources.get(n)
-                while src is not None and src.connected_at is None and time.time() < deadline:
+                while src is not None and src.connected_at is None and time.monotonic() < deadline:
                     await asyncio.sleep(0.5)
                 st = None
                 if src is not None and src.connected_at is not None:
@@ -1194,16 +1351,22 @@ class BenchManager:
                 states[n] = st
             known = {n: st for n, st in states.items() if st is not None}
             if len(known) == len(run.nodes):
-                act = _Active(run=run, name=str(run.metadata.get("bench_name") or run.bench_id))
                 run.node_states = dict(known)
+                act = _Active(
+                    run=run,
+                    name=str(run.metadata.get("bench_name") or run.bench_id),
+                    lifecycle="running",
+                    last_persist=time.monotonic(),
+                )
                 self.active[run.id] = act
+                self.workload.reserve_bench(run.id, run.bench_id, run.nodes)
                 self._recompute(act)
                 if run.id in self.active:
                     act.task = self._spawn(self._supervise(act))
                 return
             for n, st in known.items():
                 if st.status not in TERMINAL:
-                    self._spawn(self._cancel_one(n, run.id, quiet=True))
+                    self._ensure_cancel(n, run.id)
             lost = [n for n in run.nodes if n not in known]
             run.status = "failed"
             run.finished_ts = time.time()
@@ -1220,17 +1383,16 @@ class BenchManager:
                 run, f"Benchmark failed: {run.metadata.get('bench_name') or run.bench_id}", run.error.message
             )
         finally:
-            for n in run.nodes:
-                self._recovering.discard(n)
+            self.workload.end_bench_recovery(run.nodes)
 
     # -- persistence / fan-out --------------------------------------------------------------------
     def _persist(self, act: _Active) -> None:
-        act.last_persist = time.time()
+        act.last_persist = time.monotonic()
         self.store.save(act.run)
 
     def _changed(self, act: _Active) -> None:
-        since = time.time() - act.last_broadcast
-        if since >= BROADCAST_MIN_S:
+        since = time.monotonic() - act.last_broadcast
+        if act.last_broadcast == 0.0 or since >= BROADCAST_MIN_S:
             self._broadcast(act)
         elif act.flush is None:
             act.flush = asyncio.get_running_loop().call_later(BROADCAST_MIN_S - since, self._flush, act)
@@ -1243,7 +1405,7 @@ class BenchManager:
     def _broadcast(self, act: _Active, full: bool = False) -> None:
         """Live updates leave out the recorded telemetry (browsers have the live samples); the terminal one
         carries everything."""
-        act.last_broadcast = time.time()
+        act.last_broadcast = time.monotonic()
         run = act.run
         if not full:
             series = {k: v for k, v in run.series.items() if not k.startswith("telemetry.")}
@@ -1271,6 +1433,11 @@ class BenchManager:
         return ", ".join(parts) or "default parameters"
 
     # -- queries for the API ----------------------------------------------------------------------
+    @staticmethod
+    def _summary_copy(run: BenchRun) -> BenchRun:
+        series = {k: v for k, v in run.series.items() if not k.startswith("telemetry.")}
+        return run.model_copy(update={"node_states": {}, "series": series})
+
     def get(self, run_id: str) -> BenchRun:
         act = self.active.get(run_id)
         if act is not None:
@@ -1283,13 +1450,25 @@ class BenchManager:
             )
         return run
 
+    def _get_summary(self, run_id: str) -> BenchRun:
+        act = self.active.get(run_id)
+        if act is not None:
+            return self._summary_copy(act.run)
+        run = self.store.get_summary(run_id)
+        if run is None:
+            raise BenchError(
+                404,
+                Problem(message=f"No benchmark run {run_id}", cause="It may have been deleted", fix=""),
+            )
+        return run
+
     def list(self, bench_id: str | None, node: str | None, status: str | None, limit: int) -> list[BenchRun]:
         out = []
         for run in self.store.run_list(bench_id, node, status, limit):
             if run.id in self.active:
-                run = self.active[run.id].run
-            series = {k: v for k, v in run.series.items() if not k.startswith("telemetry.")}
-            out.append(run.model_copy(update={"node_states": {}, "series": series}))
+                out.append(self._summary_copy(self.active[run.id].run))
+            else:
+                out.append(run)
         return out
 
     async def cancel(self, run_id: str) -> BenchRun:
@@ -1363,7 +1542,7 @@ class BenchManager:
         return run
 
     def compare(self, ids: builtins.list[str]) -> dict[str, Any]:
-        runs = [self.get(i) for i in ids]
+        runs = [self._get_summary(i) for i in ids]
         metrics: dict[tuple[str, str | None], dict[str, Any]] = {}
         for run in runs:
             for r in run.results:

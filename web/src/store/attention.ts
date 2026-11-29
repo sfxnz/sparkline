@@ -5,7 +5,7 @@ import { nodeDisplayStatus, type Status } from '../design/components/StatusPill'
 import { nodeCondition, nodeConditions, quietAfterS, quietGpus, sameCondition, sameNodeConditions, type LiveCondition, type NodeConditions } from '../lib/condition';
 import type { SilentFor } from '../lib/gpu';
 import { isNewNode } from '../lib/onboarding';
-import type { NodeInfo, Sample } from '../lib/types';
+import type { NodeInfo, NodeStatus, Sample } from '../lib/types';
 import { useCluster } from './cluster';
 import { useConnection } from './connection';
 import { openAlertLevel, useEvents } from './events';
@@ -19,11 +19,11 @@ export const worstLevel = (a: Level, b: Level): Level => (a === 'critical' || b 
 const staleAfterS = () => useCluster.getState().cluster?.settings.stale_after_s;
 
 /** quietGpus for node `id`. */
-export const quietGpusOf = (id: string, info: NodeInfo | null | undefined) =>
-  quietGpus(info, staleAfterS(), (index, gapS) => liveStore.gpuSilentFor(id, index, gapS));
+export const quietGpusOf = (id: string, info: NodeInfo | null | undefined, staleS = staleAfterS()) =>
+  quietGpus(info, staleS, (index, gapS) => liveStore.gpuSilentFor(id, index, gapS));
 
-export const gpuSilentForOf = (id: string, info: NodeInfo | null | undefined, index: number) =>
-  liveStore.gpuSilentFor(id, index, quietAfterS(info, staleAfterS()), Infinity);
+export const gpuSilentForOf = (id: string, info: NodeInfo | null | undefined, index: number, staleS = staleAfterS()) =>
+  liveStore.gpuSilentFor(id, index, quietAfterS(info, staleS), Infinity);
 
 export const silentForOf = (id: string, info: NodeInfo | null | undefined): SilentFor => (index) => gpuSilentForOf(id, info, index);
 
@@ -31,7 +31,8 @@ export const silentForOf = (id: string, info: NodeInfo | null | undefined): Sile
 export function useLiveCondition(id: string): LiveCondition | null {
   const info = useCluster((s) => s.nodes[id]?.info);
   const online = useCluster((s) => s.nodes[id]?.status === 'online');
-  const select = useCallback((s: Sample | null) => nodeCondition(info, s, quietGpusOf(id, info)), [id, info]);
+  const staleS = useCluster((s) => s.cluster?.settings.stale_after_s);
+  const select = useCallback((s: Sample | null) => nodeCondition(info, s, quietGpusOf(id, info, staleS)), [id, info, staleS]);
   const c = useLatest(id, select, sameCondition);
   return online ? c : null;
 }
@@ -46,10 +47,21 @@ export function useNodeDisplayStatus(id: string): Status {
   return nodeDisplayStatus(status, worstLevel(alert, condition?.level ?? null), consoleLive, isNew);
 }
 
-/** Live conditions of several nodes, GPU by GPU (for the cluster sentence). Re-renders only when one of them changes. */
+interface PerNodeCache {
+  revision: number;
+  info: NodeInfo | null | undefined;
+  status: NodeStatus | undefined;
+  staleS: number | undefined;
+  cond: NodeConditions | null;
+}
+
+/** Live conditions of several nodes, GPU by GPU (for the cluster sentence). Re-renders only when one of them changes,
+ *  and recomputes only the specific node(s) whose live revision or metadata actually changed. */
 export function useLiveConditions(ids: readonly string[]): Record<string, NodeConditions | null> {
   const nodes = useCluster((s) => s.nodes);
+  const staleS = useCluster((s) => s.cluster?.settings.stale_after_s);
   const idsKey = ids.join('\u0000');
+  const perNode = useRef(new Map<string, PerNodeCache>());
   const cache = useRef<{ sig: string; value: Record<string, NodeConditions | null> }>({ sig: '', value: {} });
   const subscribe = useCallback(
     (cb: () => void) => {
@@ -59,14 +71,25 @@ export function useLiveConditions(ids: readonly string[]): Record<string, NodeCo
     [idsKey],
   );
   const get = () => {
+    const prevMap = perNode.current;
+    const prevValue = cache.current.value;
+    let changed = cache.current.sig !== idsKey;
     const value: Record<string, NodeConditions | null> = {};
     for (const id of ids) {
       const n = nodes[id];
-      value[id] = n?.status === 'online' ? nodeConditions(n.info, liveStore.latest(id), quietGpusOf(id, n.info)) : null;
+      const rev = liveStore.revision(id);
+      const cached = prevMap.get(id);
+      let cond: NodeConditions | null;
+      if (cached && cached.revision === rev && cached.info === n?.info && cached.status === n?.status && cached.staleS === staleS) {
+        cond = cached.cond;
+      } else {
+        cond = n?.status === 'online' ? nodeConditions(n.info, liveStore.latest(id), quietGpusOf(id, n.info, staleS)) : null;
+        prevMap.set(id, { revision: rev, info: n?.info, status: n?.status, staleS, cond });
+      }
+      value[id] = cond;
+      if (!changed && !sameNodeConditions(prevValue[id] ?? null, cond)) changed = true;
     }
-    const prev = cache.current.value;
-    const same = cache.current.sig === idsKey && ids.every((id) => sameNodeConditions(prev[id] ?? null, value[id] ?? null));
-    if (same) return prev;
+    if (!changed) return prevValue;
     cache.current = { sig: idsKey, value };
     return value;
   };

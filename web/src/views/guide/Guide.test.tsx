@@ -298,4 +298,40 @@ describe('the sidebar entry and the phone chip', () => {
     await userEvent.click(within(panel()).getByRole('link', { name: /Prometheus export/ }));
     expect(await screen.findByRole('region', { name: `Getting started, 2 of ${ROWS} done` })).toBeInTheDocument();
   });
+
+  it('keeps zero liveStore subscriptions once the guide is finished', () => {
+    const subSpy = vi.spyOn(liveStore, 'subscribeSample');
+    const keySpy = vi.spyOn(liveStore, 'subscribe');
+    show({ ...first, finished: now });
+    expect(subSpy).not.toHaveBeenCalled();
+    expect(keySpy).not.toHaveBeenCalled();
+  });
+
+  it('retries failed guide fact fetches on reconnect so auto-complete recovers', async () => {
+    let fail = true;
+    const json = (body: unknown) => Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } }));
+    sent = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = typeof input === 'string' ? input : '';
+      if (url.startsWith('/api/v1/notify/channels')) return fail ? Promise.reject(new Error('offline')) : json([]);
+      if (url.startsWith('/api/v1/bench/runs')) return json([]);
+      if (url === '/api/v1/onboarding') {
+        const patch = JSON.parse(init?.body as string) as OnboardingPatch;
+        sent.push(patch);
+        return json(mergeOnboarding(useCluster.getState().onboarding ?? first, patch, now));
+      }
+      return json([]);
+    });
+
+    show({ ...first, seen: EVERY_ROW });
+    await waitFor(() => { expect(useGuideFacts.getState().benchRuns).toBe(0); });
+    expect(useGuideFacts.getState().notifyChannels).toBeNull();
+    expect(sent).toEqual([]);
+
+    fail = false;
+    act(() => { useConnection.setState({ status: 'offline' }); });
+    act(() => { useConnection.setState({ status: 'live' }); });
+
+    await waitFor(() => { expect(sent).toEqual([{ finished: true }]); });
+  });
 });

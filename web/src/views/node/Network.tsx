@@ -1,48 +1,66 @@
 // Network tab: the interconnect first (one card per rail), then the LAN; virtual and wireless interfaces
 // stay behind a disclosure.
 import { Cable, ChevronRight, CircleCheck, Info, Network as NetworkIcon, TriangleAlert } from 'lucide-react';
-import { useCallback, useId, useState } from 'react';
+import { useCallback, useId, useMemo, useState } from 'react';
 import { TimeSeriesChart } from '../../charts/TimeSeriesChart';
 import { EmptyState } from '../../design/components/EmptyState';
 import { Panel } from '../../design/components/Panel';
+import { Skeleton } from '../../design/components/Skeleton';
 import { StatusPill } from '../../design/components/StatusPill';
 import { Tooltip } from '../../design/components/Tooltip';
-import { bitrateParts, formatBitrate, type Formatter } from '../../lib/format';
+import { andList, bitrateParts, formatBitrate, type Formatter } from '../../lib/format';
 import { ifaceLabel, nicModel, nicNoun, rdmaCounting } from '../../lib/interconnect';
 import type { NetIfInfo, NetSample, NodeInfo, Sample } from '../../lib/types';
+import { serverNow } from '../../store/cluster';
 import { useLatest } from '../../store/live';
 import { usePrefs } from '../../store/prefs';
 import { ChartSkeleton, StatSkeleton } from '../placeholders';
-import { spanPhrase, useNodeStale } from '../shared/live';
-import { serverNow } from '../../store/cluster';
-import { useCounterTotals, useDerived, useHasData, useLastKnown, useNodeInfo } from './partsB/hooks';
-import { LiveStat } from './partsB/LiveStat';
-import { classifyInterfaces, errorSummary, lineRateUtil, rdmaRateLabel, rdmaStateLabel, speedLabel } from './partsB/net';
-import { Skeleton } from '../../design/components/Skeleton';
-import './partsB/partsB.css';
+import { spanPhrase, useNodeFreshness } from '../shared/live';
+import { useCounterTotals, useDerived, useLastKnown, useNodeInfo } from './parts/hooks';
+import { LiveStat } from './parts/LiveStat';
+import { classifyInterfaces, errorSummary, lineRateUtil, rdmaRateLabel, rdmaStateLabel, speedLabel } from './parts/net';
+import { CollectorErrors } from './parts/Notices';
+import './parts/node.css';
 
 const utilParts: Formatter = (v) => ({ value: v < 9.95 ? v.toFixed(1) : v.toFixed(0), unit: '%' });
 
 export default function Network({ nodeId }: { nodeId: string }) {
   const info = useNodeInfo(nodeId);
-  const hasData = useHasData(nodeId);
-  if (!info || !hasData) return <NetworkSkeleton />;
+  const { hasData, stale, waiting } = useNodeFreshness(nodeId);
+  if ((!info || !hasData) && waiting) return <NetworkSkeleton />;
+  if (!info || !hasData) {
+    return (
+      <div className="view view--flush nb">
+        <CollectorErrors nodeId={nodeId} only={['net']} />
+        <Panel label="Network">
+          <EmptyState icon={NetworkIcon} title={`No network readings from ${nodeId} yet`}>
+            {stale
+              ? `No network readings were cached before ${nodeId} stopped reporting. They appear as soon as ${nodeId} reconnects.`
+              : `Network readings appear here as soon as the agent on ${nodeId} sends its first sample.`}
+          </EmptyState>
+        </Panel>
+      </div>
+    );
+  }
   return <NetworkView node={nodeId} info={info} />;
 }
 
 function NetworkView({ node, info }: { node: string; info: NodeInfo }) {
+  const icTitleId = useId();
+  const lanTitleId = useId();
   // Re-render only when which interfaces are up changes.
   const upKey = useDerived(node, (get) => info.net.filter((n) => get(`net.${n.name}.up`) === 1).map((n) => n.name).join('|'));
-  const up = new Set(upKey.split('|'));
+  const up = new Set(upKey ? upKey.split('|') : []);
   const groups = classifyInterfaces(info.net, (name) => up.has(name));
   const noun = nicNoun(nicModel(info.net));
   const ports = groups.notConnected.length;
 
   return (
     <div className="view view--flush nb">
-      <section className="nb-section" aria-labelledby="nb-ic-title">
+      <CollectorErrors nodeId={node} only={['net']} />
+      <section className="nb-section" aria-labelledby={icTitleId}>
         <header className="nb-section__head">
-          <h2 id="nb-ic-title" className="nb-section__title">Interconnect</h2>
+          <h2 id={icTitleId} className="nb-section__title">Interconnect</h2>
           <RdmaNote ifaces={groups.links.length ? groups.links : groups.notConnected} noun={noun} />
         </header>
         {groups.links.length ? (
@@ -62,9 +80,9 @@ function NetworkView({ node, info }: { node: string; info: NodeInfo }) {
       </section>
 
       {groups.lan.length ? (
-        <section className="nb-section" aria-labelledby="nb-lan-title">
+        <section className="nb-section" aria-labelledby={lanTitleId}>
           <header className="nb-section__head">
-            <h2 id="nb-lan-title" className="nb-section__title">Local network</h2>
+            <h2 id={lanTitleId} className="nb-section__title">Local network</h2>
           </header>
           <div className="grid nb-grid-rails">
             {groups.lan.map((n) => <IfaceCard key={n.name} node={node} iface={n} />)}
@@ -84,7 +102,7 @@ function RdmaNote({ ifaces, noun }: { ifaces: readonly NetIfInfo[]; noun: string
   if (c.kind === 'none') return null;
   const [note, tip] = c.kind === 'included'
     ? ['Includes RDMA traffic', `${RDMA_BYPASS} Sparkline adds each ${noun} function’s RDMA port counters, so these numbers include it.`]
-    : ['RDMA traffic not counted', `${RDMA_BYPASS} Sparkline has no RDMA counters for ${listNames(c.ifaces.map((n) => n.name))}, so their numbers leave it out.`];
+    : ['RDMA traffic not counted', `${RDMA_BYPASS} Sparkline has no RDMA counters for ${andList(c.ifaces.map((n) => n.name))}, so their numbers leave it out.`];
   return (
     <>
       <span className="nb-section__note">{note}</span>
@@ -97,22 +115,28 @@ function RdmaNote({ ifaces, noun }: { ifaces: readonly NetIfInfo[]; noun: string
   );
 }
 
-const listNames = (names: readonly string[]) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1) ?? ''}`);
+const findIf = (s: Sample | null, name: string): NetSample | null => s?.net.find((n) => n.name === name) ?? null;
+const pickRdmaState = (n: NetSample) => n.rdma_state;
+const pickRdmaRate = (n: NetSample) => n.rdma_rate;
+const pickSpeedMbps = (n: NetSample) => n.speed_mbps;
 
 function useIfSample<T>(node: string, name: string, pick: (n: NetSample) => T, fallback: T): T {
-  return useLatest(node, (s) => {
-    const n = findIf(s, name);
-    return n ? pick(n) : fallback;
-  });
+  const select = useCallback(
+    (s: Sample | null) => {
+      const n = findIf(s, name);
+      return n ? pick(n) : fallback;
+    },
+    [name, pick, fallback],
+  );
+  return useLatest(node, select);
 }
-const findIf = (s: Sample | null, name: string): NetSample | null => s?.net.find((n) => n.name === name) ?? null;
 
 function LinkPills({ node, iface }: { node: string; iface: NetIfInfo }) {
   const up = useLastKnown(node, `net.${iface.name}.up`) === 1;
-  const rdma = useIfSample(node, iface.name, (n) => n.rdma_state, null);
-  const rate = useIfSample(node, iface.name, (n) => n.rdma_rate, null);
-  const speed = useIfSample(node, iface.name, (n) => n.speed_mbps, null) ?? iface.speed_mbps;
-  const stale = useNodeStale(node);
+  const rdma = useIfSample(node, iface.name, pickRdmaState, null);
+  const rate = useIfSample(node, iface.name, pickRdmaRate, null);
+  const speed = useIfSample(node, iface.name, pickSpeedMbps, null) ?? iface.speed_mbps;
+  const { stale } = useNodeFreshness(node);
   const rdmaLabel = rdmaStateLabel(rdma);
   const rdmaOk = rdma ? /active/i.test(rdma) : null;
   const status = stale ? 'stale' : up ? 'healthy' : 'critical';
@@ -131,8 +155,15 @@ function LinkPills({ node, iface }: { node: string; iface: NetIfInfo }) {
 function IfaceCard({ node, iface }: { node: string; iface: NetIfInfo }) {
   const range = usePrefs((s) => s.timeRange);
   const bits = useCallback((v: number) => formatBitrate(v), []);
-  const speed = useIfSample(node, iface.name, (n) => n.speed_mbps, null) ?? iface.speed_mbps;
+  const speed = useIfSample(node, iface.name, pickSpeedMbps, null) ?? iface.speed_mbps;
   const label = ifaceLabel(iface);
+  const series = useMemo(
+    () => [
+      { key: `net.${iface.name}.rx_bps`, label: 'Receive' },
+      { key: `net.${iface.name}.tx_bps`, label: 'Transmit' },
+    ],
+    [iface.name],
+  );
   const title = (
     <span className="nb-card__title">
       <span>{label}</span>
@@ -148,10 +179,10 @@ function IfaceCard({ node, iface }: { node: string; iface: NetIfInfo }) {
       <div className="nb-card">
         <LinkPills node={node} iface={iface} />
         <div className="nb-stats nb-stats--rail">
-          <LiveStat node={node} label="Receive" format={bitrateParts} metric={`net.${iface.name}.rx_bps`} />
-          <LiveStat node={node} label="Transmit" format={bitrateParts} metric={`net.${iface.name}.tx_bps`} />
+          <LiveStat nodeId={node} label="Receive" format={bitrateParts} metric={`net.${iface.name}.rx_bps`} />
+          <LiveStat nodeId={node} label="Transmit" format={bitrateParts} metric={`net.${iface.name}.tx_bps`} />
           <LiveStat
-            node={node}
+            nodeId={node}
             label="Line rate used"
             format={utilParts}
             derive={(get) => {
@@ -165,10 +196,7 @@ function IfaceCard({ node, iface }: { node: string; iface: NetIfInfo }) {
         <TimeSeriesChart
           node={node}
           title={`${label} throughput`}
-          series={[
-            { key: `net.${iface.name}.rx_bps`, label: 'Receive' },
-            { key: `net.${iface.name}.tx_bps`, label: 'Transmit' },
-          ]}
+          series={series}
           format={bits}
           yMin={0}
           height={180}
@@ -186,7 +214,8 @@ function IfaceMeta({ iface }: { iface: NetIfInfo }) {
 }
 
 function ErrorLine({ node, name, range }: { node: string; name: string; range: Parameters<typeof useCounterTotals>[2] }) {
-  const { totals, oldest } = useCounterTotals(node, [`net.${name}.errors`, `net.${name}.drops`], range);
+  const keys = useMemo(() => [`net.${name}.errors`, `net.${name}.drops`], [name]);
+  const { totals, oldest } = useCounterTotals(node, keys, range);
   const [errors = null, drops = null] = totals;
   const s = errorSummary(errors, drops);
   const Icon = s.tone === 'ok' ? CircleCheck : TriangleAlert;
@@ -248,7 +277,6 @@ function VirtualRow({ node, iface }: { node: string; iface: NetIfInfo }) {
   const rx = formatBitrate(useLastKnown(node, `net.${iface.name}.rx_bps`));
   const tx = formatBitrate(useLastKnown(node, `net.${iface.name}.tx_bps`));
   const kind = iface.role === 'wireless' ? 'Wi-Fi' : 'virtual';
-  // The agent lists these interfaces but only samples them with include_virtual: no data is "not sampled", not down.
   const sampled = upValue !== null;
   return (
     <li className="nb-vrow">

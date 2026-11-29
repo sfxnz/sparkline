@@ -82,11 +82,25 @@ const pctText = (n: number) => String(Math.round(n));
 
 /** The score as a ring with the number inside; null shows an empty track and a dash. A mean over trials keeps its
  * decimal (`decimal`). */
-export function ScoreRing({ score, label, size, tone = 'accent', decimal }: { score: number | null; label: string; size: number; tone?: 'accent' | 'stale'; decimal?: boolean }) {
+export function ScoreRing({
+  score,
+  label,
+  size,
+  tone = 'accent',
+  decimal,
+  enterFrom,
+}: {
+  score: number | null;
+  label: string;
+  size: number;
+  tone?: 'accent' | 'stale';
+  decimal?: boolean;
+  enterFrom?: number;
+}) {
   return (
     <RingGauge value={score === null ? null : score / 100} label={label} size={size} stroke={Math.round(size / 11)} tone={tone}>
       <span className={`te-ring${size >= 128 ? ' te-ring--lg' : ''}${decimal ? ' te-ring--decimal' : ''}`}>
-        <AnimatedNumber value={score} format={decimal ? oneDecimal : pctText} className="te-ring__num" />
+        <AnimatedNumber value={score} enterFrom={enterFrom} format={decimal ? oneDecimal : pctText} className="te-ring__num" />
         {score !== null ? <span className="te-ring__unit">%</span> : null}
       </span>
     </RingGauge>

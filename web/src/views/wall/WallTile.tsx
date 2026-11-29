@@ -1,27 +1,54 @@
 // One node on the wall. The tile shell re-renders only on status changes; every number is its own live leaf
 // (useLiveValue) and the glow is written straight to the DOM by useBreath, so a tick costs a few text updates.
 import { CircleSlash, Clock } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useSyncExternalStore } from 'react';
 import { AnimatedNumber } from '../../design/components/AnimatedNumber';
 import { Skeleton } from '../../design/components/Skeleton';
 import { Sparkline } from '../../design/components/Sparkline';
 import { StatusPill } from '../../design/components/StatusPill';
 import { Unsupported } from '../../design/components/Unsupported';
+import { useNow } from '../../design/useNow';
 import { interconnectGap, notReported } from '../../lib/capabilities';
 import { bytesParts, DASH, formatAgo, formatPercent, tempParts, wattsParts, type Formatter } from '../../lib/format';
 import { nodeGpuKey } from '../../lib/gpu';
 import { nicHeading, nicModel, noLinkReason } from '../../lib/interconnect';
 import type { ReadingTotal } from '../../lib/metrics';
 import type { NodeInfo } from '../../lib/types';
+import { useNodeDisplayStatus } from '../../store/attention';
 import { serverNow, useCluster } from '../../store/cluster';
 import { useConnection } from '../../store/connection';
-import { useNodeDisplayStatus } from '../../store/attention';
 import { liveStore } from '../../store/live';
-import { useTick } from '../alerts/parts/tick';
-import { useTotalFrom } from '../shared/totalGap';
 import { useNodeGpuGap } from '../node/parts/useGpuGap';
-import { shallowEqual, useAcross, useBreath, useFreshness, useLiveValue, type Freshness } from '../overview/hooks';
+import { useBreath } from '../overview/hooks';
+import { shallowEqual, useAcross, useLiveValue, useNodeFreshness, type Freshness } from '../shared/live';
+import { useTotalFrom } from '../shared/totalGap';
 import { cx7Throughput, gbpsParts, interconnectNames } from './model';
+
+/** Single shared window-resize store so N wall tiles share ONE `resize` listener. */
+const vhListeners = new Set<() => void>();
+let currentVh = typeof window === 'undefined' ? 1080 : window.innerHeight;
+function onResize() {
+  currentVh = window.innerHeight;
+  vhListeners.forEach((fn) => { fn(); });
+}
+function subscribeVh(cb: () => void): () => void {
+  const first = vhListeners.size === 0;
+  vhListeners.add(cb);
+  if (first && typeof window !== 'undefined') {
+    currentVh = window.innerHeight;
+    window.addEventListener('resize', onResize);
+  }
+  return () => {
+    vhListeners.delete(cb);
+    if (vhListeners.size === 0 && typeof window !== 'undefined') {
+      window.removeEventListener('resize', onResize);
+    }
+  };
+}
+function useVh(fraction: number, min: number): number {
+  const vh = useSyncExternalStore(subscribeVh, () => currentVh, () => 1080);
+  return Math.max(min, Math.round(vh * fraction));
+}
 
 /** Big number + unit; the unit is fixed while a value animates so the digits never jump between units. */
 function BigValue({ value, parts, className }: { value: number | null; parts: Formatter; className?: string }) {
@@ -36,7 +63,6 @@ function BigValue({ value, parts, className }: { value: number | null; parts: Fo
 }
 
 const pctParts: Formatter = (n) => ({ value: n.toFixed(0), unit: '%' });
-const gibParts: Formatter = (n) => bytesParts(n, 'GiB');
 const wParts: Formatter = (n) => wattsParts(n, 'W');
 
 function LiveMetric({ node, metric, parts, quantum, info }: { node: string; metric: string; parts: Formatter; quantum?: number; info: NodeInfo | null }) {
@@ -67,24 +93,23 @@ function Cx7({ node, info }: { node: string; info: NodeInfo | null }) {
   }, shallowEqual, names.join(','));
   const gap = interconnectGap(info);
   if (gap) return <Unsupported gap={gap} />;
-  // No info: the node has not said what links it has, so the tile shows the dash its other figures show.
   if (info && !names.length) return <Unsupported gap={{ kind: 'hardware', label: 'No direct link', detail: noLinkReason(nicModel(info.net)) }} />;
   return <BigValue value={v.v} parts={gbpsParts} />;
 }
 
-/** "Updated 12 s ago", "Offline · last seen 2 min ago": what makes old numbers obviously old. */
+/** "Updated 12 s ago", "Offline · last seen 2 min ago": ticks ONLY while stale or down. */
 function Freshness({ id, freshness, fresh }: { id: string; freshness: Freshness; fresh: boolean }) {
-  useTick(1000);
+  const ticking = freshness === 'stale' || freshness === 'down';
+  useNow(1000, ticking);
   const node = useCluster((s) => s.nodes[id]);
   const consoleLive = useConnection((s) => s.status === 'live');
   const last = node?.last_sample_ts ?? liveStore.lastTs(id);
-  if (freshness === 'live') return <p className="wall-tile__fresh" aria-hidden="true" />; // keeps tiles aligned
+  if (freshness === 'live') return <p className="wall-tile__fresh" aria-hidden="true" />;
   if (freshness === 'waiting') return <p className="wall-tile__fresh">Waiting for the first sample…</p>;
   const ago = last ? formatAgo(last, serverNow()) : null;
   if (freshness === 'down') {
     return (
       <p className="wall-tile__fresh">
-        {/* The slash is the mark of a node that went offline. One that has never answered was never online. */}
         {fresh ? null : <CircleSlash aria-hidden="true" />}
         <span>{ago ? `Last seen ${ago} · ` : ''}{node?.error?.message ?? `${id} is not responding`}</span>
       </p>
@@ -98,20 +123,9 @@ function Freshness({ id, freshness, fresh }: { id: string; freshness: Freshness;
   );
 }
 
-/** Sparkline height follows the viewport (the wall is often 4K). */
-function useVh(fraction: number, min: number): number {
-  const [h, setH] = useState(() => Math.max(min, Math.round(window.innerHeight * fraction)));
-  useEffect(() => {
-    const on = () => { setH(Math.max(min, Math.round(window.innerHeight * fraction))); };
-    window.addEventListener('resize', on);
-    return () => { window.removeEventListener('resize', on); };
-  }, [fraction, min]);
-  return h;
-}
-
 export function WallTile({ id }: { id: string }) {
   const info = useCluster((s) => s.nodes[id]?.info ?? null);
-  const { freshness } = useFreshness(id);
+  const { freshness } = useNodeFreshness(id);
   const display = useNodeDisplayStatus(id);
   const ref = useRef<HTMLElement>(null);
   useBreath(ref, id, freshness === 'live');
@@ -119,6 +133,11 @@ export function WallTile({ id }: { id: string }) {
   const dim = freshness === 'stale' || freshness === 'down';
   const utilFrom = useTotalFrom(id, 'util');
   const linkLabel = `${nicHeading(nicModel(info?.net))} in + out`;
+  // Anchor memory unit to the node's installed memory scale (e.g. TiB on >1 TiB hosts, GiB on 128 GiB hosts)
+  // rather than hardcoding GiB.
+  const memUnit = info?.mem_total ? bytesParts(info.mem_total).unit : undefined;
+  const memParts = useMemo<Formatter>(() => (n, u) => bytesParts(n, u ?? memUnit), [memUnit]);
+  const memQuantum = memUnit === 'TiB' ? 0.05 * 1024 ** 4 : 0.1 * 1024 ** 3;
 
   return (
     <section ref={ref} className={`wall-tile${dim ? ' is-dim' : ''}${freshness === 'down' ? ' is-down' : ''}`} data-breath="0" aria-label={`Node ${id}`} aria-busy={freshness === 'waiting' || undefined}>
@@ -154,7 +173,7 @@ export function WallTile({ id }: { id: string }) {
             </div>
             <div>
               <dt className="wall-label">Memory available</dt>
-              <dd><LiveMetric node={id} metric="mem.available" parts={gibParts} quantum={0.1 * 1024 ** 3} info={info} /></dd>
+              <dd><LiveMetric node={id} metric="mem.available" parts={memParts} quantum={memQuantum} info={info} /></dd>
             </div>
             <div>
               <dt className="wall-label">{linkLabel}</dt>

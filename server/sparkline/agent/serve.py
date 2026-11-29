@@ -26,13 +26,12 @@ import logging
 import os
 import re
 import shutil
-import signal
 import tarfile
 import tempfile
 import time
 from collections import deque
 from collections.abc import Callable, Coroutine
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -64,7 +63,9 @@ from ..common.schema import (
 )
 from .bench import probes
 from .bench.runner import BenchRunner, Rejected
+from .exec import ThrottledPublisher, run_command_lines, shielded_cleanup
 from .info import AGENT_VERSION
+from .workload import WorkloadCoordinator
 
 log = logging.getLogger(__name__)
 
@@ -76,6 +77,7 @@ FETCH_TIMEOUT_S = 15.0  # the console waits 30 s for a plan or a start, and a re
 LOG_TAIL = 50
 PUBLISH_MIN_S = 0.5
 STOP_GRACE_S = 60  # what `docker stop` gives the model server before it kills it
+SHUTDOWN_TIMEOUT_S = 25.0  # bounded well under systemd's 90 s TimeoutStopSec
 
 # The whole lifecycle. A serve leaves "starting" and "stopping" only through the task that drives it, and
 # "serving" and "failed" only under the runner's lock.
@@ -195,6 +197,7 @@ class _Serve:
     steps: list[Step]
     task: asyncio.Task[None] | None = None  # what drives it now: the start and the watch, or the stop
     unremoved: bool = False  # the last stop left its containers: the next stop says so, then tries again
+    log_lines: deque[str] = field(default_factory=lambda: deque(maxlen=LOG_TAIL))
 
 
 def _private(ip: str) -> bool:
@@ -273,6 +276,8 @@ class ServeRunner:
         kill_grace_s: float = 5.0,
         poll_s: float = 2.0,
         watch_s: float = 5.0,
+        shutdown_timeout_s: float = SHUTDOWN_TIMEOUT_S,
+        coordinator: WorkloadCoordinator | None = None,
     ) -> None:
         self.node_id = node_id
         self.node_info = info
@@ -288,6 +293,7 @@ class ServeRunner:
         self.kill_grace_s = kill_grace_s
         self.poll_s = poll_s  # while the model loads
         self.watch_s = watch_s  # while it serves
+        self.shutdown_timeout_s = shutdown_timeout_s
         self._off = (
             None
             if enabled
@@ -298,16 +304,43 @@ class ServeRunner:
                 "if it runs benchmarks): sudo ./install.sh agent --enable-serving",
             )
         )
-        self._lock = asyncio.Lock()  # one start, stop or look at Docker at a time
+        self._coordinator = (
+            coordinator or getattr(bench, "_coordinator", None) or WorkloadCoordinator(node_id)
+        )
+        self._lock = asyncio.Lock()  # one start, plan, stop or look at Docker at a time
         self._serve: _Serve | None = None
-        self._last_pub = 0.0
-        self._pending: asyncio.TimerHandle | None = None
+        self._stopped_pending: deque[str] = deque(maxlen=40)
+        self._pub = ThrottledPublisher[_Serve](
+            self._publish_serve, min_interval_s=PUBLISH_MIN_S, label="serve state"
+        )
+
+    def bind_coordinator(self, coordinator: WorkloadCoordinator) -> None:
+        self._coordinator = coordinator
+        self._sync_coordinator()
+
+    def _sync_coordinator(self) -> None:
+        serve = self._serve
+        if serve is None or serve.state.status == "stopped":
+            self._coordinator.set_serve_state("idle")
+            return
+        st = serve.state
+        phase = st.status
+        assert phase != "stopped"
+        self._coordinator.set_serve_state(
+            phase, owner=st.owner, repo=st.repo, serve_id=st.serve_id, step_phase=st.phase
+        )
 
     # -- what the routes call --------------------------------------------------------------------------
     @property
     def current(self) -> NodeServeState | None:
         """The serve on this node as last seen, without asking Docker."""
         return self._serve.state if self._serve else None
+
+    def _hf_cache_free(self) -> int | None:
+        if self._hf_owner():
+            with contextlib.suppress(OSError):
+                return shutil.disk_usage(self.hf_cache).free
+        return None
 
     async def info(self, port: int | None) -> NodeServeInfo:
         enabled, free = self._off, None
@@ -317,9 +350,7 @@ class ServeRunner:
                     await self._refresh()
             except Failed as e:
                 enabled = e.problem
-            if self._hf_owner():
-                with contextlib.suppress(OSError):
-                    free = shutil.disk_usage(self.hf_cache).free
+            free = await asyncio.to_thread(self._hf_cache_free)
         return NodeServeInfo(
             enabled=enabled,
             owners=self.owners,
@@ -333,66 +364,86 @@ class ServeRunner:
     async def plan(self, req: ServeStart) -> list[PlannedStep]:
         """What ``start`` would run on this node. Fetches and reads the recipe, runs nothing."""
         self._check(req)
-        _, steps = await self._prepare(req)
+        async with self._lock:
+            _, steps = await self._prepare(req)
         return [PlannedStep(kind=s.kind, argv=s.argv) for s in steps]
 
     async def start(self, req: ServeStart) -> NodeServeState:
         self._check(req)
         async with self._lock:
-            if self.bench is not None and self.bench.current is not None:
-                run = self.bench.current.state
-                raise Rejected(
-                    409,
-                    Problem(
-                        message=f"A benchmark is running on {self.node_id}",
-                        cause=f"{run.bench_id} (run {run.run_id}) is {run.status}",
-                        fix="Start the recipe when it finishes, or cancel it",
-                    ),
+            prev_serve = self._serve
+            busy = await self._coordinator.reserve_serve_start(req.owner, req.repo, req.serve_id)
+            if busy is not None:
+                raise Rejected(409, busy)
+            committed = False
+            try:
+                containers = await self._look()
+                # A failed serve that left nothing on the node gives way to the next one.
+                if self._serve is not None and (self._serve.state.status != "failed" or containers):
+                    st = self._serve.state
+                    raise Rejected(
+                        409,
+                        Problem(
+                            message=f"{self.node_id} already serves a recipe",
+                            cause=f"{st.owner}/{st.repo} (serve {st.serve_id}) is {st.status}",
+                            fix="Stop it on the Recipes page, then start this one",
+                        ),
+                    )
+                if containers:
+                    names = " ".join(c.name for c in containers)
+                    raise Rejected(
+                        409,
+                        Problem(
+                            message=f"A container of an earlier serve is still on {self.node_id}",
+                            cause=f"Docker lists {names}",
+                            fix=f"Run `docker rm -f {names}` on {self.node_id}, then start the recipe again",
+                        ),
+                    )
+                manifest, steps = await self._prepare(req)
+                if req.serve_id in self._stopped_pending:
+                    return NodeServeState(
+                        serve_id=req.serve_id,
+                        owner=req.owner,
+                        repo=req.repo,
+                        sha=req.sha,
+                        node_id=self.node_id,
+                        rank=req.facts.rank,
+                        port=manifest.port,
+                        status="stopped",
+                        phase=_phase("stopped", None, []),
+                        finished_ts=time.time(),
+                    )
+                state = NodeServeState(
+                    serve_id=req.serve_id,
+                    owner=req.owner,
+                    repo=req.repo,
+                    sha=req.sha,
+                    node_id=self.node_id,
+                    rank=req.facts.rank,
+                    port=manifest.port,
+                    status="starting",
+                    phase=_phase("starting", steps[0], steps),
+                    started_ts=time.time(),
                 )
-            containers = await self._look()
-            # A failed serve that left nothing on the node gives way to the next one.
-            if self._serve is not None and (self._serve.state.status != "failed" or containers):
-                st = self._serve.state
-                raise Rejected(
-                    409,
-                    Problem(
-                        message=f"{self.node_id} already serves a recipe",
-                        cause=f"{st.owner}/{st.repo} (serve {st.serve_id}) is {st.status}",
-                        fix="Stop it on the Recipes page, then start this one",
-                    ),
-                )
-            if containers:
-                names = " ".join(c.name for c in containers)
-                raise Rejected(
-                    409,
-                    Problem(
-                        message=f"A container of an earlier serve is still on {self.node_id}",
-                        cause=f"Docker lists {names}",
-                        fix=f"Run `docker rm -f {names}` on {self.node_id}, then start the recipe again",
-                    ),
-                )
-            manifest, steps = await self._prepare(req)
-            state = NodeServeState(
-                serve_id=req.serve_id,
-                owner=req.owner,
-                repo=req.repo,
-                sha=req.sha,
-                node_id=self.node_id,
-                rank=req.facts.rank,
-                port=manifest.port,
-                status="starting",
-                phase=_phase("starting", steps[0], steps),
-                started_ts=time.time(),
-            )
-            serve = self._serve = _Serve(state, steps)
-            serve.task = asyncio.create_task(self._drive(serve))
-            return state.model_copy(deep=True)
+                serve = self._serve = _Serve(state, steps)
+                self._sync_coordinator()
+                committed = True
+                serve.task = asyncio.create_task(self._drive(serve))
+                return state.model_copy(deep=True)
+            finally:
+                if not committed:
+                    if self._serve is not None and self._serve is prev_serve:
+                        self._sync_coordinator()
+                    else:
+                        self._coordinator.release_serve_reservation(req.serve_id)
 
     async def stop(self, serve_id: str) -> NodeServeState:
         """Stop the serve with that id: cancel its start, then stop and remove its containers on this node.
         Returns at once. Stopping twice, or an id this node has nothing of, ends in "stopped"."""
         if self._off:
             raise Rejected(501, self._off)
+        if serve_id not in self._stopped_pending:
+            self._stopped_pending.append(serve_id)
         async with self._lock:
             await self._look()
             serve = self._serve
@@ -433,17 +484,29 @@ class ServeRunner:
                     await self._refresh()
 
     async def shutdown(self) -> None:
-        """A start in progress is stopped, so that no half-started serve is left. A serve stays up."""
+        """A start in progress is stopped, so that no half-started serve is left. A serve stays up.
+
+        Bounded by ``shutdown_timeout_s`` so a slow Docker daemon never pushes agent shutdown past systemd's
+        TimeoutStopSec.
+        """
+        deadline = time.monotonic() + self.shutdown_timeout_s
         serve = self._serve
         if serve is not None and serve.state.status == "starting":
-            with contextlib.suppress(Rejected):
-                await self.stop(serve.state.serve_id)
+            with contextlib.suppress(Rejected, TimeoutError):
+                await asyncio.wait_for(
+                    self.stop(serve.state.serve_id), timeout=max(0.05, deadline - time.monotonic())
+                )
+        serve = self._serve
         if serve is not None and serve.task is not None:
             if serve.state.status != "stopping":
                 serve.task.cancel()
-            await asyncio.wait({serve.task})
-        if self._pending is not None:
-            self._pending.cancel()
+            remaining = max(0.05, deadline - time.monotonic())
+            _, pending = await asyncio.wait({serve.task}, timeout=remaining)
+            if pending:
+                log.warning("serve shutdown timed out after %.1f s; cancelling task", self.shutdown_timeout_s)
+                serve.task.cancel()
+                await asyncio.wait({serve.task}, timeout=min(2.0, max(0.05, self.shutdown_timeout_s)))
+        self._pub.cancel()
 
     # -- before a start: refusals, the checkout, the plan ----------------------------------------------
     def _check(self, req: ServeStart) -> None:
@@ -482,46 +545,50 @@ class ServeRunner:
         """The recipe's manifest at the requested commit, fetched if it is not here yet, and this node's
         steps for it."""
         checkout = await self._checkout(req)
-        paths = HostPaths(
-            hf_cache=self.hf_cache,
-            cache=str(self.root / "cache" / req.repo),
-            checkout=str(checkout),
-            hf_cache_owner=self._hf_owner(),
-        )
-        labels = Labels(
-            serve_id=req.serve_id, node_id=self.node_id, owner=req.owner, repo=req.repo, sha=req.sha
-        )
-        try:
-            with open(_inside(checkout, "sparkline.toml"), "rb") as f:
-                raw = f.read(MAX_MANIFEST_BYTES + 1)
-            if hashlib.sha256(raw).hexdigest() != req.manifest_sha256:
+
+        def _read_and_plan() -> tuple[Manifest, list[Step]]:
+            paths = HostPaths(
+                hf_cache=self.hf_cache,
+                cache=str(self.root / "cache" / req.repo),
+                checkout=str(checkout),
+                hf_cache_owner=self._hf_owner(),
+            )
+            labels = Labels(
+                serve_id=req.serve_id, node_id=self.node_id, owner=req.owner, repo=req.repo, sha=req.sha
+            )
+            try:
+                with open(_inside(checkout, "sparkline.toml"), "rb") as f:
+                    raw = f.read(MAX_MANIFEST_BYTES + 1)
+                if hashlib.sha256(raw).hexdigest() != req.manifest_sha256:
+                    raise Rejected(
+                        409,
+                        Problem(
+                            message=f"{self.node_id} got a different sparkline.toml than the console checked",
+                            cause="GitHub rewrites a file in an archive when `.gitattributes` marks it "
+                            "`export-subst`, so the archive does not hold the file of the commit",
+                            fix="Remove that attribute from the recipe repository and push",
+                        ),
+                    )
+                m = parse_manifest(raw)
+                steps = plan_steps(m, req.facts, paths, labels, bool(self.hf_token))
+            except RecipeError as e:
+                raise Rejected(422, e.problem) from None
+            except OSError as e:
                 raise Rejected(
-                    409,
+                    422,
                     Problem(
-                        message=f"{self.node_id} got a different sparkline.toml than the console checked",
-                        cause="GitHub rewrites a file in an archive when `.gitattributes` marks it "
-                        "`export-subst`, so the archive does not hold the file of the commit",
-                        fix="Remove that attribute from the recipe repository and push",
+                        message="sparkline.toml cannot be read",
+                        cause=str(e),
+                        fix="Make it a regular file at the root of the recipe repository",
                     ),
-                )
-            m = parse_manifest(raw)
-            steps = plan_steps(m, req.facts, paths, labels, bool(self.hf_token))
-        except RecipeError as e:
-            raise Rejected(422, e.problem) from None
-        except OSError as e:
-            raise Rejected(
-                422,
-                Problem(
-                    message="sparkline.toml cannot be read",
-                    cause=str(e),
-                    fix="Make it a regular file at the root of the recipe repository",
-                ),
-            ) from None
-        used = [f.src for f in m.container.files]
-        used += [path for b in m.image.build for path in (b.dockerfile, b.context)]
-        for rel in used:
-            _inside(checkout, rel)
-        return m, steps
+                ) from None
+            used = [f.src for f in m.container.files]
+            used += [path for b in m.image.build for path in (b.dockerfile, b.context)]
+            for rel in used:
+                _inside(checkout, rel)
+            return m, steps
+
+        return await asyncio.to_thread(_read_and_plan)
 
     def _hf_owner(self) -> str | None:
         """Who owns the Hugging Face cache, so a download leaves its files theirs. None when the agent
@@ -539,14 +606,20 @@ class ServeRunner:
         it, so a directory with a checkout's name is always a whole one, and is reused."""
         checkouts = self.root / "checkouts"
         dest = checkouts / f"{req.repo}-{req.sha}"
-        if dest.is_dir():
-            os.utime(dest)  # in use: it outlives the checkouts that are not
+
+        def _reuse_if_present() -> bool:
+            if dest.is_dir():
+                os.utime(dest)  # in use: it outlives the checkouts that are not
+                return True
+            checkouts.mkdir(parents=True, exist_ok=True)
+            return False
+
+        if await asyncio.to_thread(_reuse_if_present):
             return dest
-        checkouts.mkdir(parents=True, exist_ok=True)
         with contextlib.suppress(Failed):  # Docker did not answer: what is in use is unknown, remove nothing
             held = {f"{m[2]}-{m[3]}" for c in await self._ps() if (m := _RECIPE.fullmatch(c.recipe))}
             await asyncio.to_thread(_prune, checkouts, held | {dest.name})
-        tmp = Path(tempfile.mkdtemp(dir=checkouts, prefix=".fetch-"))
+        tmp = Path(await asyncio.to_thread(tempfile.mkdtemp, dir=checkouts, prefix=".fetch-"))
         try:
             await self._download(req, tmp / "repo.tar.gz")
             try:
@@ -561,7 +634,7 @@ class ServeRunner:
                     ),
                 ) from None
             except (tarfile.TarError, OSError, ValueError) as e:
-                if not dest.is_dir():  # else another request fetched the same commit meanwhile
+                if not await asyncio.to_thread(dest.is_dir):  # else another request fetched the same commit
                     raise Rejected(
                         422,
                         Problem(
@@ -601,7 +674,8 @@ class ServeRunner:
                 if r.status_code != 200:
                     raise unfetched(f"HTTP {r.status_code} for {url}")
                 size = 0
-                with open(to, "wb") as f:
+                f = await asyncio.to_thread(open, to, "wb")
+                try:
                     async for chunk in r.aiter_bytes():
                         size += len(chunk)
                         if size > CHECKOUT_MAX_BYTES:
@@ -613,7 +687,9 @@ class ServeRunner:
                                     fix="Keep weights and other large files out of the recipe repository",
                                 ),
                             )
-                        f.write(chunk)
+                        await asyncio.to_thread(f.write, chunk)
+                finally:
+                    await asyncio.to_thread(f.close)
         except (TimeoutError, httpx.TimeoutException):
             raise unfetched(f"{url} did not arrive within {FETCH_TIMEOUT_S:.0f} s") from None
         except httpx.HTTPError as e:
@@ -631,6 +707,8 @@ class ServeRunner:
         st.phase = _phase(status, step, serve.steps)
         if status in ("stopped", "failed"):
             st.finished_ts = time.time()
+        if serve is self._serve:
+            self._sync_coordinator()
         self._changed(serve, immediate=True)
 
     async def _drive(self, serve: _Serve) -> None:
@@ -675,7 +753,8 @@ class ServeRunner:
             )
 
         def note(line: str) -> None:
-            st.log_tail = [*st.log_tail, line][-LOG_TAIL:]
+            serve.log_lines.append(line)
+            st.log_tail = list(serve.log_lines)
             self._changed(serve)
 
         rc, lines = await self._exec(step.argv, note=note, token=isinstance(step, Download | Run))
@@ -741,10 +820,16 @@ class ServeRunner:
         answers, on a worker rank, and when the recipe's checkout is gone, so nothing says where to ask."""
         if st.rank != 0:
             return None
-        try:
-            with open(self.root / "checkouts" / f"{st.repo}-{st.sha}" / "sparkline.toml", "rb") as f:
-                m = parse_manifest(f.read(MAX_MANIFEST_BYTES + 1))
-        except (OSError, RecipeError):
+
+        def _read_manifest() -> Manifest | None:
+            try:
+                with open(self.root / "checkouts" / f"{st.repo}-{st.sha}" / "sparkline.toml", "rb") as f:
+                    return parse_manifest(f.read(MAX_MANIFEST_BYTES + 1))
+            except (OSError, RecipeError):
+                return None
+
+        m = await asyncio.to_thread(_read_manifest)
+        if m is None:
             return None
         step = Ready(port=m.port, path=m.ready_path, timeout_s=m.start_timeout_min * 60)
         with contextlib.suppress(httpx.HTTPError):
@@ -772,15 +857,11 @@ class ServeRunner:
             return
         self._to(serve, "stopped")
         self._serve = None
+        self._sync_coordinator()
 
     async def _settle(self, cleanup: Coroutine[Any, Any, None]) -> None:
-        """Run a cleanup to its end even when this task is cancelled meanwhile."""
-        task = asyncio.ensure_future(cleanup)
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            await task
-            raise
+        """Run a cleanup to its end even when this task is cancelled repeatedly meanwhile."""
+        await shielded_cleanup(cleanup, "serve cleanup")
 
     # -- Docker ----------------------------------------------------------------------------------------
     async def _look(self) -> list[_Container]:
@@ -812,7 +893,10 @@ class ServeRunner:
                     serve.steps = [loading]
                     state.status, state.phase = "starting", _phase("starting", loading, serve.steps)
                 serve.task = asyncio.create_task(self._drive(serve) if loading else self._watch(serve))
+                self._sync_coordinator()
                 self._changed(serve, immediate=True)
+            else:
+                self._sync_coordinator()
         if serve.state.status == "serving" and c.state != "running":
             await self._tail(serve, c.name)
             self._to(serve, "failed", error=self._exited(c, serve.state.log_tail))
@@ -838,8 +922,10 @@ class ServeRunner:
 
     async def _tail(self, serve: _Serve, name: str) -> None:
         rc, lines = await self._exec(["docker", "logs", "--tail", str(LOG_TAIL), name], timeout=30)
-        if rc == 0 and lines[-LOG_TAIL:] != serve.state.log_tail:
-            serve.state.log_tail = lines[-LOG_TAIL:]
+        tail = lines[-LOG_TAIL:]
+        if rc == 0 and tail != serve.state.log_tail:
+            serve.log_lines = deque(tail, maxlen=LOG_TAIL)
+            serve.state.log_tail = list(serve.log_lines)
             self._changed(serve)
 
     async def _remove(self, serve_id: str) -> None:
@@ -892,48 +978,18 @@ class ServeRunner:
                     note(line)
 
         try:
-            proc = await asyncio.create_subprocess_exec(
-                self.docker,
-                *argv[1:],
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                start_new_session=True,
+            rc, timed_out, _ = await run_command_lines(
+                [self.docker, *argv[1:]],
+                on_line=take,
+                timeout=timeout,
+                kill_grace_s=self.kill_grace_s,
                 env=env,
             )
         except OSError as e:
             return 127, [str(e)]
-        assert proc.stdout is not None
-        try:
-            async with asyncio.timeout(timeout):
-                rest = b""
-                while chunk := await proc.stdout.read(2**16):
-                    # A progress bar redraws its line with "\r" and may never end it.
-                    *whole, rest = re.split(rb"[\r\n]", rest + chunk)
-                    for raw in whole:
-                        take(raw)
-                    rest = rest[-4096:]
-                take(rest)
-                return await proc.wait(), list(lines)
-        except TimeoutError:
+        if timed_out:
             return 124, [*lines, f"docker did not answer within {timeout:.0f} s"]
-        finally:
-            await self._terminate(proc)
-
-    async def _terminate(self, proc: asyncio.subprocess.Process) -> None:
-        """SIGTERM the process group of a command that still runs, SIGKILL it after the grace period."""
-        if proc.returncode is not None:
-            return
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGTERM)
-        try:
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(asyncio.shield(proc.wait()), self.kill_grace_s)
-        finally:  # also when cancelled during the grace wait: a CLI that ignores SIGTERM must not stay
-            if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                await proc.wait()
+        return rc, list(lines)
 
     # -- problems --------------------------------------------------------------------------------------
     def _exited(self, c: _Container | None, lines: list[str], when: str = "") -> Problem:
@@ -970,22 +1026,10 @@ class ServeRunner:
 
     # -- publishing ------------------------------------------------------------------------------------
     def _changed(self, serve: _Serve, immediate: bool = False) -> None:
-        now = time.monotonic()
-        if immediate or now - self._last_pub >= PUBLISH_MIN_S:
-            self._publish_now(serve)
-        elif self._pending is None:
-            delay = PUBLISH_MIN_S - (now - self._last_pub)
-            self._pending = asyncio.get_running_loop().call_later(delay, self._publish_now, serve)
+        self._pub.schedule(serve, immediate=immediate)
 
-    def _publish_now(self, serve: _Serve) -> None:
-        if self._pending is not None:
-            self._pending.cancel()
-            self._pending = None
-        self._last_pub = time.monotonic()
+    def _publish_serve(self, serve: _Serve) -> None:
         msg = (
             f'{{"type":"serve","node_id":{json.dumps(self.node_id)},"serve":{serve.state.model_dump_json()}}}'
         )
-        try:
-            self.publish(msg)
-        except Exception:
-            log.exception("publishing serve state failed")
+        self.publish(msg)

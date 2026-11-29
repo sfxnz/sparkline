@@ -7,8 +7,8 @@ import { Panel } from '../../design/components/Panel';
 import { Skeleton } from '../../design/components/Skeleton';
 import { Stat } from '../../design/components/Stat';
 import { notReported, type NotReported } from '../../lib/capabilities';
+import { DASH, tempParts, wattsParts, type Formatter } from '../../lib/format';
 import { everyGpuSilent, gpuIndexes, gpuSetGap, nodeGpuKey, notResponding, type SilentFor } from '../../lib/gpu';
-import { tempParts, wattsParts, type Formatter } from '../../lib/format';
 import { dataOf } from '../../lib/loadable';
 import type { NodeInfo, Sample } from '../../lib/types';
 import { silentForOf } from '../../store/attention';
@@ -16,23 +16,24 @@ import { useCluster } from '../../store/cluster';
 import { useLatest, type LiveStore } from '../../store/live';
 import { usePrefs } from '../../store/prefs';
 import { ChartPanelSkeleton, StatSkeleton } from '../placeholders';
-import { energyKeys, formatEnergyCost, formatKwh, joulesToKwh, stopsText } from '../shared/energy';
-import { useRangeHistory } from '../shared/live';
+import { energyKeys, formatEnergyCost, joulesToKwh, kwhParts, stopsText } from '../shared/energy';
+import { lastKnown, useLiveDerived, useNodeFreshness, useRangeHistory, useSpanEnergy } from '../shared/live';
 import { sameGap } from '../shared/totalGap';
-import { useLiveDerived, useSpanEnergy, useStaleSince } from './partsC/hooks';
+import { useStaleSince } from './parts/hooks';
 import { CollectorErrors } from './parts/Notices';
 import { NowLabel } from './parts/NowLabel';
+import { EnergyPanel, PowerPanel, useGpuStops } from './parts/Power';
+import { SensorGroupPanel } from './parts/SensorGroup';
 import { NodeTempFooter } from './parts/TempFooter';
+import { buildGroups, hottest, type SensorGroup } from './parts/thermal';
 import { useNodeGpuGap } from './parts/useGpuGap';
-import { EnergyPanel, PowerPanel, useGpuStops } from './partsC/Power';
-import { SensorGroupPanel } from './partsC/SensorGroup';
-import { buildGroups, hottest, type SensorGroup } from './partsC/thermal';
-import './partsC/partsC.css';
+import './parts/node.css';
+
+const rpmParts: Formatter = (rpm) => (Number.isFinite(rpm) ? { value: Math.round(rpm).toString(), unit: 'RPM' } : { value: DASH, unit: '' });
 
 export default function Thermals({ nodeId }: { nodeId: string }) {
   const info = useCluster((s) => s.nodes[nodeId]?.info ?? null);
-  const status = useCluster((s) => s.nodes[nodeId]?.status);
-  const hasSample = useLiveDerived(nodeId, useCallback((st: LiveStore) => st.lastTs(nodeId) !== null, [nodeId]), Object.is);
+  const { hasData, waiting } = useNodeFreshness(nodeId);
   const range = usePrefs((s) => s.timeRange);
   const { stale, updatedAt } = useStaleSince(nodeId);
   const groups = useMemo(() => buildGroups(info), [info]);
@@ -41,14 +42,17 @@ export default function Thermals({ nodeId }: { nodeId: string }) {
   // Board sensors come from hwmon; the GPU's temperature, power and energy come from NVML and still read without it.
   const sensorGap = notReported(info, 'temp');
 
-  if (!info || (!hasSample && (status === 'connecting' || status === 'online' || !status))) return <ThermalsSkeleton />;
-  if (!hasSample) {
+  if ((!info || !hasData) && waiting) return <ThermalsSkeleton />;
+  if (!info || !hasData) {
     return (
-      <Panel label="Thermals">
-        <EmptyState icon={Thermometer} title={`No readings from ${nodeId} yet`}>
-          Temperatures and power appear here as soon as the agent on {nodeId} sends its first sample.
-        </EmptyState>
-      </Panel>
+      <div className="view tp">
+        <CollectorErrors nodeId={nodeId} only={['gpu', 'thermal']} />
+        <Panel label="Thermals">
+          <EmptyState icon={Thermometer} title={`No readings from ${nodeId} yet`}>
+            Temperatures and power appear here as soon as the agent on {nodeId} sends its first sample.
+          </EmptyState>
+        </Panel>
+      </div>
     );
   }
 
@@ -77,6 +81,23 @@ export default function Thermals({ nodeId }: { nodeId: string }) {
 const sameHot = (a: { label: string; c: number } | null, b: { label: string; c: number } | null) =>
   a === b || (a !== null && b !== null && a.label === b.label && Math.round(a.c) === Math.round(b.c));
 
+const sameFan = (a: { rpm: number; count: number } | null, b: { rpm: number; count: number } | null) =>
+  a === b || (a !== null && b !== null && Math.round(a.rpm) === Math.round(b.rpm) && a.count === b.count);
+
+/** Read the fastest reported fan RPM from `fan.*` keys in the node's live buffer, if any. */
+function readFans(st: LiveStore, nodeId: string): { rpm: number; count: number } | null {
+  let max: number | null = null;
+  let count = 0;
+  for (const k of st.keys(nodeId)) {
+    if (!k.startsWith('fan.')) continue;
+    const v = lastKnown(st, nodeId, k)?.value;
+    if (v == null || !Number.isFinite(v)) continue;
+    count++;
+    if (max === null || v > max) max = v;
+  }
+  return max === null ? null : { rpm: max, count };
+}
+
 /** The one-glance answer: what is hottest, how close the GPU is to slowing down, what it draws, what today cost. */
 function ThermalHeader({ nodeId, groups, stale, updatedAt, sensorGap }: { nodeId: string; groups: SensorGroup[]; stale: boolean; updatedAt: number | null; sensorGap: NotReported | null }) {
   const info = useCluster((s) => s.nodes[nodeId]?.info);
@@ -85,9 +106,11 @@ function ThermalHeader({ nodeId, groups, stale, updatedAt, sensorGap }: { nodeId
   const powerKey = nodeGpuKey(info, 'power_w');
   const gpuTemp = useLiveDerived(nodeId, useCallback((st: LiveStore) => st.latestValue(nodeId, tempKey), [nodeId, tempKey]), Object.is);
   const gpuPower = useLiveDerived(nodeId, useCallback((st: LiveStore) => st.latestValue(nodeId, powerKey), [nodeId, powerKey]), Object.is);
+  const fan = useLiveDerived(nodeId, useCallback((st: LiveStore) => readFans(st, nodeId), [nodeId]), sameFan);
   const anySensor = groups.some((g) => g.sensors.some((s) => !notReported(info, s.key)));
   const tempGap = useNodeGpuGap(nodeId, 'temp_c');
   const powerGap = useNodeGpuGap(nodeId, 'power_w');
+  const fanGap = notReported(info, 'fan');
   const energySilent = useLatest(nodeId, useCallback((s: Sample | null) => energyGpusSilent(info, s, silentForOf(nodeId, info)), [nodeId, info]), sameGap);
 
   return (
@@ -107,7 +130,16 @@ function ThermalHeader({ nodeId, groups, stale, updatedAt, sensorGap }: { nodeId
         />
         <Stat label="GPU power" value={gpuPower} format={wattsParts} stale={stale} updatedAt={updatedAt} unsupported={powerGap} reporting={!stale} footer="GPU rail only" />
         <EnergyToday nodeId={nodeId} silent={energySilent} />
-        <Stat label="Fans" value={null} format={wattsParts} unsupported={notReported(info, 'fan')} reporting />
+        <Stat
+          label="Fans"
+          value={fan?.rpm ?? null}
+          format={rpmParts}
+          stale={stale}
+          updatedAt={updatedAt}
+          unsupported={fanGap}
+          reporting={!stale}
+          footer={fan && fan.count > 1 ? `Fastest of ${fan.count} fans` : undefined}
+        />
       </div>
     </Panel>
   );
@@ -118,23 +150,18 @@ function energyGpusSilent(info: NodeInfo | null | undefined, s: Sample | null, s
   return more.length ? everyGpuSilent(info, s, silentFor) : notResponding(info, s, only, silentFor);
 }
 
-/** kWh in, always shown in kWh (3 significant figures), like the Overview's "Today": one unit for a figure that
- *  grows all day, so it never seems to drop when it crosses 1 kWh. */
-const kwhParts: Formatter = (kwh) => {
-  const t = formatKwh(kwh * 3.6e6).split(/\s/);
-  return { value: t[0] ?? '', unit: t[1] ?? 'kWh' };
-};
-
 function EnergyToday({ nodeId, silent }: { nodeId: string; silent: NotReported | null }) {
   const settings = useCluster((s) => s.cluster?.settings);
   const info = useCluster((s) => s.nodes[nodeId]?.info);
-  const today = useSpanEnergy(nodeId, energyKeys(info), 'today');
+  const declared = gpuSetGap(info, 'energy_j', 'every');
+  const keys = useMemo(() => energyKeys(info), [info]);
+  const poll = !declared && keys.length > 0;
+  const today = useSpanEnergy(nodeId, keys, 'today', undefined, poll);
   const stops = useGpuStops(nodeId, info);
-  const j = dataOf(today);
+  const j = poll ? dataOf(today) : null;
   const cost = j == null || !settings ? undefined : `${formatEnergyCost(j, settings.energy_rate_per_kwh, settings.currency)} so far`;
   const counted = stops.length ? stopsText(stops) : undefined;
-  const declared = gpuSetGap(info, 'energy_j', 'every');
-  if (today.state === 'loading' && !declared) {
+  if (poll && today.state === 'loading') {
     return (
       <div className="stat stat--md" aria-busy="true">
         <div className="stat__label">GPU energy today</div>
@@ -148,8 +175,8 @@ function EnergyToday({ nodeId, silent }: { nodeId: string; silent: NotReported |
       value={j == null ? null : joulesToKwh(j)}
       format={kwhParts}
       unsupported={declared ?? (j == null ? silent : null)}
-      reporting={'data' in today}
-      footer={today.state === 'error' ? 'History unavailable' : [cost, counted].filter(Boolean).join(' · ') || undefined}
+      reporting={!poll || 'data' in today}
+      footer={poll && today.state === 'error' ? 'History unavailable' : [cost, counted].filter(Boolean).join(' · ') || undefined}
     />
   );
 }
@@ -170,7 +197,7 @@ function ThermalsSkeleton() {
         <ChartPanelSkeleton title="GPU" height={260} />
         <ChartPanelSkeleton title="SoC · ACPI zones" height={260} />
         <ChartPanelSkeleton title="NVMe" height={260} />
-        <ChartPanelSkeleton title="ConnectX-7" height={260} />
+        <ChartPanelSkeleton title="Network" height={260} />
       </div>
     </div>
   );

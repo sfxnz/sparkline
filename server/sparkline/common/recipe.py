@@ -95,11 +95,12 @@ Sha = Annotated[
         _matches(r"[0-9a-f]{40}"),
     ),
 ]
+_HF_PART = r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}"
 HfRepoId = Annotated[
     str,
     _checked(
-        "must be a Hugging Face repository id, `org/name`",
-        _matches(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*"),
+        "must be a Hugging Face repository id, `org/name` (at most 96 characters per part, no `..`)",
+        lambda v: re.fullmatch(rf"{_HF_PART}/{_HF_PART}", v, re.ASCII) is not None and ".." not in v,
     ),
 ]
 EnvName = Annotated[

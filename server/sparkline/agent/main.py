@@ -98,7 +98,7 @@ def main(argv: list[str] | None = None) -> int:
         bench = BenchRunner(
             cfg.node_id,
             lambda: info,
-            lambda: sampler.latest,
+            sampler.latest_getter() if hasattr(sampler, "latest_getter") else (lambda: sampler.latest),
             sampler.publish,
             cfg.bench_image,
             cfg.bench_dir,
@@ -142,6 +142,7 @@ def main(argv: list[str] | None = None) -> int:
             app, host=host, port=cfg.port, log_level=a.log_level, access_log=False, ws_ping_interval=None
         )
     finally:
+        # Idempotent: also called from lifespan shutdown, and ensures cleanup if uvicorn exits early.
         collectors.close()
     return 0
 

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { announce } from '../../../design/components/LiveAnnouncer';
 import type { BenchRun, NodeBenchState } from '../../../lib/types';
@@ -229,12 +229,13 @@ describe('after the run', () => {
     expect(container.ownerDocument.querySelector('dialog b, dialog img, dialog script')).toBeNull();
   });
 
-  it('counts the score up from zero for a run seen finishing here, and says the result once', () => {
+  it('counts the score up from zero for a run seen finishing here, and says the result once', async () => {
     const { rerender } = show(evalRun({ id: 'te-x', done: 68, now: NOW }));
     vi.mocked(announce).mockClear();
     rerender(<ToolEvalSection run={evalRun({ id: 'te-x', status: 'succeeded' })} spec={undefined} />);
-    // The result view mounts already knowing: the ring starts at 0 and climbs to the score on the next frame.
-    expect(document.querySelector('.te-ring__num')).toHaveTextContent(/^0$/);
+    // The result view mounts with enterFrom={0}: it does not snap straight to 88, then climbs to 88 on animation frames.
+    expect(document.querySelector('.te-ring__num')).not.toHaveTextContent(/^88$/);
+    await waitFor(() => { expect(document.querySelector('.te-ring__num')).toHaveTextContent(/^88$/); });
     expect(announce).toHaveBeenCalledTimes(1);
     expect(announce).toHaveBeenCalledWith('Tool-calling score 88%, rated Good.', 'warning');
   });

@@ -3,15 +3,30 @@
 // charted once, in the run's telemetry panel; these charts share its time range and start/end rules.
 import { useMemo } from 'react';
 import { Panel } from '../../design/components/Panel';
+import { useNow } from '../../design/useNow';
 import { formatFreq, formatPercent, formatTemp } from '../../lib/format';
 import { decodeThrottle } from '../../lib/throttle';
 import type { BenchRun } from '../../lib/types';
-import { serverNow } from '../../store/cluster';
-import { alignByNode, formatValue, parseRunSeries, SOAK_MIN_SPAN_S, soakStats, TELEMETRY_PREFIX, withSoakResults, type NodeSeries, type SoakStats } from './model';
-import { RunChart } from './RunChart';
+import { useCluster } from '../../store/cluster';
+import {
+  alignByNode,
+  elapsed,
+  formatValue,
+  isActive,
+  parseRunSeries,
+  projectedTotal,
+  SOAK_MIN_SPAN_S,
+  soakStats,
+  TELEMETRY_PREFIX,
+  withSoakResults,
+  type NodeSeries,
+  type SoakStats,
+} from './model';
+import { RunChart, type ChartSeries } from './RunChart';
 import { runFrame, runMarkers } from './RunTelemetry';
 
 const CHARTS = [{ kind: 'tflops', title: 'Throughput', format: (n: number) => `${formatValue(n)} TFLOPS` }] as const;
+const EMPTY_VALUES: readonly (number | null)[] = [];
 
 /** While a run is active the console keeps each node's series in node_states; it copies them into run.series
  * ("<node>.<key>") when the run finishes. */
@@ -20,13 +35,38 @@ function withLiveSeries(run: BenchRun): BenchRun {
   return live.length ? { ...run, series: { ...Object.fromEntries(live), ...run.series } } : run;
 }
 
-export function SoakPanel({ run, expected }: { run: BenchRun; expected: number }) {
+export function SoakPanel({ run, estimate = null, expected }: { run: BenchRun; estimate?: number | null; expected?: number }) {
+  const active = isActive(run.status);
+  // Only subscribe to the 1 Hz clock while the soak is running; completed soaks do 0 renders/sec.
+  const nowMs = useNow(1000, active);
   const parsed = useMemo(() => parseRunSeries(withLiveSeries(run)), [run]);
-  const nodes = run.nodes.filter((n) => parsed.byNode[n]);
+  const nodes = useMemo(() => run.nodes.filter((n) => parsed.byNode[n]), [run.nodes, parsed]);
   const aligned = useMemo(() => {
     const per: NodeSeries[] = nodes.map((node) => ({ node, ts: parsed.ts[node] ?? [], values: Object.fromEntries(CHARTS.map((c) => [c.kind, parsed.byNode[node]?.[c.kind] ?? []])) }));
     return alignByNode(per, CHARTS.map((c) => c.kind));
   }, [nodes, parsed]);
+
+  const saved = useMemo(() => Object.keys(run.series).some((k) => k.startsWith(TELEMETRY_PREFIX)), [run.series]);
+  const xRange = useMemo((): [number, number] => {
+    const now = active ? nowMs / 1000 + useCluster.getState().clockOffset : (run.finished_ts ?? run.started_ts ?? run.created_ts);
+    const exp = expected ?? (estimate === null ? elapsed(run, now) : projectedTotal(run, now, estimate));
+    return runFrame(run, now, exp, saved);
+  }, [active, nowMs, run, expected, estimate, saved]);
+  const markers = useMemo(() => runMarkers(run), [run]);
+
+  const statsByNode = useMemo(
+    () => nodes.map((n) => ({ node: n, stats: withSoakResults(soakStats(parsed.ts[n] ?? [], parsed.byNode[n] ?? {}), run.results, n) })),
+    [nodes, parsed, run.results],
+  );
+
+  const visibleCharts = useMemo(
+    () =>
+      CHARTS.filter((c) => nodes.some((n) => parsed.byNode[n]?.[c.kind]?.length)).map((c) => ({
+        chart: c,
+        series: nodes.map((n, i): ChartSeries => ({ label: n, values: aligned.byKey[c.kind]?.[i] ?? EMPTY_VALUES })),
+      })),
+    [nodes, parsed, aligned],
+  );
 
   if (!nodes.length) {
     return (
@@ -35,23 +75,20 @@ export function SoakPanel({ run, expected }: { run: BenchRun; expected: number }
       </Panel>
     );
   }
-  const saved = Object.keys(run.series).some((k) => k.startsWith(TELEMETRY_PREFIX));
-  const xRange = runFrame(run, serverNow(), expected, saved); // the same frame as the telemetry charts above
-  const markers = runMarkers(run);
 
   return (
     <Panel title="Soak analysis" subtitle="From the series recorded during the run">
       <div className="bench-soak">
-        {nodes.map((n) => (
-          <SoakStatsRow key={n} node={n} multi={nodes.length > 1} stats={withSoakResults(soakStats(parsed.ts[n] ?? [], parsed.byNode[n] ?? {}), run.results, n)} />
+        {statsByNode.map(({ node, stats }) => (
+          <SoakStatsRow key={node} node={node} multi={nodes.length > 1} stats={stats} />
         ))}
         <div className="bench-telemetry">
-          {CHARTS.filter((c) => nodes.some((n) => parsed.byNode[n]?.[c.kind]?.length)).map((c) => (
+          {visibleCharts.map(({ chart: c, series }) => (
             <RunChart
               key={c.kind}
               title={c.title}
               ts={aligned.ts}
-              series={nodes.map((n, i) => ({ label: n, values: aligned.byKey[c.kind]?.[i] ?? [] }))}
+              series={series}
               format={c.format}
               xRange={xRange}
               markers={markers}

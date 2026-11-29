@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import time
@@ -10,7 +11,8 @@ from typing import Literal
 
 from ...common.schema import SensorInfo, TempSample, Unsupported
 from ..sources import RootFs, Sources
-from . import SLOW_EVERY_S, Caps, slow_due
+from . import SLOW_EVERY_S, Caps, PeriodicCache
+from .net import nic_model
 
 # A read of these is a command to the device (NVMe admin command, Wi-Fi firmware query).
 SLOW_GROUPS = ("nvme", "wireless")
@@ -37,6 +39,7 @@ class Chip:
     temps: dict[int, tuple[str | None, float | None]] = field(default_factory=dict)  # idx -> (label, crit_c)
     path: str = ""
     nic: str | None = None  # mlx5: sys_image_guid shared by all PCI functions of one ConnectX chip
+    nic_model: str | None = None  # PCI-derived NIC model (e.g. "ConnectX-7") when known
 
 
 def _slug(s: str) -> str:
@@ -91,7 +94,8 @@ def build_sensors(chips: list[Chip]) -> list[tuple[SensorInfo, list[tuple[str, i
             elif chip.name == "mlx5":
                 n = counters.get(chip.name, 0)
                 counters[chip.name] = n + 1
-                sid, text, group = f"mlx5.{n}", "ConnectX-7 ASIC" + (f" {n + 1}" if n else ""), "nic"
+                model = chip.nic_model or "Mellanox NIC"
+                sid, text, group = f"mlx5.{n}", f"{model} ASIC" + (f" {n + 1}" if n else ""), "nic"
             elif chip.name == "nvme":
                 sid = f"{prefix}.{_slug(label) if label else f'temp{idx}'}"
                 text, group = f"NVMe {label or f'temp{idx}'}", "nvme"
@@ -149,13 +153,21 @@ def scan_hwmon(fs: RootFs) -> tuple[list[Chip], int, bool]:
         if temps:
             dev = fs.realpath(f"{h}/device") if fs.exists(f"{h}/device") else h
             guids = fs.glob(f"{dev}/infiniband/*/sys_image_guid")
+            chip_name = fs.read_once(f"{h}/name") or os.path.basename(h)
+            model = None
+            if chip_name == "mlx5":
+                vendor = fs.read_once(f"{dev}/vendor")
+                device_id = fs.read_once(f"{dev}/device")
+                if vendor and device_id:
+                    model = nic_model(vendor, device_id)
             chips.append(
                 Chip(
-                    name=fs.read_once(f"{h}/name") or os.path.basename(h),
+                    name=chip_name,
                     device=dev,
                     temps=temps,
                     path=h,
                     nic=fs.read_once(guids[0]) if guids else None,
+                    nic_model=model,
                 )
             )
     return chips, fans, power
@@ -178,7 +190,11 @@ class ThermalCollector:
             s.id for s, members in built if any(feeds_cpu_temp(by_path[p], i) for p, i in members)
         ]
         self._last: dict[str, float | None] = {}
-        self._slow_t = -SLOW_EVERY_S
+        self._slow_caches: dict[str, PeriodicCache[float]] = {
+            sid: PeriodicCache(SLOW_EVERY_S, fast_retries_on_none=1)
+            for sid, is_slow, _ in self._paths
+            if is_slow
+        }
         no_sensors = "No temperature sensors exposed (hwmon)"
         self._caps: dict[str, Unsupported | None] = {
             **(
@@ -218,11 +234,12 @@ class ThermalCollector:
 
     def collect(self) -> dict:
         now = time.monotonic()
-        slow = slow_due(self._slow_t, now)
-        if slow:
-            self._slow_t = now
         for sid, is_slow, paths in self._paths:
-            if slow or not is_slow or self._last.get(sid) is None:
+            if is_slow:
+                self._last[sid] = self._slow_caches[sid].get(
+                    now, functools.partial(_first_reading, self.fs, paths)
+                )
+            else:
                 self._last[sid] = _first_reading(self.fs, paths)
         cpu = [c for sid in self._cpu_ids if (c := self._last[sid]) is not None]
         return {

@@ -1,9 +1,10 @@
 // /benchmarks/runs/:id — one run: live progress with telemetry overlaid, cancellation, then the completion moment,
 // results against the baseline, soak analysis, metadata, export, share card and delete.
-import { ArrowLeft, CircleSlash, Download, ImageDown, RotateCw, ScrollText, Square, Star, Trash2 } from 'lucide-react';
+import { CircleSlash, Download, ImageDown, RotateCw, ScrollText, Square, Star, Trash2 } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link, useLocation } from 'wouter';
 import { AnimatedNumber } from '../../design/components/AnimatedNumber';
+import { ProblemBanner } from '../../design/components/Banner';
 import { Button } from '../../design/components/Button';
 import { ConfirmDialog } from '../../design/components/Dialog';
 import { EmptyState } from '../../design/components/EmptyState';
@@ -14,13 +15,12 @@ import { Table, type Column } from '../../design/components/Table';
 import { useNow } from '../../design/useNow';
 import { benchApi, problemOf } from '../../lib/api';
 import type { BenchResult, BenchRun, BenchSpec, Problem } from '../../lib/types';
-import { useCluster } from '../../store/cluster';
 import { useBench } from '../../store/bench';
-import { ProblemBanner } from '../alerts/parts/Banner';
-import { listNodes } from '../overview/model';
+import { useCluster } from '../../store/cluster';
 import { PENDING_PREFIX, runPath, useCatalog, useRun, useRunList } from './hooks';
 import {
   aboutDuration,
+  baselineCoverage,
   cancelSentence,
   elapsed,
   eta,
@@ -29,7 +29,7 @@ import {
   isActive,
   isSmoke,
   isUnsupported,
-  baselineCoverage,
+  listNodes,
   metaLabel,
   metaText,
   MODELLED_FIGURES,
@@ -41,23 +41,24 @@ import {
   nodeMeta,
   nodesText,
   notDgxSpark,
-  servedParts,
-  signedFormat,
-  unitText,
   orderedMeta,
-  paramText,
   paramParts,
+  paramText,
   projectedTotal,
   resultDelta,
   resultText,
   runEstimate,
   runGpuParts,
   runLog,
+  safeIsoTime,
+  servedParts,
+  signedFormat,
   stopwatch,
   unestimatedRunNodes,
+  unitText,
   valueWithUnit,
 } from './model';
-import { BetterHint, DeltaBadge, ModelledNote, RunStatusPill } from './parts';
+import { BackLink, BetterHint, DeltaBadge, ModelledNote, RunStatusPill } from './parts';
 import { RunTelemetry } from './RunTelemetry';
 import { ShareCardDialog } from './ShareCard';
 import { SoakPanel } from './SoakPanel';
@@ -66,7 +67,7 @@ import { ToolEvalSection } from './tooleval/ToolEvalSection';
 
 export function RunView({ id }: { id: string }) {
   const { run, missing, gone, refetch } = useRun(id);
-  const { load } = useCatalog();
+  const { load } = useCatalog({ poll: false });
   useRunList(); // the other runs: which one is the current baseline
   const spec = load.state === 'ready' ? load.data.find((s) => s.id === run?.bench_id) : undefined;
 
@@ -100,15 +101,6 @@ export function RunView({ id }: { id: string }) {
   return <RunBody key={run.id} run={run} spec={spec} />;
 }
 
-function BackLink() {
-  return (
-    <Link href="/benchmarks" className="bench-back">
-      <ArrowLeft aria-hidden="true" />
-      All benchmarks
-    </Link>
-  );
-}
-
 function RunSkeleton() {
   return (
     <div className="view" aria-busy="true">
@@ -124,38 +116,32 @@ function RunSkeleton() {
 
 function RunBody({ run, spec }: { run: BenchRun; spec: BenchSpec | undefined }) {
   const [, navigate] = useLocation();
-  const now = useNow(1000) / 1000 + useCluster.getState().clockOffset;
   const settingPct = useCluster((s) => s.cluster?.settings.regression_pct ?? 5);
   // The threshold the console flagged this run's regressions with; the setting may have changed since.
   const regressionPct = typeof run.metadata.regression_pct === 'number' ? run.metadata.regression_pct : settingPct;
   const active = isActive(run.status);
   // The agents' own estimate for these exact parameters once they report it, else the catalog-based guess (a minute
   // until the catalog loads); none when a node's agent gives none.
-  const estimate = runEstimate(run, spec);
-  const expected = estimate === null ? elapsed(run, now) : projectedTotal(run, now, estimate);
+  const estimate = useMemo(() => runEstimate(run, spec), [run, spec]);
   const name = spec?.name ?? run.bench_id;
   const pending = run.id.startsWith(PENDING_PREFIX);
 
-  // The completion moment plays only for a run seen finishing here, not for one opened after the fact.
-  const wasActive = useRef(active);
-  const [celebrate, setCelebrate] = useState(false);
-  useEffect(() => {
-    if (wasActive.current && run.status === 'succeeded') setCelebrate(true);
-    wasActive.current = active;
-  }, [active, run.status]);
+  // The completion moment plays only for a run seen active here, not for one opened after the fact.
+  // Runs move monotonically queued -> running -> terminal, so active on mount is exact without effects.
+  const [sawActive] = useState(active);
+  const celebrate = sawActive && run.status === 'succeeded';
 
   const [cancelOpen, setCancelOpen] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [actionProblem, setActionProblem] = useState<Problem | null>(null);
-  const [notice, setNotice] = useState('');
-  if (cancelling && !active) setCancelling(false);
-  if (cancelOpen && !active) {
-    // Finished while the confirmation was open: there is nothing left to stop.
-    setCancelOpen(false);
-    setNotice(`${spec?.name ?? run.bench_id} finished before it could be stopped.`);
-  }
+
+  // Derived from active so finishing while cancel confirmation was open needs no render-phase or effect setState.
+  const isCancelling = cancelling && active;
+  const showCancelDialog = cancelOpen && active;
+  const notice = cancelOpen && !active ? `${name} finished before it could be stopped.` : '';
 
   const cancel = () => {
     setCancelOpen(false);
@@ -167,19 +153,32 @@ function RunBody({ run, spec }: { run: BenchRun; spec: BenchSpec | undefined }) 
     });
   };
   const remove = () => {
-    setDeleteOpen(false);
+    if (deleting) return;
+    if (pending) {
+      useBench.getState().remove(run.id);
+      navigate('/benchmarks');
+      return;
+    }
+    setDeleting(true);
+    setActionProblem(null);
     benchApi.remove(run.id).then(
       () => {
         useBench.getState().remove(run.id);
         navigate('/benchmarks');
       },
-      (e: unknown) => { setActionProblem(problemOf(e, 'delete this run')); },
+      (e: unknown) => {
+        setDeleting(false);
+        setDeleteOpen(false);
+        setActionProblem(problemOf(e, 'delete this run'));
+      },
     );
   };
   const runAgain = () => { navigate(`/benchmarks?configure=${encodeURIComponent(run.bench_id)}&from=${encodeURIComponent(run.id)}`); };
 
   const statusText = `${name} ${run.status === 'succeeded' ? 'finished' : run.status}`;
-  const modelled = modelledNodes(run);
+  const modelled = useMemo(() => modelledNodes(run), [run]);
+  const noEstimate = useMemo(() => unestimatedRunNodes(run, spec), [run, spec]);
+  const logLines = useMemo(() => runLog(run), [run]);
   const sub = [
     [nodesText(run.bench_id, run.nodes)],
     ...runGpuParts(run).map((part) => [part]),
@@ -215,13 +214,17 @@ function RunBody({ run, spec }: { run: BenchRun; spec: BenchSpec | undefined }) 
         </div>
         <div className="bench-run__actions">
           {active ? (
-            <Button variant="destructive" icon={<Square />} disabled={cancelling || pending} onClick={() => { setCancelOpen(true); }}>
-              {cancelling ? 'Cancelling…' : 'Cancel run'}
+            <Button variant="destructive" icon={<Square />} disabled={isCancelling || pending} onClick={() => { setCancelOpen(true); }}>
+              {isCancelling ? 'Cancelling…' : 'Cancel run'}
             </Button>
           ) : (
             <>
               {run.status === 'succeeded' ? <Button variant="secondary" icon={<RotateCw />} onClick={runAgain}>Run again</Button> : null}
-              {!pending ? <Button variant="ghost" icon={<Trash2 />} onClick={() => { setDeleteOpen(true); }}>Delete</Button> : null}
+              {pending ? (
+                <Button variant="ghost" icon={<Trash2 />} onClick={remove}>Dismiss</Button>
+              ) : (
+                <Button variant="ghost" icon={<Trash2 />} disabled={deleting} onClick={() => { setDeleteOpen(true); }}>Delete</Button>
+              )}
             </>
           )}
         </div>
@@ -234,7 +237,7 @@ function RunBody({ run, spec }: { run: BenchRun; spec: BenchSpec | undefined }) 
 
       {active ? (
         <Panel title="Progress" className="bench-run__progress">
-          <Progress run={run} now={now} estimate={estimate} noEstimate={unestimatedRunNodes(run, spec)} cancelling={cancelling} />
+          <Progress run={run} estimate={estimate} noEstimate={noEstimate} cancelling={isCancelling} />
         </Panel>
       ) : run.status === 'succeeded' ? (
         <Completion run={run} celebrate={celebrate} regressionPct={regressionPct} />
@@ -252,7 +255,7 @@ function RunBody({ run, spec }: { run: BenchRun; spec: BenchSpec | undefined }) 
       ) : (
         <Panel label="Benchmark cancelled">
           <EmptyState icon={CircleSlash} title="Cancelled" action={<Button variant="secondary" icon={<RotateCw />} onClick={runAgain}>Run again</Button>}>
-            The benchmark was stopped after {stopwatch(elapsed(run, now))}. Its containers and temp files were removed, and partial results were discarded.
+            The benchmark was stopped after {stopwatch(elapsed(run, run.finished_ts ?? run.created_ts))}. Its containers and temp files were removed, and partial results were discarded.
             {/* The stream and scenario views below keep what was recorded; say so rather than contradict them. */}
             {Object.values(run.node_states ?? {}).some((st) => Object.keys(st.live ?? {}).length || Object.keys(st.detail ?? {}).length) ? ' What it recorded before it stopped is shown below.' : null}
           </EmptyState>
@@ -263,7 +266,7 @@ function RunBody({ run, spec }: { run: BenchRun; spec: BenchSpec | undefined }) 
       {run.bench_id === 'llm-inference' || run.bench_id === 'llm-showcase' ? (
         <>
           <ModelledNote modelled={modelled} figures={MODELLED_FIGURES.streams} />
-          <StreamsSection run={run} spec={spec} />
+          <StreamsSection run={run} />
         </>
       ) : null}
       {run.bench_id === 'tool-eval' ? (
@@ -275,19 +278,19 @@ function RunBody({ run, spec }: { run: BenchRun; spec: BenchSpec | undefined }) 
 
       {active || run.started_ts != null ? (
         <Panel title={active ? 'Live telemetry' : 'Telemetry during the run'} subtitle={run.nodes.length > 1 ? 'One line per node · dashed rules mark the run' : 'Dashed rules mark the run'}>
-          <RunTelemetry run={run} category={spec?.category} expected={expected} />
+          <RunTelemetry run={run} category={spec?.category} estimate={estimate} />
         </Panel>
       ) : null}
 
-      {spec?.category === 'soak' || run.bench_id === 'thermal-soak' ? <SoakPanel run={run} expected={expected} /> : null}
+      {spec?.category === 'soak' || run.bench_id === 'thermal-soak' ? <SoakPanel run={run} estimate={estimate} /> : null}
 
       {run.results.length ? <ResultsPanel run={run} regressionPct={regressionPct} onShare={() => { setShareOpen(true); }} /> : null}
 
       <MetadataPanel run={run} spec={spec} />
-      <LogPanel lines={runLog(run)} active={active} />
+      <LogPanel lines={logLines} active={active} />
 
       <ConfirmDialog
-        open={cancelOpen}
+        open={showCancelDialog}
         title={`Stop ${name}?`}
         consequences={[cancelSentence(run.nodes)]}
         confirmLabel="Stop benchmark"
@@ -305,7 +308,8 @@ function RunBody({ run, spec }: { run: BenchRun; spec: BenchSpec | undefined }) 
         ]}
         confirmLabel="Delete run"
         destructive
-        onCancel={() => { setDeleteOpen(false); }}
+        busy={deleting}
+        onCancel={() => { if (!deleting) setDeleteOpen(false); }}
         onConfirm={remove}
       />
       {shareOpen ? <ShareCardDialog run={run} spec={spec} onClose={() => { setShareOpen(false); }} /> : null}
@@ -315,9 +319,30 @@ function RunBody({ run, spec }: { run: BenchRun; spec: BenchSpec | undefined }) 
 
 // ------------------------------------------------------------------------------------------------ progress
 
-function Progress({ run, now, estimate, noEstimate, cancelling }: { run: BenchRun; now: number; estimate: number | null; noEstimate: readonly string[]; cancelling: boolean }) {
-  const pct = Math.round(Math.min(1, Math.max(0, run.progress)) * 100);
+/** Isolated 1 Hz clock leaf: only mounted while a run is active, so completed runs do 0 renders/sec. */
+function ActiveRunClock({ run, estimate }: { run: BenchRun; estimate: number | null }) {
+  const now = useNow(1000, true) / 1000 + useCluster.getState().clockOffset;
   const left = estimate === null ? null : eta(run, now, estimate);
+  return (
+    <dl className="bench-progress__times">
+      <div>
+        <dt>Elapsed</dt>
+        <dd className="num">{stopwatch(elapsed(run, now))}</dd>
+      </div>
+      <div>
+        <dt>Remaining</dt>
+        <dd className="num">{left === null ? '—' : left < 1 ? 'Finishing…' : aboutDuration(left)}</dd>
+      </div>
+      <div>
+        <dt>Expected total</dt>
+        <dd className="num">{aboutDuration(estimate === null ? null : projectedTotal(run, now, estimate))}</dd>
+      </div>
+    </dl>
+  );
+}
+
+function Progress({ run, estimate, noEstimate, cancelling }: { run: BenchRun; estimate: number | null; noEstimate: readonly string[]; cancelling: boolean }) {
+  const pct = Math.round(Math.min(1, Math.max(0, run.progress)) * 100);
   const phase = cancelling ? 'Cancelling — stopping processes and removing containers…' : run.phase || (run.status === 'queued' ? 'Queued' : 'Starting…');
   const states = Object.values(run.node_states ?? {});
   return (
@@ -337,20 +362,7 @@ function Progress({ run, now, estimate, noEstimate, cancelling }: { run: BenchRu
       >
         <span className="bench-bar__fill" style={{ transform: `scaleX(${pct / 100})` }} />
       </div>
-      <dl className="bench-progress__times">
-        <div>
-          <dt>Elapsed</dt>
-          <dd className="num">{stopwatch(elapsed(run, now))}</dd>
-        </div>
-        <div>
-          <dt>Remaining</dt>
-          <dd className="num">{left === null ? '—' : left < 1 ? 'Finishing…' : aboutDuration(left)}</dd>
-        </div>
-        <div>
-          <dt>Expected total</dt>
-          <dd className="num">{aboutDuration(estimate === null ? null : projectedTotal(run, now, estimate))}</dd>
-        </div>
-      </dl>
+      <ActiveRunClock run={run} estimate={estimate} />
       {noEstimate.length ? <p className="bench-progress__note">Sparkline estimates run time from DGX Spark rates, and {notDgxSpark(noEstimate)}.</p> : null}
       {states.length > 1 || run.nodes.length > 1 ? (
         <ul className="bench-nodeprog" aria-label="Progress per node">
@@ -411,12 +423,7 @@ function Completion({ run, celebrate, regressionPct }: { run: BenchRun; celebrat
 }
 
 function Headline({ result: r, showNode, celebrate, regressionPct, footnote }: { result: BenchResult; showNode: boolean; celebrate: boolean; regressionPct: number; footnote: string }) {
-  // Count up from zero once, when the run finished while on screen (AnimatedNumber is instant under reduced motion).
-  const [shown, setShown] = useState(celebrate ? 0 : r.value);
-  useEffect(() => {
-    const raf = requestAnimationFrame(() => { setShown(r.value); });
-    return () => { cancelAnimationFrame(raf); };
-  }, [r.value]);
+  const format = useMemo(() => signedFormat(r), [r]);
   return (
     <li className="bench-head">
       <span className="bench-head__label">
@@ -425,7 +432,7 @@ function Headline({ result: r, showNode, celebrate, regressionPct, footnote }: {
         {showNode && r.node_id ? <span className="bench-head__node"> · {r.node_id}</span> : null}
       </span>
       <span className="bench-head__value">
-        <AnimatedNumber value={shown} format={signedFormat(r)} className="bench-head__num" />
+        <AnimatedNumber value={r.value} enterFrom={celebrate ? 0 : undefined} format={format} className="bench-head__num" />
         <span className={`bench-head__unit${r.unit === '%' ? ' is-tight' : ''}`}>{unitText(r.unit)}</span>
       </span>
       {/* The delta row is always there (empty without a baseline), so headlines line up. */}
@@ -437,15 +444,17 @@ function Headline({ result: r, showNode, celebrate, regressionPct, footnote }: {
 // ------------------------------------------------------------------------------------------------ results
 
 function ResultsPanel({ run, regressionPct, onShare }: { run: BenchRun; regressionPct: number; onShare: () => void }) {
-  const runs = useBench((s) => s.runs);
-  const current = useMemo(
-    () => Object.values(runs).find((r) => r.baseline_for && r.bench_id === run.bench_id && r.params_key === run.params_key && r.id !== run.id),
-    [runs, run.bench_id, run.params_key, run.id],
-  );
+  // Narrow subscription: only re-render when the matching baseline run changes (never on unrelated live progress).
+  const current = useBench((s) => {
+    for (const r of Object.values(s.runs)) {
+      if (r.baseline_for && r.bench_id === run.bench_id && r.params_key === run.params_key && r.id !== run.id) return r;
+    }
+    return undefined;
+  });
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<Problem | null>(null);
-  const multiNode = new Set(run.results.map((r) => r.node_id)).size > 1;
-  const marked = modelledResults(run.results);
+  const multiNode = useMemo(() => new Set(run.results.map((r) => r.node_id)).size > 1, [run.results]);
+  const marked = useMemo(() => modelledResults(run.results), [run.results]);
   const footnote = useId();
 
   const setBaseline = () => {
@@ -458,7 +467,7 @@ function ResultsPanel({ run, regressionPct, onShare }: { run: BenchRun; regressi
         const updates = Object.values(st.runs)
           .filter((r) => r.bench_id === run.bench_id && r.params_key === run.params_key && (r.baseline_for || r.id === run.id))
           .map((r) => ({ ...r, baseline_for: r.id === run.id }));
-        useBench.setState((s) => ({ runs: { ...s.runs, ...Object.fromEntries(updates.map((r) => [r.id, r])) } }));
+        if (updates.length) st.upsertMany(updates);
         if (res && typeof res === 'object' && 'id' in res && 'bench_id' in res) st.upsert(res as BenchRun);
       },
       (e: unknown) => {
@@ -468,26 +477,29 @@ function ResultsPanel({ run, regressionPct, onShare }: { run: BenchRun; regressi
     );
   };
 
-  const columns: Column<BenchResult>[] = [
-    {
-      id: 'metric',
-      header: 'Metric',
-      sortValue: (r) => r.label,
-      render: (r) => (
-        <span className="bench-res__metric">
-          <span>
-            {r.label}
-            <ModelledMark result={r} footnote={footnote} />
+  const columns = useMemo<Column<BenchResult>[]>(
+    () => [
+      {
+        id: 'metric',
+        header: 'Metric',
+        sortValue: (r) => r.label,
+        render: (r) => (
+          <span className="bench-res__metric">
+            <span>
+              {r.label}
+              <ModelledMark result={r} footnote={footnote} />
+            </span>
+            <BetterHint better={r.better} />
           </span>
-          <BetterHint better={r.better} />
-        </span>
-      ),
-    },
-    ...(multiNode ? [{ id: 'node', header: 'Node', sortValue: (r: BenchResult) => r.node_id ?? '', render: (r: BenchResult) => r.node_id ?? 'Cluster' }] : []),
-    { id: 'value', header: 'Value', align: 'end', sortValue: (r) => r.value, render: (r) => <span className="num bench-res__value" title={isUnsupported(r) && typeof r.extras.reason === 'string' ? r.extras.reason : undefined}>{resultText(r)}</span> },
-    { id: 'baseline', header: 'Baseline', align: 'end', sortValue: (r) => r.baseline, render: (r) => <span className="num t-secondary">{valueWithUnit(r.baseline, r.unit)}</span> },
-    { id: 'delta', header: 'Δ vs baseline', align: 'end', sortValue: (r) => resultDelta(r, regressionPct)?.pct ?? null, render: (r) => <DeltaBadge delta={resultDelta(r, regressionPct)} /> },
-  ];
+        ),
+      },
+      ...(multiNode ? [{ id: 'node', header: 'Node', sortValue: (r: BenchResult) => r.node_id ?? '', render: (r: BenchResult) => r.node_id ?? 'Cluster' }] : []),
+      { id: 'value', header: 'Value', align: 'end', sortValue: (r) => r.value, render: (r) => <span className="num bench-res__value" title={isUnsupported(r) && typeof r.extras.reason === 'string' ? r.extras.reason : undefined}>{resultText(r)}</span> },
+      { id: 'baseline', header: 'Baseline', align: 'end', sortValue: (r) => r.baseline, render: (r) => <span className="num t-secondary">{valueWithUnit(r.baseline, r.unit)}</span> },
+      { id: 'delta', header: 'Δ vs baseline', align: 'end', sortValue: (r) => resultDelta(r, regressionPct)?.pct ?? null, render: (r) => <DeltaBadge delta={resultDelta(r, regressionPct)} /> },
+    ],
+    [footnote, multiNode, regressionPct],
+  );
 
   const succeeded = run.status === 'succeeded';
   return (
@@ -527,7 +539,7 @@ function ResultsPanel({ run, regressionPct, onShare }: { run: BenchRun; regressi
     >
       {problem ? <div className="bench-res__problem"><ProblemBanner problem={problem} action={<Button size="sm" variant="ghost" onClick={() => { setProblem(null); }}>Dismiss</Button>} /></div> : null}
       {marked ? <p id={footnote} className="bench-res__note">{modelledNote(marked, `figures marked ${MODELLED_MARK}`)}</p> : null}
-      <Table caption={`Results of this run`} columns={columns} rows={run.results} rowKey={(r) => `${r.metric}|${r.node_id ?? ''}`} />
+      <Table caption="Results of this run" columns={columns} rows={run.results} rowKey={(r) => `${r.metric}|${r.node_id ?? ''}`} />
     </Panel>
   );
 }
@@ -608,12 +620,23 @@ function MetadataPanel({ run, spec }: { run: BenchRun; spec: BenchSpec | undefin
             ) : 'Defaults'}
           </dd>
         </div>
-        {times.map(([label, ts]) => (
-          <div key={label}>
-            <dt>{label}</dt>
-            <dd>{ts == null ? '—' : <time className="num" dateTime={new Date(ts * 1000).toISOString()}>{formatDateTime(ts)}:{String(new Date(ts * 1000).getSeconds()).padStart(2, '0')}</time>}</dd>
-          </div>
-        ))}
+        {times.map(([label, ts]) => {
+          const iso = safeIsoTime(ts);
+          return (
+            <div key={label}>
+              <dt>{label}</dt>
+              <dd>
+                {ts == null || !iso ? (
+                  '—'
+                ) : (
+                  <time className="num" dateTime={iso}>
+                    {formatDateTime(ts)}:{String(new Date(ts * 1000).getSeconds()).padStart(2, '0')}
+                  </time>
+                )}
+              </dd>
+            </div>
+          );
+        })}
         <div>
           <dt>Run ID</dt>
           <dd><code>{run.id}</code></dd>
@@ -640,14 +663,35 @@ function MetaValue({ k, v }: { k: string; v: unknown }) {
   return <>{metaText(k, v)}</>;
 }
 
+const LOG_BOTTOM_THRESHOLD_PX = 24;
+
 function LogPanel({ lines, active }: { lines: readonly string[]; active: boolean }) {
   const ref = useRef<HTMLPreElement>(null);
   const [open, setOpen] = useState(false);
+  const isAtBottom = useRef(true);
+  const prevCount = useRef(0);
+  const wasOpen = useRef(false);
   const count = lines.length;
+
   useEffect(() => {
     const el = ref.current;
-    if (el && open) el.scrollTop = el.scrollHeight; // follow the tail
-  }, [count, open, lines]);
+    const justOpened = open && !wasOpen.current;
+    const grew = count > prevCount.current;
+    wasOpen.current = open;
+    prevCount.current = count;
+    if (!el || !open) return;
+    if (justOpened || (grew && isAtBottom.current)) {
+      el.scrollTop = el.scrollHeight;
+      isAtBottom.current = true;
+    }
+  }, [count, open]);
+
+  const onScroll = () => {
+    const el = ref.current;
+    if (!el) return;
+    isAtBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight <= LOG_BOTTOM_THRESHOLD_PX;
+  };
+
   return (
     <Panel title="Log" subtitle={count ? `Last ${count} ${count === 1 ? 'line' : 'lines'}${active ? ' · live' : ''}` : 'Nothing logged yet'}>
       {count ? (
@@ -659,7 +703,7 @@ function LogPanel({ lines, active }: { lines: readonly string[]; active: boolean
           {/* Not a live region: a screen reader must not read every new log line. */}
           {/* Focusable so keyboard users can scroll it. */}
           {/* eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex */}
-          <pre ref={ref} className="bench-log__pre" aria-live="off" tabIndex={0} role="region" aria-label="Benchmark log">
+          <pre ref={ref} className="bench-log__pre" aria-live="off" tabIndex={0} role="region" aria-label="Benchmark log" onScroll={onScroll}>
             {lines.join('\n')}
           </pre>
         </details>

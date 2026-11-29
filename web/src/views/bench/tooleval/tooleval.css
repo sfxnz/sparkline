@@ -116,7 +116,14 @@
 }
 
 /* -------------------------------------------------------------- board */
-.te-board { display: grid; gap: var(--space-3); }
+.te-board { position: relative; display: grid; gap: var(--space-3); }
+.te-board__tip {
+  bottom: auto;
+  transform: translate(calc(-50% + var(--tt-shift, 0px)), calc(-100% + 4px)) scale(0.98);
+}
+.te-board__tip[data-open] {
+  transform: translate(calc(-50% + var(--tt-shift, 0px)), -100%) scale(1);
+}
 .te-cat { display: grid; grid-template-columns: 10.5rem minmax(0, 1fr); align-items: start; gap: var(--space-3); break-inside: avoid; }
 .te-cat__head { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 8px; row-gap: 1px; align-items: center; min-height: 1.625rem; min-width: 0; }
 .te-cat__head > :first-child { grid-row: 1 / span 2; align-self: start; margin-top: 2px; }

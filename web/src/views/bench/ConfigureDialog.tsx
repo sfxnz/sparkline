@@ -2,48 +2,49 @@
 // confirmation: what runs where, for how long, its thermal/power impact and, from live data, what it will compete
 // with. Only "Run benchmark" there starts it (the API also refuses a create without confirm: true).
 import { ArrowLeft, CircleCheck, Clock, ClockFading, Play, TriangleAlert } from 'lucide-react';
-import type { NetIfInfo } from '../../lib/types';
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { Button } from '../../design/components/Button';
 import { Dialog } from '../../design/components/Dialog';
+import { Select } from '../../design/components/Select';
 import { nodeDisplayStatus, shownNodeStatus, statusLabel } from '../../design/components/StatusPill';
-import { isNewNode } from '../../lib/onboarding';
 import { useNow } from '../../design/useNow';
+import { gpuAt } from '../../lib/gpu';
 import { memoryLayout } from '../../lib/memoryLayout';
-import type { BenchSpec, NodeStatus } from '../../lib/types';
+import { isNewNode } from '../../lib/onboarding';
+import type { BenchSpec, NetIfInfo, NodeState, NodeStatus } from '../../lib/types';
 import { useCluster } from '../../store/cluster';
 import { useConnection } from '../../store/connection';
 import { liveStore } from '../../store/live';
-import { Select } from '../alerts/parts/Select';
-import { isServing, topGpuProcess, workloadName } from '../overview/model';
+import { isServing, topGpuProcess, workloadName } from '../shared/workloads';
 import {
   aboutDuration,
   competition,
   defaultParams,
-  splitDescription,
-  type Competition,
-  type LinkTraffic,
   estimateOn,
   gpuMemoryHeld,
   gpuOptions,
   gpuPick,
-  type GpuIndex,
-  paramText,
+  listNodes,
   notDgxSpark,
+  paramText,
   railLabel,
   runnableNodes,
   runSentence,
+  splitDescription,
   toForm,
   unestimated,
   usesGpu,
   validateParams,
+  type Competition,
   type FormValue,
   type FormValues,
+  type GpuIndex,
+  type LinkTraffic,
   type ParamValues,
 } from './model';
 import { ParamField, ParamForm } from './ParamForm';
 import { ImpactChips, ProblemTip } from './parts';
-import { gpuAt } from '../../lib/gpu';
 
 interface Props {
   spec: BenchSpec;
@@ -67,20 +68,37 @@ function initialPick(spec: BenchSpec, order: readonly string[], prev?: string[])
 }
 
 export function ConfigureDialog({ spec, open, onClose, onRun, initialParams, initialNodes, initialGpuIndex }: Props) {
+  const idPrefix = useId();
+  const nodesHeadingId = `${idPrefix}-nodes`;
+  const paramsHeadingId = `${idPrefix}-params`;
+
   const order = useCluster((s) => s.order);
-  const nodeStates = useCluster((s) => s.nodes);
-  const consoleLive = useConnection((s) => s.status === 'live');
-  const statusOf = (n: string) => shownNodeStatus(nodeStates[n]?.status, consoleLive);
-  /** What to say beside a node that is not simply live, in the words every other surface uses for it. */
-  const hintOf = (n: string) => {
-    const shown = nodeDisplayStatus(nodeStates[n]?.status, null, consoleLive, isNewNode(nodeStates[n]));
-    return shown === 'healthy' || shown === 'unknown' ? '' : statusLabel(shown).toLowerCase();
-  };
   const known = useMemo(() => {
     const ids = [...order];
     for (const id of Object.keys(spec.availability)) if (!ids.includes(id)) ids.push(id);
     return ids.filter((id) => id in spec.availability);
   }, [order, spec.availability]);
+  // Narrow subscriptions: primitive arrays for useShallow so only status/first_seen changes on `known` nodes re-render.
+  const knownStatuses = useCluster(useShallow((s) => known.map((id) => s.nodes[id]?.status)));
+  const knownFirstSeens = useCluster(useShallow((s) => known.map((id) => s.nodes[id]?.first_seen)));
+  const stateByNode = useMemo(() => {
+    const map = new Map<string, Pick<NodeState, 'status' | 'first_seen'> | undefined>();
+    known.forEach((id, i) => {
+      const status = knownStatuses[i];
+      map.set(id, status ? { status, first_seen: knownFirstSeens[i] } : undefined);
+    });
+    return map;
+  }, [known, knownStatuses, knownFirstSeens]);
+
+  const consoleLive = useConnection((s) => s.status === 'live');
+  const statusOf = useCallback((n: string) => shownNodeStatus(stateByNode.get(n)?.status, consoleLive), [stateByNode, consoleLive]);
+  /** What to say beside a node that is not simply live, in the words every other surface uses for it. */
+  const hintOf = useCallback((n: string) => {
+    const st = stateByNode.get(n);
+    const shown = nodeDisplayStatus(st?.status, null, consoleLive, isNewNode(st));
+    return shown === 'healthy' || shown === 'unknown' ? '' : statusLabel(shown).toLowerCase();
+  }, [stateByNode, consoleLive]);
+
   const [form, setForm] = useState<FormValues>(() => toForm(spec, { ...defaultParams(spec), ...(initialParams as ParamValues | undefined) }));
   const [nodes, setNodes] = useState<string[]>(() => initialPick(spec, known, initialNodes));
   const [gpuChoice, setGpuChoice] = useState<GpuIndex>(() => initialGpuIndex ?? {});
@@ -91,39 +109,42 @@ export function ConfigureDialog({ spec, open, onClose, onRun, initialParams, ini
   const bodyRef = useRef<HTMLDivElement>(null);
   const [invalidNote, setInvalidNote] = useState('');
   const [focusInvalid, setFocusInvalid] = useState(0);
+
   // After an invalid "Review & run": focus the first field with an error (rendered by now).
   useEffect(() => {
     if (!focusInvalid) return;
     bodyRef.current?.querySelector<HTMLElement>('[data-invalid] :is(input, select, textarea, button):not(:disabled)')?.focus();
   }, [focusInvalid]);
-  // The step's buttons are replaced, so focus moves with the step: Back on review (never straight onto Run),
-  // "Review & run" on returning.
-  const firstStep = useRef(true);
+
+  // Move focus only on genuine step transitions (StrictMode-safe: initial double-effect sees prevStep === step).
+  const prevStep = useRef(step);
   useEffect(() => {
-    if (firstStep.current) {
-      firstStep.current = false;
-      return;
-    }
+    if (prevStep.current === step) return;
+    prevStep.current = step;
     (step === 'review' ? backRef : reviewRef).current?.focus();
   }, [step]);
 
-  const { values, errors } = validateParams(spec, form);
-  // Estimate from whatever is valid so far: a half-typed number keeps its default's contribution.
-  const partial = useMemo(() => {
-    const d = defaultParams(spec);
-    return Object.fromEntries(spec.params.map((p) => [p.name, validateParams({ ...spec, params: [p] }, { [p.name]: form[p.name] ?? '' }).values?.[p.name] ?? d[p.name]])) as ParamValues;
-  }, [spec, form]);
-  const estimate = estimateOn(spec, nodes, values ?? partial);
-  const unknownOn = unestimated(spec, nodes);
+  // Single O(P) pass producing validated values, partial fallback values for live estimate, and errors.
+  const { values, partial, errors } = useMemo(() => validateParams(spec, form), [spec, form]);
+  const pickedNodes = useMemo(() => nodes.filter(Boolean), [nodes]);
+  const estimate = estimateOn(spec, pickedNodes, values ?? partial);
+  const unknownOn = unestimated(spec, pickedNodes);
   const gpuOn = usesGpu(spec, values ?? partial);
-  const gpuIndex = gpuOn ? gpuPick(spec, nodes, gpuChoice) : {};
+  const gpuIndex = gpuOn ? gpuPick(spec, pickedNodes, gpuChoice) : {};
 
   const pair = spec.min_nodes === 2 && spec.max_nodes === 2;
   const maxNodes = spec.max_nodes ?? Infinity;
+  const unavailable = pickedNodes.filter((id) => spec.availability[id] !== null);
   const nodeError =
-    nodes.length < spec.min_nodes
-      ? pair ? 'Choose two different nodes' : `Choose at least ${spec.min_nodes} ${spec.min_nodes === 1 ? 'node' : 'nodes'}`
-      : nodes.length > maxNodes ? `Choose at most ${maxNodes}` : pair && nodes[0] === nodes[1] ? 'Choose two different nodes' : null;
+    unavailable.length
+      ? `${listNodes(unavailable)} ${unavailable.length === 1 ? 'is' : 'are'} no longer available`
+      : pickedNodes.length < spec.min_nodes
+        ? pair ? 'Choose two different nodes' : `Choose at least ${spec.min_nodes} ${spec.min_nodes === 1 ? 'node' : 'nodes'}`
+        : pickedNodes.length > maxNodes
+          ? `Choose at most ${maxNodes}`
+          : pair && pickedNodes[0] === pickedNodes[1]
+            ? 'Choose two different nodes'
+            : null;
   const valid = !!values && !nodeError;
   const shownErrors = touched ? errors : Object.fromEntries(Object.entries(errors).filter(([k]) => typeof form[k] !== 'string' || form[k] !== ''));
 
@@ -179,7 +200,7 @@ export function ConfigureDialog({ spec, open, onClose, onRun, initialParams, ini
           <>
             <Button ref={backRef} variant="ghost" icon={<ArrowLeft />} onClick={() => { setStep('configure'); }} className="bench-config__back">Back</Button>
             <Button variant="secondary" onClick={close}>Cancel</Button>
-            <Button variant="primary" icon={<Play />} onClick={() => { if (values) onRun(nodes, values, gpuIndex); }}>Run benchmark</Button>
+            <Button variant="primary" icon={<Play />} disabled={!valid} onClick={() => { if (values && !nodeError) onRun(pickedNodes, values, gpuIndex); }}>Run benchmark</Button>
           </>
         )
       }
@@ -192,50 +213,53 @@ export function ConfigureDialog({ spec, open, onClose, onRun, initialParams, ini
               <p>{about.method}</p>
             </details>
           ) : null}
-          <section className="bench-config__section" aria-labelledby="bench-nodes-h" data-invalid={nodeError && touched ? true : undefined}>
-            <h3 id="bench-nodes-h" className="bench-config__h">{pair ? 'Nodes' : spec.max_nodes === 1 ? 'Node' : 'Nodes'}</h3>
+          <section className="bench-config__section" aria-labelledby={nodesHeadingId} data-invalid={nodeError && (touched || unavailable.length > 0) ? true : undefined}>
+            <h3 id={nodesHeadingId} className="bench-config__h">{pair ? 'Nodes' : spec.max_nodes === 1 ? 'Node' : 'Nodes'}</h3>
             {pair ? (
               <PairPicker spec={spec} known={known} hintOf={hintOf} nodes={nodes} onChange={setNodes} />
             ) : (
-              <NodeList spec={spec} known={known} statusOf={statusOf} hintOf={hintOf} nodes={nodes} gpuIndex={gpuIndex} single={spec.max_nodes === 1} onChange={setNodes} />
+              <NodeList spec={spec} known={known} statusOf={statusOf} hintOf={hintOf} nodes={pickedNodes} gpuIndex={gpuIndex} single={spec.max_nodes === 1} onChange={setNodes} />
             )}
-            {nodes.filter((n) => gpuOn && gpuOptions(spec, n).length).map((n) => (
+            {pickedNodes.filter((n) => gpuOn && gpuOptions(spec, n).length).map((n) => (
               <GpuPicker key={n} spec={spec} node={n} online={(statusOf(n) ?? 'online') === 'online'} value={gpuIndex[n]} onChange={(i) => { setGpuChoice((c) => ({ ...c, [n]: i })); }} />
             ))}
             {pair && railParam ? (
               <ParamField param={railParam} value={form[RAIL]} error={shownErrors[RAIL]} onChange={(v) => { set(RAIL, v); }} />
             ) : null}
-            {nodeError && (touched || nodes.length > 0) ? <p className="ops-error" role="alert">{nodeError}</p> : null}
+            {nodeError && (touched || pickedNodes.length > 0) ? <p className="ds-error" role="alert">{nodeError}</p> : null}
           </section>
           {spec.params.some((p) => !(pair && p.name === RAIL)) ? (
-            <section className="bench-config__section" aria-labelledby="bench-params-h">
-              <h3 id="bench-params-h" className="bench-config__h">Parameters</h3>
+            <section className="bench-config__section" aria-labelledby={paramsHeadingId}>
+              <h3 id={paramsHeadingId} className="bench-config__h">Parameters</h3>
               <ParamForm params={spec.params} values={form} errors={shownErrors} onChange={set} skip={pair ? [RAIL] : []} />
             </section>
           ) : null}
         </div>
       ) : (
-        <Review spec={spec} nodes={nodes} gpuIndex={gpuIndex} gpuOn={gpuOn} values={values ?? {}} estimate={estimate} unknownOn={unknownOn} statusOf={statusOf} />
+        <Review spec={spec} nodes={pickedNodes} gpuIndex={gpuIndex} gpuOn={gpuOn} values={values ?? {}} estimate={estimate} unknownOn={unknownOn} statusOf={statusOf} />
       )}
     </Dialog>
   );
 }
 
 function NodeList({ spec, known, statusOf, hintOf, nodes, gpuIndex, single, onChange }: { spec: BenchSpec; known: readonly string[]; statusOf: (n: string) => NodeStatus | undefined; hintOf: (n: string) => string; nodes: string[]; gpuIndex: GpuIndex; single: boolean; onChange: (n: string[]) => void }) {
+  const radioName = useId();
   return (
     // A group of options, not a list: <li> under role="group" is an axe "listitem" violation.
     <div className="bench-nodes" role={single ? 'radiogroup' : 'group'} aria-label="Nodes to run on">
       {known.map((id) => {
         const problem = spec.availability[id];
         const checked = nodes.includes(id);
+        // Allow unchecking a node that became unavailable mid-dialog, while keeping unchecked unavailable nodes disabled.
+        const disabled = !!problem && (single || !checked);
         return (
           <div key={id}>
             <label className={`bench-node${problem ? ' is-disabled' : ''}${checked ? ' is-checked' : ''}`}>
               <input
                 type={single ? 'radio' : 'checkbox'}
-                name={single ? `bench-node-${spec.id}` : undefined}
+                name={single ? radioName : undefined}
                 checked={checked}
-                disabled={!!problem}
+                disabled={disabled}
                 onChange={(e) => {
                   if (single) onChange([id]);
                   else onChange(e.target.checked ? known.filter((n) => n === id || nodes.includes(n)) : nodes.filter((n) => n !== id));
@@ -256,31 +280,39 @@ function NodeList({ spec, known, statusOf, hintOf, nodes, gpuIndex, single, onCh
 }
 
 function PairPicker({ spec, known, hintOf, nodes, onChange }: { spec: BenchSpec; known: readonly string[]; hintOf: (n: string) => string; nodes: string[]; onChange: (n: string[]) => void }) {
+  const idPrefix = useId();
   const roles = ['Source', 'Target'] as const;
+  const slots: [string, string] = [nodes[0] ?? '', nodes[1] ?? ''];
   return (
     <div className="bench-pair">
-      {roles.map((role, i) => (
-        <div key={role} className="bench-field">
-          <label className="bench-field__label" htmlFor={`bench-${role}`}>{role}</label>
-          <Select
-            id={`bench-${role}`}
-            value={nodes[i] ?? ''}
-            onChange={(e) => {
-              const next = [...nodes];
-              next[i] = e.target.value;
-              // Picking the other side's node swaps them, so the pair stays two different nodes.
-              if (next[1 - i] === e.target.value) next[1 - i] = nodes[i] ?? '';
-              onChange(next.filter(Boolean));
-            }}
-          >
-            {known.map((id) => {
-              const problem = spec.availability[id];
-              const hint = problem ? ` — ${problem.message}` : hintOf(id) ? ` — ${hintOf(id)}` : '';
-              return <option key={id} value={id} disabled={!!problem}>{id}{hint}</option>;
-            })}
-          </Select>
-        </div>
-      ))}
+      {roles.map((role, i) => {
+        const fieldId = `${idPrefix}-${role}`;
+        const current = slots[i] ?? '';
+        return (
+          <div key={role} className="bench-field">
+            <label className="bench-field__label" htmlFor={fieldId}>{role}</label>
+            <Select
+              id={fieldId}
+              value={current}
+              onChange={(e) => {
+                const picked = e.target.value;
+                const next: [string, string] = [slots[0], slots[1]];
+                // Picking the other side's node swaps them so the pair stays two different nodes (preserving slot position).
+                if (picked && next[1 - i] === picked) next[1 - i] = current;
+                next[i] = picked;
+                onChange(next[0] || next[1] ? next : []);
+              }}
+            >
+              {!current ? <option value="" disabled>Choose a node…</option> : null}
+              {known.map((id) => {
+                const problem = spec.availability[id];
+                const hint = problem ? ` — ${problem.message}` : hintOf(id) ? ` — ${hintOf(id)}` : '';
+                return <option key={id} value={id} disabled={!!problem}>{id}{hint}</option>;
+              })}
+            </Select>
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -337,13 +369,54 @@ function recentTraffic(node: string, rails: readonly NetIfInfo[]): LinkTraffic[]
 }
 
 function Review({ spec, nodes, gpuIndex, gpuOn, values, estimate, unknownOn, statusOf }: { spec: BenchSpec; nodes: string[]; gpuIndex: GpuIndex; gpuOn: boolean; values: ParamValues; estimate: number | null; unknownOn: readonly string[]; statusOf: (n: string) => NodeStatus | undefined }) {
+  const competeHeadingId = useId();
   useNow(1000); // live: what it competes with is re-read every second
-  const infos = useCluster((s) => s.nodes);
-  const live = competition(spec, nodes, (n) => liveStore.latest(n), (n) => (infos[n]?.info?.net ?? []).filter((x) => x.role === 'interconnect'), recentTraffic, gpuIndex, (n) => statusOf(n) ?? 'online', (n) => !gpuOn && !memoryLayout(infos[n]?.info).sharesRam);
+  // Narrow subscription: only watch NodeInfo for the selected nodes.
+  const infoList = useCluster(useShallow((s) => nodes.map((n) => s.nodes[n]?.info ?? undefined)));
+  const infoByNode = useMemo(() => {
+    const map = new Map<string, (typeof infoList)[number]>();
+    nodes.forEach((n, i) => { map.set(n, infoList[i]); });
+    return map;
+  }, [nodes, infoList]);
+
+  const live = competition(
+    spec,
+    nodes,
+    (n) => liveStore.latest(n),
+    (n) => (infoByNode.get(n)?.net ?? []).filter((x) => x.role === 'interconnect'),
+    recentTraffic,
+    gpuIndex,
+    (n) => statusOf(n) ?? 'online',
+    (n) => !gpuOn && !memoryLayout(infoByNode.get(n)).sharesRam,
+  );
+
   // Once a node has been shown busy it stays busy while its reading is live: the verdict must not flip while it is read.
-  const [seenBusy, setSeenBusy] = useState<Record<string, Competition>>({});
-  const fresh = live.filter((c) => c.busy && seenBusy[c.node]?.text !== c.text);
-  if (fresh.length) setSeenBusy((s) => ({ ...s, ...Object.fromEntries(fresh.map((c) => [c.node, c])) }));
+  // Updated from liveStore sample subscriptions (external store callback: no render-phase or sync-effect setState).
+  const liveRef = useRef(live);
+  useEffect(() => {
+    liveRef.current = live;
+  });
+  const [seenBusy, setSeenBusy] = useState<Record<string, Competition>>(() =>
+    Object.fromEntries(live.filter((c) => c.busy).map((c) => [c.node, c])),
+  );
+  const nodeKey = nodes.join('\u0000');
+  useEffect(() => {
+    const recordBusy = () => {
+      const current = liveRef.current;
+      setSeenBusy((prev) => {
+        const fresh = current.filter((c) => c.busy && prev[c.node]?.text !== c.text);
+        if (!fresh.length) return prev;
+        return { ...prev, ...Object.fromEntries(fresh.map((c) => [c.node, c])) };
+      });
+    };
+    const offs = nodeKey.split('\u0000').filter(Boolean).map((n) => liveStore.subscribeSample(n, recordBusy));
+    const timer = setInterval(recordBusy, 1000);
+    return () => {
+      offs.forEach((o) => { o(); });
+      clearInterval(timer);
+    };
+  }, [nodeKey]);
+
   const comp = live.map((c) => (c.busy || c.stale ? c : (seenBusy[c.node] ?? c)));
   const busy = comp.filter((c) => c.busy);
   const stale = comp.some((c) => c.stale);
@@ -378,8 +451,8 @@ function Review({ spec, nodes, gpuIndex, gpuOn, values, estimate, unknownOn, sta
           </dd>
         </div>
       </dl>
-      <section className={`bench-review__compete${busy.length ? ' tone-warn is-busy' : stale ? ' tone-stale is-stale' : ''}`} aria-labelledby="bench-compete-h">
-        <h3 id="bench-compete-h" className="bench-config__h">{busy.length ? 'It will compete with running work' : stale ? 'Current load unknown' : 'Nothing to compete with'}</h3>
+      <section className={`bench-review__compete${busy.length ? ' tone-warn is-busy' : stale ? ' tone-stale is-stale' : ''}`} aria-labelledby={competeHeadingId}>
+        <h3 id={competeHeadingId} className="bench-config__h">{busy.length ? 'It will compete with running work' : stale ? 'Current load unknown' : 'Nothing to compete with'}</h3>
         <ul>
           {comp.map((c) => (
             <li key={c.node} className={c.busy ? 'is-busy' : c.stale ? 'is-stale' : undefined}>
