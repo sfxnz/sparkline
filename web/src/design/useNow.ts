@@ -24,13 +24,19 @@ class SharedClock {
       this.listeners.delete(cb);
       if (this.listeners.size === 0) {
         this.stopTimer();
-        clocks.delete(this.intervalMs);
+        if (clocks.get(this.intervalMs) === this) clocks.delete(this.intervalMs);
         releaseVisibilityListenerIfIdle();
       }
     };
   };
 
   readonly get = (): number => this.now;
+
+  refreshIfIdle(): void {
+    if (this.listeners.size === 0) {
+      this.now = Date.now();
+    }
+  }
 
   private tick(): void {
     this.now = Date.now();
@@ -87,6 +93,8 @@ function clockFor(intervalMs: number): SharedClock {
   if (!c) {
     c = new SharedClock(intervalMs);
     clocks.set(intervalMs, c);
+  } else {
+    c.refreshIfIdle();
   }
   return c;
 }

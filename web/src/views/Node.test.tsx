@@ -27,7 +27,11 @@ const setNode = (n: Partial<NodeState>) => { useCluster.setState({ clockOffset: 
 const setConn = (status: 'live' | 'reconnecting') => { useConnection.setState({ status, everLive: true }); };
 
 describe('NodeNotice', () => {
-  beforeEach(() => { setConn('live'); });
+  beforeEach(() => {
+    setConn('live');
+    vi.spyOn(Date, 'now').mockReturnValue(now * 1000);
+  });
+  afterEach(() => { vi.restoreAllMocks(); });
 
   it('renders nothing while the node is online', () => {
     setNode({});

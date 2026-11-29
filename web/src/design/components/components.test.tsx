@@ -119,33 +119,38 @@ describe('ConfirmDialog', () => {
 
 describe('Promoted design primitives', () => {
   it('renders Banner, ProblemBanner, Switch, Select, NumberField, RelTime, ClockTime and Kbd mod', async () => {
-    const user = userEvent.setup();
-    const onToggle = vi.fn();
-    const onNum = vi.fn();
-    const now = Math.floor(Date.now() / 1000);
-    render(
-      <>
-        <Banner tone="warn" title="Check config" text="Edit `console.toml`." />
-        <ProblemBanner problem={{ message: 'Save failed', cause: 'Disk full', fix: 'Free space' }} />
-        <Switch checked={false} onChange={onToggle} label="Enable alerts" />
-        <Select aria-label="Severity" defaultValue="warning">
-          <option value="warning">Warning</option>
-          <option value="critical">Critical</option>
-        </Select>
-        <NumberField value="85" onChange={onNum} unit="°C" label="Threshold" error="Too high" />
-        <RelTime ts={now - 30} />
-        <ClockTime ts={now} />
-        <Kbd>mod</Kbd>
-      </>,
-    );
-    expect(screen.getByText('console.toml').tagName).toBe('CODE');
-    expect(screen.getByRole('alert')).toHaveTextContent('Save failed');
-    await user.click(screen.getByRole('switch', { name: 'Enable alerts' }));
-    expect(onToggle).toHaveBeenCalledWith(true);
-    expect(screen.getByRole('combobox', { name: 'Severity' })).toHaveValue('warning');
-    expect(screen.getByRole('textbox', { name: 'Threshold' })).toHaveAccessibleDescription('Too high');
-    expect(screen.getByText(/30\ss ago/)).toBeInTheDocument();
-    expect(screen.getByText(/^(⌘|Ctrl)$/)).toBeInTheDocument();
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_030_000);
+    try {
+      const user = userEvent.setup();
+      const onToggle = vi.fn();
+      const onNum = vi.fn();
+      const now = Math.floor(Date.now() / 1000);
+      render(
+        <>
+          <Banner tone="warn" title="Check config" text="Edit `console.toml`." />
+          <ProblemBanner problem={{ message: 'Save failed', cause: 'Disk full', fix: 'Free space' }} />
+          <Switch checked={false} onChange={onToggle} label="Enable alerts" />
+          <Select aria-label="Severity" defaultValue="warning">
+            <option value="warning">Warning</option>
+            <option value="critical">Critical</option>
+          </Select>
+          <NumberField value="85" onChange={onNum} unit="°C" label="Threshold" error="Too high" />
+          <RelTime ts={now - 30} />
+          <ClockTime ts={now} />
+          <Kbd>mod</Kbd>
+        </>,
+      );
+      expect(screen.getByText('console.toml').tagName).toBe('CODE');
+      expect(screen.getByRole('alert')).toHaveTextContent('Save failed');
+      await user.click(screen.getByRole('switch', { name: 'Enable alerts' }));
+      expect(onToggle).toHaveBeenCalledWith(true);
+      expect(screen.getByRole('combobox', { name: 'Severity' })).toHaveValue('warning');
+      expect(screen.getByRole('textbox', { name: 'Threshold' })).toHaveAccessibleDescription('Too high');
+      expect(screen.getByText(/30\ss ago/)).toBeInTheDocument();
+      expect(screen.getByText(/^(⌘|Ctrl)$/)).toBeInTheDocument();
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 });
 
@@ -220,10 +225,15 @@ describe('Stat / AnimatedNumber', () => {
   });
 
   it('dims stale values and says when they were last updated', () => {
-    const now = Date.now() / 1000;
-    const { container } = render(<Stat label="Memory used" value={96 * 1024 ** 3} format={bytesParts} stale updatedAt={now - 12} />);
-    expect(container.querySelector('.stat--stale')).not.toBeNull();
-    expect(screen.getByText(/Updated 12\ss ago/)).toBeInTheDocument();
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_030_000);
+    try {
+      const now = Date.now() / 1000;
+      const { container } = render(<Stat label="Memory used" value={96 * 1024 ** 3} format={bytesParts} stale updatedAt={now - 12} />);
+      expect(container.querySelector('.stat--stale')).not.toBeNull();
+      expect(screen.getByText(/Updated 12\ss ago/)).toBeInTheDocument();
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 
   const powerLimit = (entry: Omit<UnsupportedEntry, 'metric'>) => {
