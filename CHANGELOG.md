@@ -7,7 +7,7 @@ version. [docs/RELEASING.md](docs/RELEASING.md) says how to cut a release.
 
 ## [Unreleased]
 
-## [0.3.0] - 2026-11-28
+## [0.3.0] - 2026-11-29
 
 ### Upgrading
 
@@ -22,11 +22,19 @@ node's `--enable-benchmarks`, `--enable-tune` and `--enable-serving` choices. No
   `console.toml` to turn the page and those requests off.
 - **Getting started** appears only on new installs (`onboarding.started` is unset on existing consoles).
 
-To go back to 0.2.0, remove `recipes` and `recipe_owner` from `console.toml`, and `serve`, `serve_owners`,
-`serve_hf_cache` and `hf_token` from `agent.toml` (0.2.0 refuses unknown config keys), and re-run
-`install.sh agent` without `--enable-tune` or `--enable-serving` before downgrading if you enabled them.
+To go back to 0.2.0, remove `recipes` and `recipe_owner` from `console.toml`, and `read_token`, `serve`,
+`serve_owners`, `serve_hf_cache` and `hf_token` from `agent.toml` (0.2.0 refuses unknown config keys), and
+re-run `install.sh agent` without `--enable-tune` or `--enable-serving` before downgrading if you enabled them.
 
 ### Added
+
+- **Agent read-only token.** Optional `read_token` in `agent.toml` (or `SPARKLINE_READ_TOKEN` /
+  `--read-token`, at least 16 characters) opens `GET /api/v1/info`, `GET /api/v1/snapshot`,
+  `GET /api/v1/history`, and `WS /api/v1/stream` (`Authorization: Bearer` or `?token=`), while
+  `DELETE /api/v1/history`, `POST /api/v1/update`, `/api/v1/bench/*`, `/api/v1/recommendations*`, and
+  `/api/v1/serve*` still require the full `token`. Failed attempts share the 10-per-minute per-IP limit
+  with `token`. `install.sh agent` accepts `--generate-read-token`, `--read-token`, and
+  `SPARKLINE_READ_TOKEN` (#98).
 
 - **Recipes.** The new Recipes page lists the model-serving recipes published under one GitHub account
   (`recipe_owner`, default `sfxnz`) and serves one on your Sparks from a single button. A recipe is servable

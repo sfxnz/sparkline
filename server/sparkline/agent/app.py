@@ -99,6 +99,7 @@ def create_app(
     update_root: Path | None = None,
     machine: recommend.Host | None = None,
     serve: ServeRunner | None = None,
+    read_token: str = "",
 ) -> FastAPI:
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -132,23 +133,25 @@ def create_app(
             q.popleft()
         return q
 
-    def token_check(host: str, got: str | None) -> int:
+    def token_check(host: str, got: str | None, *, allow_read: bool = False) -> int:
         """200, 401 (wrong or missing token, counted) or 429 (too many wrong tokens from this IP)."""
         if not token:
             return 200
         q = recent_failures(host)
         if len(q) >= FAIL_LIMIT:
             return 429
-        if _token_ok(token, got):
+        if _token_ok(token, got) or (allow_read and read_token and _token_ok(read_token, got)):
             return 200
         q.append(time.time())
         return 401
 
-    def auth(request: Request) -> None:
+    def _check_auth(request: Request, *, allow_read: bool) -> None:
         if not token and not _local_only(request.headers.get("host"), request.headers.get("origin")):
             raise HTTPException(403, "This agent has no token: it only answers local, non-browser requests")
         status = token_check(
-            request.client.host if request.client else "?", _bearer(request.headers.get("authorization"))
+            request.client.host if request.client else "?",
+            _bearer(request.headers.get("authorization")),
+            allow_read=allow_read,
         )
         if status == 429:
             raise HTTPException(429, f"Too many wrong tokens: {FAIL_LIMIT} per minute allowed")
@@ -157,22 +160,28 @@ def create_app(
                 401, "Missing or invalid bearer token", headers={"WWW-Authenticate": "Bearer"}
             )
 
+    def auth(request: Request) -> None:
+        _check_auth(request, allow_read=False)
+
+    def auth_read(request: Request) -> None:
+        _check_auth(request, allow_read=True)
+
     @app.get("/healthz")
     async def healthz() -> dict:
         latest = sampler.latest
         return {"ok": True, "node_id": sampler.node_id, "last_sample_ts": latest.ts if latest else None}
 
-    @app.get("/api/v1/info", dependencies=[Depends(auth)])
+    @app.get("/api/v1/info", dependencies=[Depends(auth_read)])
     async def get_info() -> NodeInfo:
         return info()
 
-    @app.get("/api/v1/snapshot", dependencies=[Depends(auth)], response_model=None)
+    @app.get("/api/v1/snapshot", dependencies=[Depends(auth_read)], response_model=None)
     async def snapshot() -> Sample | JSONResponse:
         if sampler.latest is None:
             return JSONResponse({"detail": "No sample collected yet"}, status_code=503)
         return sampler.latest
 
-    @app.get("/api/v1/history", dependencies=[Depends(auth)])
+    @app.get("/api/v1/history", dependencies=[Depends(auth_read)])
     async def history(
         keys: str = "",
         from_: float | None = Query(None, alias="from"),
@@ -397,7 +406,7 @@ def create_app(
     async def stream(ws: WebSocket) -> None:
         got = _bearer(ws.headers.get("authorization")) or ws.query_params.get("token")
         local = token or _local_only(ws.headers.get("host"), ws.headers.get("origin"))
-        if not local or token_check(ws.client.host if ws.client else "?", got) != 200:
+        if not local or token_check(ws.client.host if ws.client else "?", got, allow_read=True) != 200:
             await ws.close(code=1008)  # before accept -> HTTP 403 to the client
             return
         await ws.accept()

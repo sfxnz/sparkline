@@ -328,9 +328,12 @@ turns benchmarks back off. The same holds for `--enable-tune`.
 |---|---|
 | `--enable-benchmarks` | Allow benchmarks: Docker access for the agent and lifted CPU/memory caps. Asks for confirmation. |
 | `--enable-tune` | Allow the console to apply and undo the settings on the Recommendations tab: installs a root helper with a fixed list of settings. Asks for confirmation. |
+| `--enable-serving` | Allow the console to serve recipes on this node. Adds the agent to the `docker` group (root-equivalent). Without it the agent refuses every serve request. |
 | `--nodes LIST` | Console: the agents to poll, as `id=url` pairs, e.g. `spark1=http://192.168.1.11:9750,spark2=http://192.168.1.12:9750`. Default: the agent installed on the same host. |
 | `--peers LIST` | Agent: the far ends of the ConnectX-7 rails as `id=ip` pairs, e.g. `spark2=10.0.8.2,spark2=10.0.9.2`. Written to `peers` in a new config. |
 | `--agent-token TOKEN` | Use this token instead of generating one (or set `SPARKLINE_AGENT_TOKEN`). |
+| `--read-token TOKEN` | Agent: set `read_token` in a new config (or set `SPARKLINE_READ_TOKEN`). |
+| `--generate-read-token` | Agent: generate a `read_token` in a new config. |
 | `--bind ADDR`, `--port N` | Written into a new config. Defaults are `auto` and 9750 (agent) or 9700 (console). |
 | `--prefix DIR` | Code and venv location (default `/opt/sparkline`). |
 | `--dry-run` | Print every action and change nothing. Works without root. |
@@ -445,6 +448,7 @@ Restart the service after editing: `sudo systemctl restart sparkline-agent` (or 
 | `bind` | `"auto"` | IP to listen on. `auto` is the IPv4 address of the default-route interface. See [Security model](#security-model). |
 | `port` | `9750` | |
 | `token` | `""` | Shared agent token, at least 16 characters. Required unless `bind` is loopback. |
+| `read_token` | `""` | Optional read-only bearer token (at least 16 characters). Accepted by `GET /api/v1/info`, `GET /api/v1/snapshot`, `GET /api/v1/history`, and `WS /api/v1/stream` only; refused on write, update, benchmark, recommendations, and serving routes. Empty: only `token` is accepted. |
 | `interval_ms` | `1000` | Sample interval, 250 to 5000 ms. |
 | `data_dir` | `/var/lib/sparkline-agent` if writable, else `~/.local/share/sparkline-agent` | SQLite history. |
 | `ring_seconds` | `900` | In-memory recent history at full resolution. |
@@ -464,9 +468,9 @@ Restart the service after editing: `sudo systemctl restart sparkline-agent` (or 
 | `serve_hf_cache` | `<data_dir>/serve/hf-cache` | The Hugging Face cache that recipes download into and read from. Set it to the absolute path of a cache the node already has (often `.cache/huggingface` in a home directory) to reuse its weights. |
 | `hf_token` | `""` | A Hugging Face token for gated models. It stays on this node. The console learns only whether it is set. |
 
-Agent flags: `--config`, `--bind`, `--port`, `--interval-ms`, `--data-dir`, `--token`, `--node-id`,
-`--allow-public`, `--log-level`. Prefer the config file or the environment to `--token`, because the
-process list shows command-line arguments to every user.
+Agent flags: `--config`, `--bind`, `--port`, `--interval-ms`, `--data-dir`, `--token`, `--read-token`,
+`--node-id`, `--allow-public`, `--log-level`. Prefer the config file or the environment to `--token`
+and `--read-token`, because the process list shows command-line arguments to every user.
 
 ### console.toml
 
@@ -576,6 +580,7 @@ edited only in `console.toml`.
 |---|---|---|
 | `SPARKLINE_CONFIG` | config file path | config file path |
 | `SPARKLINE_AGENT_TOKEN` | `token` | `agent_token` |
+| `SPARKLINE_READ_TOKEN` | `read_token` | — |
 | `SPARKLINE_TOKEN` | `token`, if `SPARKLINE_AGENT_TOKEN` is unset | `token` |
 | `SPARKLINE_BIND` | `bind` | `bind` |
 | `SPARKLINE_PORT` | `port` | `port` |
@@ -583,7 +588,7 @@ edited only in `console.toml`.
 | `SPARKLINE_SERVE` | `serve`, on with the value `1` | |
 | `SPARKLINE_HF_TOKEN` | `hf_token` | |
 
-Empty values count as unset. `install.sh` also reads `SPARKLINE_AGENT_TOKEN`.
+Empty values count as unset. `install.sh` also reads `SPARKLINE_AGENT_TOKEN` and `SPARKLINE_READ_TOKEN`.
 
 ## Security model
 
@@ -597,7 +602,13 @@ Sparkline is built for a trusted LAN. It has no TLS of its own.
   cookie, valid for 30 days (Secure when served over HTTPS). Scripts can send `Authorization: Bearer <token>`
   instead. The console talks to agents with the separate agent token; browsers never see it. Tokens are
   compared in constant time and must be at least 16 characters. Sign-in attempts and wrong bearer tokens
-  are limited to 10 per minute per client IP, on the console and on each agent. State-changing requests
+  are limited to 10 per minute per client IP, on the console and on each agent. On the agent, an optional
+  `read_token` (at least 16 characters) opens only the four read-only routes (`GET /api/v1/info`,
+  `GET /api/v1/snapshot`, `GET /api/v1/history`, and `WS /api/v1/stream` via `Authorization: Bearer` or
+  `?token=`) and is refused (`401`) on `DELETE /api/v1/history`, `POST /api/v1/update`, `/api/v1/bench/*`,
+  `/api/v1/recommendations*`, and `/api/v1/serve*`; failed attempts share the same 10-per-minute per-IP
+  limit with `token`.
+  State-changing requests
   whose `Origin` doesn't match the console are rejected. Sessions belong to the token that issued them:
   change `token` and restart the console, and every existing session is signed out.
 - **Prometheus scrapes.** `GET /metrics` answers only a request that carries `token` or `metrics_token` as a
