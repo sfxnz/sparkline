@@ -33,7 +33,7 @@ const viewAll = (
 export function RecentEvents() {
   const all = useEvents((s) => s.events);
   const incidents = useMemo(() => recentIncidents(all, COUNT), [all]);
-  const now = useNow(15_000) / 1000 + useCluster.getState().clockOffset;
+  const now = useNow(15_000, incidents.length > 0) / 1000 + useCluster.getState().clockOffset;
   return (
     <Panel title="Recent events" actions={viewAll} className="ov-events">
       {incidents.length ? (

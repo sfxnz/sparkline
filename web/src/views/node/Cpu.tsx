@@ -1,27 +1,46 @@
 // CPU tab: how busy the CPU is, split by core type, and which cores carry the load.
+import { Cpu as CpuIcon } from 'lucide-react';
 import { useCallback, useMemo } from 'react';
 import { TimeSeriesChart } from '../../charts/TimeSeriesChart';
+import { EmptyState } from '../../design/components/EmptyState';
 import { Panel } from '../../design/components/Panel';
 import { Skeleton } from '../../design/components/Skeleton';
+import { notReported } from '../../lib/capabilities';
+import { coreLayout, type CoreGroup, type CoreLayout } from '../../lib/cores';
 import { percentParts, tempParts } from '../../lib/format';
 import type { NodeInfo, SensorInfo } from '../../lib/types';
-import { notReported } from '../../lib/capabilities';
 import { ChartPanelSkeleton, StatSkeleton } from '../placeholders';
-import { CoreGrid } from './partsB/CoreGrid';
-import { coreLayout, type CoreGroup, type CoreLayout } from '../../lib/cores';
-import { groupSize, loadFormatter, meanUtil, utilSeries } from './partsB/cores';
-import { useNodeStale } from '../shared/live';
-import { useDerived, useHasData, useNodeInfo } from './partsB/hooks';
-import { LiveStat } from './partsB/LiveStat';
+import { useNodeFreshness } from '../shared/live';
+import { UpdatedAgo } from '../shared/UpdatedAgo';
+import { CoreGrid } from './parts/CoreGrid';
+import { groupSize, loadFormatter, meanUtil, utilSeries } from './parts/cores';
+import { useDerived, useNodeInfo } from './parts/hooks';
+import { LiveStat } from './parts/LiveStat';
+import { CollectorErrors } from './parts/Notices';
 import { NowLabel } from './parts/NowLabel';
-import { RangeHeatmap } from './partsB/RangeHeatmap';
-import { StaleSince } from './partsB/StaleSince';
-import './partsB/partsB.css';
+import { RangeHeatmap } from './parts/RangeHeatmap';
+import './parts/node.css';
 
 export default function Cpu({ nodeId }: { nodeId: string }) {
   const info = useNodeInfo(nodeId);
-  const hasData = useHasData(nodeId);
-  if (!info || !hasData) return <CpuSkeleton layout={info ? coreLayout(info.cores, info.cpu_model) : null} />;
+  const { hasData, stale, waiting } = useNodeFreshness(nodeId);
+  if ((!info || !hasData) && waiting) {
+    return <CpuSkeleton layout={info ? coreLayout(info.cores, info.cpu_model) : null} />;
+  }
+  if (!info || !hasData) {
+    return (
+      <div className="view view--flush nb">
+        <CollectorErrors nodeId={nodeId} only={['cpu']} />
+        <Panel label="CPU">
+          <EmptyState icon={CpuIcon} title={`No CPU readings from ${nodeId} yet`}>
+            {stale
+              ? `No CPU readings were cached before ${nodeId} stopped reporting. They appear as soon as ${nodeId} reconnects.`
+              : `CPU readings appear here as soon as the agent on ${nodeId} sends its first sample.`}
+          </EmptyState>
+        </Panel>
+      </div>
+    );
+  }
   return <CpuView node={nodeId} info={info} />;
 }
 
@@ -40,41 +59,42 @@ function groupStats({ groups }: CoreLayout) {
 function CpuView({ node, info }: { node: string; info: NodeInfo }) {
   const layout = useMemo(() => coreLayout(info.cores, info.cpu_model), [info.cores, info.cpu_model]);
   const n = info.cores.length;
-  const stale = useNodeStale(node);
+  const { stale } = useNodeFreshness(node);
   const pct = useCallback((v: number) => `${v.toFixed(0)}%`, []);
   const loadParts = useMemo(() => loadFormatter(n), [n]);
   const psiUnsupported = notReported(info, 'cpu.psi_some');
 
   return (
     <div className="view view--flush nb">
+      <CollectorErrors nodeId={node} only={['cpu']} />
       <Panel label="CPU summary">
         <NowLabel />
         <div className="nstats">
-          <LiveStat node={node} label="CPU utilisation" format={percentParts} metric="cpu.util" unsupported={notReported(info, 'cpu.util')} footer={`Average of ${n} cores`} />
+          <LiveStat nodeId={node} label="CPU utilisation" format={percentParts} metric="cpu.util" unsupported={notReported(info, 'cpu.util')} footer={`Average of ${n} cores`} />
           {groupStats(layout).map(({ label, metric, group }) => (
             <LiveStat
               key={label}
-              node={node}
+              nodeId={node}
               label={label}
               format={percentParts}
               derive={(get) => get(metric) ?? meanUtil(group.cores.map((c) => get(`cpu.core${c.id}.util`)))}
               footer={groupSize(group)}
             />
           ))}
-          <LiveStat node={node} label="Load average · 1 min" format={loadParts} metric="cpu.load1" unsupported={notReported(info, 'cpu.load1')} footer={<LoadFooter node={node} />} />
+          <LiveStat nodeId={node} label="Load average · 1 min" format={loadParts} metric="cpu.load1" unsupported={notReported(info, 'cpu.load1')} footer={<LoadFooter node={node} />} />
           <LiveStat
-            node={node}
+            nodeId={node}
             label="CPU pressure"
             format={percentParts}
             metric="cpu.psi_some"
             unsupported={psiUnsupported}
             footer="Waiting for a CPU · 10 s avg"
           />
-          <LiveStat node={node} label="CPU temperature" format={tempParts} metric="cpu.temp" unsupported={notReported(info, 'cpu.temp')} footer={cpuTempFooter(info.sensors)} />
+          <LiveStat nodeId={node} label="CPU temperature" format={tempParts} metric="cpu.temp" unsupported={notReported(info, 'cpu.temp')} footer={cpuTempFooter(info.sensors)} />
         </div>
       </Panel>
 
-      <Panel title="Per-core utilisation" subtitle={heatmapSubtitle(layout)} actions={stale ? <StaleSince node={node} /> : undefined}>
+      <Panel title="Per-core utilisation" subtitle={heatmapSubtitle(layout)} actions={stale ? <UpdatedAgo node={node} label="Last updated" stale /> : undefined}>
         <div className={`nb-heatmap-wrap${stale ? ' is-stale' : ''}`}>
           <RangeHeatmap node={node} cores={info.cores} cpuModel={info.cpu_model} />
         </div>

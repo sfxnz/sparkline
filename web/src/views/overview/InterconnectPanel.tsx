@@ -2,16 +2,17 @@
 // restrained flow animation (speed bucket set at most once per sample; CSS animates transform only), and
 // errors/drops over the recent window when there are any.
 import { ArrowLeft, ArrowRight, CircleCheck, CircleSlash, TriangleAlert } from 'lucide-react';
+import { useMemo } from 'react';
 import { Panel } from '../../design/components/Panel';
 import { Skeleton } from '../../design/components/Skeleton';
 import { useNow } from '../../design/useNow';
 import { bitrateParts, DASH, formatAgo, text } from '../../lib/format';
 import { nicModel } from '../../lib/interconnect';
 import type { NodeStatus } from '../../lib/types';
-import { spanPhrase } from '../shared/live';
 import { serverNow, useCluster } from '../../store/cluster';
 import { useConnection } from '../../store/connection';
 import { liveStore } from '../../store/live';
+import { spanPhrase, sumWindow } from '../shared/live';
 import { shallowEqual, useAcross } from './hooks';
 import { flowLevel, linkLoad, type Link, type Rail } from './model';
 
@@ -53,13 +54,13 @@ export function InterconnectPanel({ links }: { links: readonly Link[] }) {
  * live the line is dimmed and says how old it is, instead of passing frozen rates off as current.
  */
 function LinkSummary({ links }: { links: readonly Link[] }) {
-  const nodes = useCluster((s) => s.nodes);
+  const ids = useMemo(() => [...new Set(links.flatMap((l) => [l.a, l.b]))], [links]);
+  const statusKey = useCluster((s) => ids.map((id) => s.nodes[id]?.status ?? '').join());
   const consoleLive = useConnection((s) => s.status === 'live');
-  const ids = [...new Set(links.flatMap((l) => [l.a, l.b]))];
-  const statusKey = ids.map((id) => nodes[id]?.status ?? '').join();
   const sum = useAcross(
     ids,
     () => {
+      const nodes = useCluster.getState().nodes;
       let rails = 0;
       let up = 0;
       let live = 0;
@@ -68,7 +69,8 @@ function LinkSummary({ links }: { links: readonly Link[] }) {
       let errs = 0;
       let oldest: number | null = null;
       let last: number | null = null;
-      const from = serverNow() - ERROR_WINDOW_S;
+      const now = serverNow();
+      const from = now - ERROR_WINDOW_S;
       for (const l of links) {
         for (const r of l.rails) {
           rails++;
@@ -81,9 +83,10 @@ function LinkSummary({ links }: { links: readonly Link[] }) {
             live++;
             if ((liveStore.latestValue(s.src, `net.${s.ifname}.up`) ?? 0) > 0) up++;
           }
-          const w = liveStore.window(s.src, [`net.${s.ifname}.errors`, `net.${s.ifname}.drops`], from);
-          for (const vs of w.values) for (const v of vs) errs += v ?? 0;
-          if (w.ts.length && (oldest === null || (w.ts[0] ?? 0) < oldest)) oldest = w.ts[0] ?? null;
+          // Zero-alloc ring scan instead of copying 900-element arrays per rail on every tick.
+          const w = sumWindow(liveStore, s.src, [`net.${s.ifname}.errors`, `net.${s.ifname}.drops`], from);
+          errs += (w.sums[0] ?? 0) + (w.sums[1] ?? 0);
+          if (w.oldest !== null && (oldest === null || w.oldest < oldest)) oldest = w.oldest;
           const t = liveStore.lastTs(s.src);
           if (t !== null && (last === null || t > last)) last = t;
         }
@@ -94,9 +97,10 @@ function LinkSummary({ links }: { links: readonly Link[] }) {
         live,
         ab: text(bitrateParts(ab)),
         ba: text(bitrateParts(ba)),
-        errs,
-        span: spanPhrase('live', oldest === null ? null : Math.floor(oldest / 60) * 60, serverNow()).replace(/^last /, ''),
-        last: last === null ? null : Math.floor(last),
+        errs: Math.round(errs),
+        span: spanPhrase('live', oldest === null ? null : Math.floor(oldest / 60) * 60, now).replace(/^last /, ''),
+        // Only populate `last` while stale so live ticks never defeat shallowEqual.
+        last: live === 0 && last !== null ? Math.floor(last) : null,
       };
     },
     shallowEqual,
@@ -104,7 +108,8 @@ function LinkSummary({ links }: { links: readonly Link[] }) {
   );
   const single = links.length === 1 ? links[0] : undefined;
   const stale = sum.live === 0;
-  useNow(stale ? 1000 : 60_000); // the age only shows while stale
+  // Tick only while stale (the relative age is hidden when live).
+  useNow(1000, stale);
   return (
     <p className={`ov-ic__summary num${stale ? ' ov-ic__summary--stale' : ''}`}>
       {stale ? `No end is reporting · last values ${sum.last ? formatAgo(sum.last, serverNow()) : 'unknown'} · ` : `${sum.up} of ${sum.rails} ${sum.rails === 1 ? 'rail' : 'rails'} up · `}
@@ -156,6 +161,7 @@ interface RailState {
   baLevel: number;
   errors: number;
   drops: number;
+  span: string;
   stale: boolean;
 }
 
@@ -172,11 +178,13 @@ function RailView({ link, rail }: { link: Link; rail: Rail }) {
       const rx = liveStore.latestValue(src, `net.${ifname}.rx_bps`);
       const tx = liveStore.latestValue(src, `net.${ifname}.tx_bps`);
       const upV = liveStore.latestValue(src, `net.${ifname}.up`);
-      const w = liveStore.window(src, [`net.${ifname}.errors`, `net.${ifname}.drops`], serverNow() - ERROR_WINDOW_S);
-      const sum = (vs: readonly (number | null)[] | undefined) => (vs ?? []).reduce<number>((a, v) => a + (v ?? 0), 0);
+      const now = serverNow();
+      const w = sumWindow(liveStore, src, [`net.${ifname}.errors`, `net.${ifname}.drops`], now - ERROR_WINDOW_S);
       const ab = fromB ? rx : tx;
       const ba = fromB ? tx : rx;
       const live = !stale;
+      const errors = Math.round(w.sums[0] ?? 0);
+      const drops = Math.round(w.sums[1] ?? 0);
       return {
         source: src,
         up: sample ? sample.up : upV === null ? null : upV > 0,
@@ -186,8 +194,9 @@ function RailView({ link, rail }: { link: Link; rail: Rail }) {
         ba: ba === null ? null : text(bitrateParts(ba)),
         abLevel: live ? flowLevel(linkLoad(ab, rail.speedMbps)) : 0,
         baLevel: live ? flowLevel(linkLoad(ba, rail.speedMbps)) : 0,
-        errors: sum(w.values[0]),
-        drops: sum(w.values[1]),
+        errors,
+        drops,
+        span: errors || drops ? spanPhrase('live', w.oldest === null ? null : Math.floor(w.oldest / 60) * 60, now).replace(/^last /, '') : '',
         stale,
       };
     },
@@ -222,7 +231,7 @@ function RailView({ link, rail }: { link: Link; rail: Rail }) {
                 {st.errors && st.drops ? ' · ' : ''}
                 {st.drops ? `${st.drops.toFixed(0)} ${st.drops === 1 ? 'drop' : 'drops'}` : ''}
               </span>
-              <span className="ov-dim">in 15 min</span>
+              <span className="ov-dim">in {st.span}</span>
             </span>
           ) : null}
         </span>

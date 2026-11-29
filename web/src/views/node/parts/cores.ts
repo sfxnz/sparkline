@@ -1,6 +1,7 @@
 import type { SeriesSpec } from '../../../charts/TimeSeriesChart';
 import { DASH, type Formatter } from '../../../lib/format';
 import { ALL_CORES, type CoreGroup, type CoreLayout } from '../../../lib/cores';
+import { mean } from '../../shared/live';
 
 const UTIL_KEY = { performance: 'cpu.perf_util', efficiency: 'cpu.eff_util' } as const;
 
@@ -10,16 +11,7 @@ export function utilSeries(layout: CoreLayout, { designs = false } = {}): Series
 }
 
 /** Mean of the values present (missing ones ignored); null when none have data. */
-export function meanUtil(values: readonly (number | null | undefined)[]): number | null {
-  let sum = 0;
-  let n = 0;
-  for (const v of values) {
-    if (v == null || Number.isNaN(v)) continue;
-    sum += v;
-    n++;
-  }
-  return n ? sum / n : null;
-}
+export const meanUtil = (values: readonly (number | null | undefined)[]): number | null => mean(values);
 
 /** Load average shown against the core count: "4.20" + "on 20 cores". */
 export function loadFormatter(cores: number): Formatter {

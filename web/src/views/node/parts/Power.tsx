@@ -1,5 +1,6 @@
 import { useCallback, useMemo } from 'react';
 import { Link } from 'wouter';
+import { paths } from '../../../app/routes';
 import { LIVE_WINDOW_S, TimeSeriesChart } from '../../../charts/TimeSeriesChart';
 import { Panel } from '../../../design/components/Panel';
 import { Skeleton } from '../../../design/components/Skeleton';
@@ -8,22 +9,20 @@ import { Tooltip } from '../../../design/components/Tooltip';
 import { NoData, Unsupported } from '../../../design/components/Unsupported';
 import { notReported, type NotReported } from '../../../lib/capabilities';
 import { DASH, formatWatts, wattsParts } from '../../../lib/format';
+import { gpuSetGap, nodeGpuKey, powerLimit } from '../../../lib/gpu';
 import { dataOf, mapLoadable, type Loadable } from '../../../lib/loadable';
 import type { TimeRange } from '../../../lib/prefs';
 import type { NodeInfo } from '../../../lib/types';
-import { paths } from '../../../app/routes';
 import { quietGpusOf } from '../../../store/attention';
 import { serverNow, useCluster } from '../../../store/cluster';
 import { liveStore, type LiveStore } from '../../../store/live';
 import { counterDelta, energyKeys, formatEnergyAuto, formatEnergyCost, formatKwh, gpuStops, historyEnergy, sameStops, stopsText, type GpuStop } from '../../shared/energy';
-import { useNodeGpuGap } from '../parts/useGpuGap';
+import { RANGE_SHORT, useLiveDerived, useRangeHistory, useSpanEnergy } from '../../shared/live';
 import { powerStats } from './energy';
-import { useRangeHistory } from '../../shared/live';
-import { useLiveDerived, useSpanEnergy } from './hooks';
-import { RANGE_SHORT } from './SensorGroup';
-import { gpuSetGap, nodeGpuKey, powerLimit } from '../../../lib/gpu';
+import { useNodeGpuGap } from './useGpuGap';
 
 const DEFAULT_RATE = { energy_rate_per_kwh: 0.28, currency: '£' };
+const EMPTY_STATS = { avg: null, peak: null } as const;
 
 const roundEq = (a: { avg: number | null; peak: number | null }, b: { avg: number | null; peak: number | null }) =>
   (a.avg === null) === (b.avg === null) && (a.peak === null) === (b.peak === null) &&
@@ -42,14 +41,16 @@ interface Props {
 export function PowerPanel({ nodeId, info, range, stale, updatedAt, store = liveStore }: Props) {
   const live = range === 'live';
   const key = nodeGpuKey(info, 'power_w');
-  const keys = useMemo(() => [key], [key]);
+  const keys = useMemo(() => (key ? [key] : []), [key]);
   const series = useMemo(() => [{ key, label: 'GPU power' }], [key]);
   const now = useLiveDerived(nodeId, useCallback((st: LiveStore) => st.latestValue(nodeId, key), [nodeId, key]), Object.is, store);
+  // Gate live ring-buffer scan on `live` so fixed ranges never copy 900 samples at 1 Hz.
   const liveStats = useLiveDerived(
     nodeId,
-    useCallback((st: LiveStore) => powerStats(st.window(nodeId, [key], serverNow() - LIVE_WINDOW_S).values[0] ?? []), [nodeId, key]),
+    useCallback((st: LiveStore) => (live ? powerStats(st.window(nodeId, [key], serverNow() - LIVE_WINDOW_S).values[0] ?? []) : EMPTY_STATS), [live, nodeId, key]),
     roundEq,
     store,
+    live,
   );
   const hist = useRangeHistory(nodeId, keys, live ? null : range);
   const histStats = useMemo(() => {
@@ -99,23 +100,28 @@ export function EnergyPanel({ nodeId, info, range, stale, store = liveStore }: O
   const rate = settings.energy_rate_per_kwh;
   const currency = settings.currency;
   const live = range === 'live';
-  const keysId = energyKeys(info).join('|');
-  const keys = useMemo(() => keysId.split('|'), [keysId]);
+  const keysId = energyKeys(info).filter(Boolean).join('|');
+  const keys = useMemo(() => (keysId ? keysId.split('|') : []), [keysId]);
   const energyReason = gpuSetGap(info, 'energy_j', 'every');
   const systemReason = notReported(info, 'system.power_w');
+  const pollEnergy = !energyReason && keys.length > 0;
 
+  // Gate live energy ring scan on `live && pollEnergy`.
   const liveJ = useLiveDerived(
     nodeId,
-    useCallback((st: LiveStore) => sumOf(st.window(nodeId, keys, serverNow() - LIVE_WINDOW_S).values.map(counterDelta)), [nodeId, keys]),
+    useCallback((st: LiveStore) => (live && pollEnergy ? sumOf(st.window(nodeId, keys, serverNow() - LIVE_WINDOW_S).values.map(counterDelta)) : null), [live, pollEnergy, nodeId, keys]),
     (a, b) => (a === null ? b === null : b !== null && Math.round(a) === Math.round(b)),
     store,
+    live && pollEnergy,
   );
-  const rangeHist = useRangeHistory(nodeId, keys, live ? null : range);
-  const rangeJ: Loadable<number | null> = live
-    ? { state: 'ready', data: liveJ }
-    : mapLoadable(rangeHist, (d) => sumOf(keys.map((k) => historyEnergy(d.series[k], d.min[k]))));
-  const todayJ = useSpanEnergy(nodeId, keys, 'today', store);
-  const weekJ = useSpanEnergy(nodeId, keys, '7d', store);
+  const rangeHist = useRangeHistory(nodeId, keys, live || !pollEnergy ? null : range);
+  const rangeJ: Loadable<number | null> = !pollEnergy
+    ? { state: 'ready', data: null }
+    : live
+      ? { state: 'ready', data: liveJ }
+      : mapLoadable(rangeHist, (d) => sumOf(keys.map((k) => historyEnergy(d.series[k], d.min[k]))));
+  const todayJ = useSpanEnergy(nodeId, keys, 'today', store, pollEnergy);
+  const weekJ = useSpanEnergy(nodeId, keys, '7d', store, pollEnergy);
   const stops = useGpuStops(nodeId, info, store);
 
   return (
@@ -180,8 +186,8 @@ function EnergyRow({ label, value, rate, currency, kwh }: { label: string; value
           </Tooltip>
         ) : (
           <>
-            <span className="tp-energy__kwh num tp-dim">{kwh ? formatKwh(value.data) : formatEnergyAuto(value.data)}</span>
-            <span className="tp-energy__cost num tp-dim">{value.data == null ? '' : formatEnergyCost(value.data, rate, currency)}</span>
+            <span className="tp-energy__kwh num is-stale-dim">{kwh ? formatKwh(value.data) : formatEnergyAuto(value.data)}</span>
+            <span className="tp-energy__cost num is-stale-dim">{value.data == null ? '' : formatEnergyCost(value.data, rate, currency)}</span>
           </>
         )}
       </dd>

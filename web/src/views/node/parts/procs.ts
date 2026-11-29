@@ -63,24 +63,62 @@ export function nextSort(current: ProcSort, id: ProcSortId): ProcSort {
 
 export const VIEW_KEY = 'sparkline.processes.view';
 
-/** The table's sort and filter for this browser session (sessionStorage may be unavailable: then defaults). */
-export function loadView(storage: Pick<Storage, 'getItem'> | null = safeSession()): ProcView {
+interface StoredView {
+  sort?: Partial<ProcSort>;
+  filter?: unknown;
+  filters?: Record<string, unknown>;
+}
+
+type StorageReader = Pick<Storage, 'getItem'>;
+type StorageWriter = Pick<Storage, 'setItem'> & Partial<Pick<Storage, 'getItem'>>;
+
+/**
+ * The table's sort (shared across nodes) and filter (keyed per node when `nodeId` is given, so switching nodes
+ * never silently hides processes with another node's filter).
+ */
+export function loadView(nodeIdOrStorage?: string | StorageReader | null, maybeStorage?: StorageReader | null): ProcView {
+  const nodeId = typeof nodeIdOrStorage === 'string' ? nodeIdOrStorage : undefined;
+  const storage = typeof nodeIdOrStorage === 'string' ? (maybeStorage ?? safeSession()) : (nodeIdOrStorage ?? safeSession());
   try {
-    const raw = JSON.parse(storage?.getItem(VIEW_KEY) ?? 'null') as Partial<ProcView> | null;
+    const raw = JSON.parse(storage?.getItem(VIEW_KEY) ?? 'null') as StoredView | null;
     const id = raw?.sort?.id;
     const dir = raw?.sort?.dir;
+    const rawFilter = nodeId !== undefined ? raw?.filters?.[nodeId] : raw?.filter;
     return {
       sort: id && SORT_IDS.includes(id) && (dir === 'asc' || dir === 'desc') ? { id, dir } : DEFAULT_VIEW.sort,
-      filter: typeof raw?.filter === 'string' ? raw.filter.slice(0, 200) : '',
+      filter: typeof rawFilter === 'string' ? rawFilter.slice(0, 200) : '',
     };
   } catch {
     return DEFAULT_VIEW;
   }
 }
 
-export function saveView(view: ProcView, storage: Pick<Storage, 'setItem'> | null = safeSession()): void {
+export function saveView(view: ProcView, nodeIdOrStorage?: string | StorageWriter | null, maybeStorage?: StorageWriter | null): void {
+  const nodeId = typeof nodeIdOrStorage === 'string' ? nodeIdOrStorage : undefined;
+  const storage = typeof nodeIdOrStorage === 'string' ? (maybeStorage ?? safeSession()) : (nodeIdOrStorage ?? safeSession());
   try {
-    storage?.setItem(VIEW_KEY, JSON.stringify(view));
+    if (!storage) return;
+    if (nodeId !== undefined) {
+      let existing: StoredView = {};
+      if (storage.getItem) {
+        try {
+          const parsed = JSON.parse(storage.getItem(VIEW_KEY) ?? 'null') as StoredView | null;
+          if (parsed && typeof parsed === 'object') existing = parsed;
+        } catch {
+          existing = {};
+        }
+      }
+      const nextEntries: [string, string][] = [];
+      if (existing.filters && typeof existing.filters === 'object') {
+        for (const [k, v] of Object.entries(existing.filters)) {
+          if (k !== nodeId && typeof v === 'string' && v) nextEntries.push([k, v]);
+        }
+      }
+      if (view.filter) nextEntries.push([nodeId, view.filter]);
+      storage.setItem(VIEW_KEY, JSON.stringify({ sort: view.sort, filters: Object.fromEntries(nextEntries) }));
+    } else {
+      storage.setItem(VIEW_KEY, JSON.stringify(view));
+    }
   } catch {
     /* storage unavailable: the view lasts until the tab closes */
   }

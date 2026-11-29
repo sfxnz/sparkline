@@ -1,7 +1,7 @@
 // Energy from NVML's cumulative counters (gpu<i>.energy_j) and its display, shared by the Overview, GPU and
 // Thermals & Power screens so every screen totals and formats energy the same way. Unit-tested in energy.test.ts.
-import { DASH } from '../../lib/format';
-import { andList, gpuIndexes, gpuList } from '../../lib/gpu';
+import { andList, DASH, type Formatter } from '../../lib/format';
+import { gpuIndexes, gpuList } from '../../lib/gpu';
 import { gpuKey } from '../../lib/metrics';
 import type { NodeInfo } from '../../lib/types';
 import type { LiveStore } from '../../store/live';
@@ -79,7 +79,9 @@ export function historyPlusLive(resp: { ts: readonly number[]; resolution_s: num
   return (base ?? 0) + extra;
 }
 
-export const energyKeys = (info: NodeInfo | null | undefined) => gpuIndexes(info).map((i) => gpuKey(i, 'energy_j'));
+/** Energy counter keys for a node's GPUs. Empty when NodeInfo explicitly reports 0 GPUs; defaults to gpu0 before NodeInfo arrives. */
+export const energyKeys = (info: NodeInfo | null | undefined) =>
+  info && info.gpus.length === 0 ? [] : gpuIndexes(info).map((i) => gpuKey(i, 'energy_j'));
 
 /** historyPlusLive summed over several counters (one per GPU), or null when none of them has a reading. */
 export function sumCounters(resp: Parameters<typeof historyPlusLive>[0], keys: readonly string[], liveAfter: (key: string, ts: number) => readonly (number | null)[]): number | null {
@@ -143,12 +145,19 @@ export function formatEnergyAuto(joules: number | null | undefined): string {
   return `${wh.toFixed(wh >= 100 ? 0 : wh >= 10 ? 1 : 2)}${NBSP}Wh`;
 }
 
+/** kWh in, always shown in kWh (3 significant figures): one unit for a figure that grows all day. */
+export const kwhParts: Formatter = (kwh) => {
+  if (!Number.isFinite(kwh)) return { value: DASH, unit: '' };
+  const v = Math.max(0, kwh);
+  return { value: v.toFixed(v >= 100 ? 0 : v >= 10 ? 1 : v >= 1 ? 2 : 3), unit: 'kWh' };
+};
+
 /** Energy in kWh with 3 significant figures ("0.812 kWh", "1.22 kWh"): one unit for a figure that grows all day,
  *  so it never appears to drop when it crosses from Wh to kWh. */
 export function formatKwh(joules: number | null | undefined): string {
   if (joules == null || !Number.isFinite(joules)) return DASH;
-  const kwh = joulesToKwh(Math.max(0, joules));
-  return `${kwh.toFixed(kwh >= 100 ? 0 : kwh >= 10 ? 1 : kwh >= 1 ? 2 : 3)}${NBSP}kWh`;
+  const p = kwhParts(joulesToKwh(joules));
+  return `${p.value}${NBSP}${p.unit}`;
 }
 
 /** Cost of `joules` at `ratePerKwh`, e.g. "£0.42"; amounts that round to zero read "< £0.01" rather than "£0.00". */

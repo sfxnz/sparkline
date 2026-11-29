@@ -403,3 +403,61 @@ describe("Today's GPU energy on a GB10 whose GPU has sent nothing for 5 s", () =
     await waitFor(() => { expect(energy()).toHaveTextContent(/^GPU energy today0\.100kWh$/); });
   });
 });
+
+describe('Thermals F2 regressions: Fans RPM, empty-key energy guard and dynamic NIC heading', () => {
+  beforeEach(() => {
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    liveStore.removeNode(NODE);
+    historyCache.clear();
+    usePrefs.setState({ timeRange: 'live' });
+    useConnection.setState({ status: 'live', everLive: true });
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('displays live fan RPM when fan.* readings are present instead of hardcoded null watts', () => {
+    const withFan: NodeInfo = { ...info, unsupported: info.unsupported.filter((u) => u.metric !== 'fan') };
+    useCluster.setState({ clockOffset: 0, nodes: { [NODE]: { ...state('online'), info: withFan } } });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ node_id: NODE, resolution_s: 60, ts: [], series: {}, min: {}, max: {} }));
+    act(() => {
+      liveStore.seed({ node_id: NODE, resolution_s: 1, ts: [1_799_999_999], series: { 'fan.0.rpm': [2400], 'fan.1.rpm': [3150] }, min: {}, max: {} });
+      liveStore.pushSample({ ...(sampleJson as unknown as Sample), node_id: NODE, ts: 1_800_000_000 });
+      liveStore.flush();
+    });
+    render(<Thermals nodeId={NODE} />);
+    const fans = screen.getByText('Fans').closest('.stat');
+    expect(fans).toHaveTextContent(/3150\s*RPM/);
+    expect(fans).toHaveTextContent('Fastest of 2 fans');
+  });
+
+  it('never sends empty metric keys or polls energy history on a 0-GPU node', () => {
+    const zeroGpu = { ...info, gpus: [], sensors: [{ id: 'acpitz.0', label: 'ACPI zone 0', group: 'soc', crit_c: null }], unsupported: [] } as unknown as NodeInfo;
+    useCluster.setState({ clockOffset: 0, nodes: { [NODE]: { ...state('online'), info: zeroGpu } } });
+    const historySpy = vi.spyOn(api, 'history');
+    act(() => {
+      liveStore.pushSample({ ...(sampleJson as unknown as Sample), node_id: NODE, ts: 1_800_000_000, gpu: [] });
+      liveStore.flush();
+    });
+    render(<Thermals nodeId={NODE} />);
+    expect(historySpy).not.toHaveBeenCalled();
+  });
+
+  it('titles the NIC sensor group from nic_model instead of hardcoding ConnectX-7', () => {
+    const intel = {
+      ...info,
+      net: [{ name: 'ens1f0', role: 'interconnect', label: 'Interconnect A', nic_model: 'Intel E810-C', mac: null, ipv4: [], speed_mbps: 100_000, rdma_device: null, counter_source: 'netdev', peer: 'n2' }],
+      sensors: [{ id: 'ice.0', label: 'NIC temp', group: 'nic', crit_c: 105 }],
+    } as unknown as NodeInfo;
+    useCluster.setState({ clockOffset: 0, nodes: { [NODE]: { ...state('online'), info: intel } } });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ node_id: NODE, resolution_s: 60, ts: [], series: {}, min: {}, max: {} }));
+    act(() => {
+      liveStore.pushSample({ ...(sampleJson as unknown as Sample), node_id: NODE, ts: 1_800_000_000 });
+      liveStore.flush();
+    });
+    render(<Thermals nodeId={NODE} />);
+    expect(screen.getByRole('region', { name: 'Intel E810-C' })).toBeInTheDocument();
+  });
+});

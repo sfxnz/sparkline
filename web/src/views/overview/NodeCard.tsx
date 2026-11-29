@@ -3,7 +3,7 @@
 // driven by a CSS custom property (useBreath), never by React renders.
 import { ArrowLeft, ArrowRight, Clock, OctagonAlert, RotateCw, TriangleAlert, Unplug } from 'lucide-react';
 import { m } from 'motion/react';
-import { createContext, useCallback, useContext, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { Link, useLocation } from 'wouter';
 import { paths } from '../../app/routes';
 import { AnimatedNumber } from '../../design/components/AnimatedNumber';
@@ -33,7 +33,7 @@ import { liveStore, useLatest } from '../../store/live';
 import { preloadSummary } from '../node/tabs';
 import { shallowEqual, useAcross, useBreath, useFreshness, useLiveValue, type Freshness } from './hooks';
 import { memSplit, topGpuProcess, workloadName } from './model';
-import { spanPhrase } from '../shared/live';
+import { cabledRails, peakWindow, spanPhrase } from '../shared/live';
 import { sameGap, useTotalFrom, useTotalGap } from '../shared/totalGap';
 import { useNodeGpuGap } from '../node/parts/useGpuGap';
 import { gpuProcessesGap, nodeGpuKey } from '../../lib/gpu';
@@ -77,11 +77,29 @@ export function NodeCard({ id, arriving = false }: { id: string; arriving?: bool
   const dim = freshness === 'stale' || freshness === 'down';
   const layout = memoryLayout(info);
   const land = arriving && !prefersReducedMotion();
-  const [landed, setLanded] = useState(false);
-  if (land && freshness === 'live' && !landed) setLanded(true); // once: a later blip is a refresh, not an arrival
-  const pose = landed ? arrival.landed : arrival.waiting;
+  const [landed, setLanded] = useState(() => !land || freshness === 'live');
+  useEffect(() => {
+    if (!land || landed) return;
+    const check = () => {
+      const s = useCluster.getState().nodes[id]?.status;
+      if (s === 'online' && liveStore.lastTs(id) !== null && useConnection.getState().status === 'live') {
+        setLanded(true);
+      }
+    };
+    const offSample = liveStore.subscribeSample(id, check);
+    const offCluster = useCluster.subscribe(check);
+    const offConn = useConnection.subscribe(check);
+    return () => {
+      offSample();
+      offCluster();
+      offConn();
+    };
+  }, [id, land, landed]);
+  const isLanded = landed || (land && freshness === 'live');
+  const pose = isLanded ? arrival.landed : arrival.waiting;
+  const ctxValue = useMemo<CardCtx>(() => ({ id, freshness, info, arriving: land }), [id, freshness, info, land]);
   return (
-    <Ctx.Provider value={{ id, freshness, info, arriving: land }}>
+    <Ctx.Provider value={ctxValue}>
       <m.div
         ref={surface}
         layoutId={`node-card-${id}`}
@@ -215,8 +233,10 @@ function CardNotice() {
   const { id, freshness } = useContext(Ctx);
   const node = useCluster((s) => s.nodes[id]);
   const consoleLive = useConnection((s) => s.status === 'live');
-  const now = useNow(1000);
-  if (freshness === 'live' || freshness === 'waiting' || !node) return null;
+  const [retryErr, setRetryErr] = useState<string | null>(null);
+  const visible = freshness !== 'live' && freshness !== 'waiting' && Boolean(node);
+  const now = useNow(1000, visible);
+  if (!visible || !node) return null;
   const lastTs = liveStore.lastTs(id) ?? node.last_sample_ts;
   const ago = lastTs ? `updated ${formatAgo(lastTs, now / 1000 + useCluster.getState().clockOffset)}` : 'no data received';
   if (freshness === 'stale') {
@@ -233,13 +253,24 @@ function CardNotice() {
     <div className="ov-notice ov-notice--down">
       <Unplug aria-hidden="true" />
       <strong className="ov-notice__msg">{node.error?.message ?? (node.status === 'offline' ? `${id} is offline` : `${id} has a connection error`)}</strong>
-      <Button size="sm" variant="secondary" icon={<RotateCw />} onClick={() => { void api.retryNode(id).catch(() => undefined); }}>
+      <Button
+        size="sm"
+        variant="secondary"
+        icon={<RotateCw />}
+        onClick={() => {
+          setRetryErr(null);
+          void api.retryNode(id).catch((err: unknown) => {
+            setRetryErr(err instanceof Error ? err.message : 'Retry failed');
+          });
+        }}
+      >
         Retry
       </Button>
       {node.error?.fix ? <span className="ov-notice__fix"><InlineCode text={node.error.fix} /></span> : null}
       <span className="ov-notice__meta num">
         {lastTs ? `Last values ${ago}` : 'No data received yet'}
         {secs !== null ? (secs > 0 ? ` · auto-retry in ${secs}\u00a0s` : ' · retrying…') : ''}
+        {retryErr ? <span className="tone-crit" role="alert"> · {retryErr}</span> : null}
       </span>
     </div>
   );
@@ -334,11 +365,10 @@ function Power() {
   const peak = useAcross(
     [id],
     () => {
-      const w = liveStore.window(id, [key], serverNow() - PEAK_WINDOW_S);
-      let max: number | null = null;
-      for (const v of w.values[0] ?? []) if (v !== null && (max === null || v > max)) max = v;
-      // The span the browser really holds (to the minute), so the words never claim 15 minutes of 3.
-      return { max: max === null ? null : Math.round(max * 10) / 10, phrase: spanPhrase('live', w.ts[0], serverNow()) };
+      const now = serverNow();
+      // Zero-alloc ring scan instead of copying 900-element arrays on every tick.
+      const { peak: max, oldest } = peakWindow(liveStore, id, key, now - PEAK_WINDOW_S);
+      return { max: max === null ? null : Math.round(max * 10) / 10, phrase: spanPhrase('live', oldest === null ? null : Math.floor(oldest / 60) * 60, now) };
     },
     shallowEqual,
     key,
@@ -476,7 +506,7 @@ function ModelServers() {
 
 function Interconnect() {
   const { id, info, freshness } = useContext(Ctx);
-  const rails = (info?.net ?? []).filter((n) => n.role === 'interconnect' && n.peer);
+  const rails = cabledRails(info);
   const names = rails.map((r) => r.name).join('|');
   const flow = useAcross(
     [id],

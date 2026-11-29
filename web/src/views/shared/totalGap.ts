@@ -6,7 +6,7 @@ import type { Sample } from '../../lib/types';
 import { silentForOf } from '../../store/attention';
 import { useCluster } from '../../store/cluster';
 import { useLatest } from '../../store/live';
-import { listNodes } from '../overview/model';
+import { listNodes } from './live';
 
 /** "excl. spark2": the nodes a cluster figure leaves out. */
 export const excl = (ids: readonly string[]) => `excl.\u00a0${listNodes(ids)}`;

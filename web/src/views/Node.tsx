@@ -15,11 +15,10 @@ import { springs } from '../design/motion';
 import { useNow } from '../design/useNow';
 import { api } from '../lib/api';
 import { notReported } from '../lib/capabilities';
-import { formatAgo, formatDuration } from '../lib/format';
+import { formatAgo, formatDuration, sentence } from '../lib/format';
 import { nicHeading, nicModel } from '../lib/interconnect';
 import { memoryLayout } from '../lib/memoryLayout';
 import { needsSetup, reachOf } from '../lib/onboarding';
-import { sentence } from '../lib/gpu';
 import { gpuHeadline } from '../lib/platform';
 import type { NodeInfo, NodeState } from '../lib/types';
 import { serverNow, useCluster } from '../store/cluster';
@@ -39,10 +38,18 @@ const TAB_METRICS: Partial<Record<NodeTab, readonly string[]>> = { memory: ['mem
 const tabMetrics = (tab: NodeTab, info: NodeInfo | null | undefined): readonly string[] =>
   tab === 'gpu' ? (info?.gpus.length ? info.gpus.map((g) => `gpu${g.index}`) : ['gpu0']) : (TAB_METRICS[tab] ?? []);
 
+function safeDecode(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
 export default function Node() {
   const params = useParams<{ id: string; tab?: string }>();
   const [, navigate] = useLocation();
-  const id = decodeURIComponent(params.id);
+  const id = safeDecode(params.id);
   const tab: NodeTab = isNodeTab(params.tab) ? params.tab : 'summary';
   const tabLabel = NODE_TABS.find((t) => t.id === tab)?.label ?? 'Summary';
   const known = useCluster((s) => s.cluster !== null);
@@ -168,8 +175,8 @@ function NodeHeader({ id }: { id: string }) {
       {items.length ? (
         <m.div layout="position" transition={springs.layout} className="nhead__metarow">
           <ul className="nhead__meta" aria-label={`${id} details`}>
-            {items.map((t) => (
-              <li key={t}>{t}</li>
+            {items.map((t, i) => (
+              <li key={`${i}:${t}`}>{t}</li>
             ))}
           </ul>
           {info ? (
@@ -236,9 +243,10 @@ function NodeNotFound({ id }: { id: string }) {
 export function NodeNotice({ id }: { id: string }) {
   const node = useCluster((s) => s.nodes[id]);
   const consoleLive = useConnection((s) => s.status === 'live');
-  useNow(1000);
-  if (!node) return null;
-  if (consoleLive && (node.status === 'online' || node.status === 'connecting')) return null;
+  const [retryErr, setRetryErr] = useState<string | null>(null);
+  const visible = Boolean(node) && !(consoleLive && (node?.status === 'online' || node?.status === 'connecting'));
+  useNow(1000, visible);
+  if (!visible || !node) return null;
   const now = serverNow();
   const age = node.last_sample_ts ? `Last known values · ${formatAgo(node.last_sample_ts, now)}` : 'No samples received yet';
   const down = consoleLive && node.status !== 'stale' && node.error;
@@ -258,9 +266,20 @@ export function NodeNotice({ id }: { id: string }) {
           {age}
           {down && secs !== null ? (secs > 0 ? ` · retrying in ${secs}\u00a0s` : ' · retrying…') : ''}
         </p>
+        {retryErr ? <p className="nbanner__err" role="alert">Retry failed: {retryErr}</p> : null}
       </div>
       {down ? (
-        <Button size="sm" variant="secondary" icon={<RotateCw />} onClick={() => { void api.retryNode(id).catch(() => undefined); }}>
+        <Button
+          size="sm"
+          variant="secondary"
+          icon={<RotateCw />}
+          onClick={() => {
+            setRetryErr(null);
+            void api.retryNode(id).catch((err: unknown) => {
+              setRetryErr(err instanceof Error ? err.message : 'Request failed');
+            });
+          }}
+        >
           Retry
         </Button>
       ) : null}
