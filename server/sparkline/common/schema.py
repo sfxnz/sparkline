@@ -13,7 +13,15 @@ from __future__ import annotations
 import re
 from typing import Annotated, Any, Literal, Self, get_args
 
-from pydantic import BaseModel, Field, StringConstraints, computed_field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    computed_field,
+    field_validator,
+    model_validator,
+)
 
 SCHEMA_VERSION = 1
 
@@ -380,6 +388,8 @@ class OnboardingPatch(BaseModel):
 
 
 class ConsoleSettings(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     energy_rate_per_kwh: float = 0.28
     currency: str = "£"
     stale_after_s: float = 5.0  # no sample for this long -> stale
@@ -400,6 +410,8 @@ Severity = Literal["info", "warning", "critical"]
 
 
 class AlertRule(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     id: str
     name: str
     enabled: bool = True
@@ -564,6 +576,8 @@ class BenchRun(BaseModel):
 class BenchCreate(BaseModel):
     """Browser -> console: POST /api/v1/bench/runs."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     bench_id: str
     nodes: list[str]
     params: dict[str, Any] = Field(default_factory=dict)
@@ -573,6 +587,8 @@ class BenchCreate(BaseModel):
 
 class BenchStartRequest(BaseModel):
     """Console -> agent: POST /api/v1/bench/runs. Multi-node benches get one request per node with a role."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     run_id: str
     bench_id: str

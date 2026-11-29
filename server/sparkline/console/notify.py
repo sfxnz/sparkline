@@ -18,6 +18,7 @@ import re
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from enum import Enum
 from typing import Any, Literal, NamedTuple, Self
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
@@ -149,7 +150,8 @@ def _discord(msg: Message, now: float) -> dict[str, object]:
         )
         for n in msg.notices
     )
-    title, body = compose_text(replace(msg, notices=plain), now, 1800)
+    escaped_test = _discord_escape(msg.test_text) if msg.test_text is not None else None
+    title, body = compose_text(replace(msg, notices=plain, test_text=escaped_test), now, 1800)
     return {
         "content": f"**{_drop_dangling_escape(title[:150])}**\n{_drop_dangling_escape(body)}",
         "username": "Sparkline",
@@ -306,14 +308,18 @@ def problem_for(name: str, host: str, failure: NotifyFailure, status: int | None
 
 
 class Clock:
-    """Wall time and waiting. One object, so a test can step both."""
+    """Wall time, monotonic time, and waiting. One object, so a test can step them together."""
 
     def now(self) -> float:
         return time.time()
 
+    def monotonic(self) -> float:
+        """Monotonic time for retry/pacing holds; subclasses overriding only ``now()`` stay coherent."""
+        return time.monotonic() if type(self).now is Clock.now else self.now()
+
     async def wait(self, wake: asyncio.Event, until: float | None) -> None:
-        """Returns when ``wake`` is set or the time reaches ``until``."""
-        timeout = None if until is None else max(0.0, until - self.now())
+        """Returns when ``wake`` is set or monotonic time reaches ``until``."""
+        timeout = None if until is None else max(0.0, until - self.monotonic())
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(wake.wait(), timeout)
 
@@ -326,8 +332,19 @@ AlertKey = tuple[str | None, str | None, str | None]
 HoldReason = Literal["interval", "backoff", "rate_limited"]
 
 
+class WorkerState(Enum):
+    """Explicit lifecycle state for one notification channel worker."""
+
+    IDLE = "idle"
+    WAITING = "waiting"
+    SENDING = "sending"
+    DRAINING = "draining"
+    STOPPED = "stopped"
+
+
 class Hold(NamedTuple):
-    """Why a worker may not send yet, and until when. A test skips a backoff. Nothing skips a rate limit."""
+    """Why a worker may not send yet, and until when (monotonic clock). A test skips a backoff. Nothing skips
+    a rate limit."""
 
     reason: HoldReason
     until: float
@@ -339,6 +356,7 @@ class _Worker:
         self.host = host
         self.egress = egress
         self.clock = clock
+        self.state = WorkerState.IDLE
         self.mailbox: list[Notice] = []
         self.more = 0
         self.tests: list[asyncio.Future[NotifyDelivery]] = []
@@ -365,29 +383,37 @@ class _Worker:
         return bool(self.tests) and (not self.mailbox or (held is not None and held.reason != "interval"))
 
     async def run(self) -> None:
-        while True:
-            self.wake.clear()
-            now = self.clock.now()
-            held = self.hold if self.hold and now < self.hold.until else None
-            if self._test_goes_first(held):
-                if held and held[0] == "rate_limited":
-                    self._answer_tests(self._delivery(True, 0, "rate_limited", 429))
-                elif held and held[0] == "interval":
+        try:
+            while True:
+                self.wake.clear()
+                mono = self.clock.monotonic()
+                held = self.hold if self.hold and mono < self.hold.until else None
+                if self._test_goes_first(held):
+                    if held and held[0] == "rate_limited":
+                        self._answer_tests(self._delivery(True, 0, "rate_limited", 429))
+                    elif held and held[0] == "interval":
+                        self.state = WorkerState.WAITING
+                        await self.clock.wait(self.wake, held[1])
+                    else:
+                        self.state = WorkerState.SENDING
+                        await self._send_test()
+                elif not self.mailbox:
+                    if self.closing:
+                        return
+                    self.state = WorkerState.IDLE
+                    await self.clock.wait(self.wake, None)
+                elif held and not (self.closing and held[0] == "backoff"):
+                    if self.closing and held[0] == "rate_limited":
+                        return
+                    self.state = WorkerState.WAITING
                     await self.clock.wait(self.wake, held[1])
                 else:
-                    await self._send_test()
-            elif not self.mailbox:
-                if self.closing:
-                    return
-                await self.clock.wait(self.wake, None)
-            elif held and not (self.closing and held[0] == "backoff"):
-                if self.closing and held[0] == "rate_limited":
-                    return
-                await self.clock.wait(self.wake, held[1])
-            else:
-                await self._send_batch()
-                if self.closing:
-                    return
+                    self.state = WorkerState.DRAINING if self.closing else WorkerState.SENDING
+                    await self._send_batch()
+                    if self.closing:
+                        return
+        finally:
+            self.state = WorkerState.STOPPED
 
     async def _send_batch(self) -> None:
         # The notices stay in the mailbox while they are in flight, so they still count as pending and a
@@ -459,21 +485,22 @@ class _Worker:
         return self.last
 
     def _settle(self, delivery: NotifyDelivery, retry_after: float | None, *, test: bool) -> None:
-        now = delivery.ts
+        mono = self.clock.monotonic()
         then = FAILURES[delivery.failure].then if delivery.failure else None
         if then == "wait":
-            self.hold = Hold("rate_limited", now + (retry_after or RATE_LIMIT_DEFAULT_S))
+            self.hold = Hold("rate_limited", mono + (retry_after or RATE_LIMIT_DEFAULT_S))
         elif then == "retry" and not test:
             step = BACKOFF_S[min(self.failures, len(BACKOFF_S) - 1)]
             self.failures += 1
-            self.hold = Hold("backoff", now + step * random.uniform(1 - BACKOFF_JITTER, 1 + BACKOFF_JITTER))
-        elif then is None or self.hold is None or self.hold.until < now + MIN_INTERVAL_S:
+            self.hold = Hold("backoff", mono + step * random.uniform(1 - BACKOFF_JITTER, 1 + BACKOFF_JITTER))
+        elif then is None or self.hold is None or self.hold.until < mono + MIN_INTERVAL_S:
             if then is None:
                 self.failures = 0
-            self.hold = Hold("interval", now + MIN_INTERVAL_S)
+            self.hold = Hold("interval", mono + MIN_INTERVAL_S)
 
     def status(self) -> NotifyChannelStatus:
         hold = self.hold if self.pending and self.hold and self.hold.reason != "interval" else None
+        remaining = hold.until - self.clock.monotonic() if hold is not None else 0.0
         return NotifyChannelStatus(
             name=self.cfg.name,
             kind=self.cfg.kind,
@@ -481,7 +508,7 @@ class _Worker:
             min_severity=self.cfg.min_severity,
             send_resolved=self.cfg.send_resolved,
             pending=self.pending,
-            retry_at=hold.until if hold and hold.until > self.clock.now() else None,
+            retry_at=self.clock.now() + remaining if remaining > 0 else None,
             last=self.last,
         )
 

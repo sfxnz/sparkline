@@ -273,12 +273,13 @@ write_file() {
 
 # Copy a unit file, pointing it at --prefix.
 install_unit() {
-	local src=$1 dst=$2
+	local src=$1 dst=$2 escaped_prefix
 	if [[ $DRY_RUN == 1 ]]; then
 		info "+ install $src -> $dst (mode 0644$([[ $PREFIX != /opt/sparkline ]] && echo ", /opt/sparkline -> $PREFIX"))"
 		return
 	fi
-	sed "s#/opt/sparkline#$PREFIX#g" "$src" >"$dst.tmp"
+	escaped_prefix=$(printf '%s' "$PREFIX" | sed -e 's/[\\&#]/\\&/g')
+	sed "s#/opt/sparkline#$escaped_prefix#g" "$src" >"$dst.tmp"
 	chmod 0644 "$dst.tmp"
 	mv -f "$dst.tmp" "$dst"
 }
@@ -441,6 +442,7 @@ install_code() {
 	if [[ $DRY_RUN == 0 ]]; then
 		"$new_venv/bin/sparkline" --version >/dev/null || die "staged sparkline --version check failed"
 		"$new_venv/bin/sparkline-agent" --version >/dev/null || die "staged sparkline-agent --version check failed"
+		"$new_venv/bin/sparkline-capture" --version >/dev/null || die "staged sparkline-capture --version check failed"
 	fi
 	if [[ $SYSTEM == 1 ]]; then
 		run chown -R root:root "$root"

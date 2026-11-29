@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gzip
 import hmac
 import json
 import logging
+import math
 import mimetypes
+import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -62,8 +65,9 @@ from .fit import (
     node_fit,
     parse_repo_id,
 )
+from .http_client import AgentHttpClient, AgentHttpError, node_unreachable_problem
 from .hub import Hub
-from .nodes import AgentClient, AuthRejected, NodeSource, classify
+from .nodes import AgentClient, NodeSource
 from .notify import Notifier, NotifierStopped
 from .onboarding import OnboardingStore
 from .prometheus import render
@@ -76,7 +80,9 @@ from .store import SESSION_TTL_S, Store
 
 log = logging.getLogger("sparkline.console.app")
 COOKIE = "sparkline_session"
-LOGIN_LIMIT = 10  # attempts per minute per client IP
+LOGIN_LIMIT = 10  # failed attempts per minute per client IP
+LOGIN_WINDOW_S = 60.0
+MAX_LOGIN_IPS = 4096
 
 NOT_BUILT = """<!doctype html><meta charset="utf-8"><title>Sparkline</title>
 <body style="font-family:system-ui,sans-serif;max-width:40rem;margin:4rem auto;padding:0 1rem">
@@ -98,6 +104,9 @@ def problem_response(status: int, problem: Problem) -> JSONResponse:
 
 
 def validate_settings(s: ConsoleSettings) -> None:
+    for name in ("energy_rate_per_kwh", "stale_after_s", "offline_after_s", "regression_pct"):
+        if not math.isfinite(getattr(s, name)):
+            raise ValueError(f"{name} must be a finite number")
     if s.energy_rate_per_kwh < 0:
         raise ValueError("energy_rate_per_kwh must be >= 0")
     if not 1 <= len(s.currency) <= 8:
@@ -230,12 +239,14 @@ def create_app(
         serve = ServeManager(cluster, ServeStore(store.db), agents, github, bench)
     token = cfg.token.encode()
     metrics_token = cfg.metrics_token.encode()
-    login_attempts: dict[str, deque[float]] = {}
-    http: dict[str, httpx.AsyncClient] = {}
+    login_attempts: OrderedDict[str, deque[float]] = OrderedDict()
+    agent_http = AgentHttpClient(cfg.agent_token)
+    hf_http: dict[str, httpx.AsyncClient] = {}
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        http["c"] = httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=5.0))
+        await agent_http.open()
+        hf_http["c"] = httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=5.0), trust_env=False)
         notifier.start()
         await cluster.start()
         await bench.start()
@@ -249,7 +260,8 @@ def create_app(
             await bench.stop()
             await cluster.stop()
             await notifier.stop()
-            await http["c"].aclose()
+            await hf_http["c"].aclose()
+            await agent_http.close()
             store.close()
 
     app = FastAPI(
@@ -267,6 +279,7 @@ def create_app(
     app.state.store = store
     app.state.bench = bench
     app.state.serve = serve
+    app.state.agent_http = agent_http
 
     # -- errors as {"problem": {...}} ----------------------------------------------------------------
     @app.exception_handler(ProblemError)
@@ -275,7 +288,8 @@ def create_app(
 
     @app.exception_handler(BenchError)
     @app.exception_handler(ServeError)
-    async def _refused(_req: Request, exc: BenchError | ServeError) -> JSONResponse:
+    @app.exception_handler(AgentHttpError)
+    async def _refused(_req: Request, exc: BenchError | ServeError | AgentHttpError) -> JSONResponse:
         return problem_response(exc.status, exc.problem)
 
     @app.exception_handler(RequestValidationError)
@@ -293,13 +307,50 @@ def create_app(
         return problem_response(exc.status_code, Problem(message=str(exc.detail), cause="", fix=""))
 
     # -- auth ---------------------------------------------------------------------------------------
+    def _prune_attempts(now: float) -> None:
+        cutoff = now - LOGIN_WINDOW_S
+        # Evict oldest expired buckets from the LRU front so memory stays bounded under IP churn.
+        while login_attempts:
+            oldest_ip, q = next(iter(login_attempts.items()))
+            while q and q[0] < cutoff:
+                q.popleft()
+            if not q or len(login_attempts) > MAX_LOGIN_IPS:
+                login_attempts.pop(oldest_ip)
+            else:
+                break
+
     def attempts(conn: HTTPConnection) -> deque[float]:
-        """Sign-in attempts and failed bearer tokens from this client IP in the last minute."""
-        now = time.time()
-        q = login_attempts.setdefault(conn.client.host if conn.client else "?", deque())
-        while q and q[0] < now - 60:
-            q.popleft()
-        return q
+        """Failed sign-in attempts and failed bearer tokens from this client IP in the last minute."""
+        now = time.monotonic()
+        cutoff = now - LOGIN_WINDOW_S
+        ip = conn.client.host if conn.client else "?"
+        q = login_attempts.get(ip)
+        if q is not None:
+            while q and q[0] < cutoff:
+                q.popleft()
+            if not q:
+                login_attempts.pop(ip, None)
+                q = None
+            else:
+                login_attempts.move_to_end(ip)
+        return q if q is not None else deque()
+
+    def record_failed_attempt(conn: HTTPConnection) -> None:
+        now = time.monotonic()
+        _prune_attempts(now)
+        ip = conn.client.host if conn.client else "?"
+        q = login_attempts.get(ip)
+        if q is None:
+            q = deque()
+            login_attempts[ip] = q
+        else:
+            cutoff = now - LOGIN_WINDOW_S
+            while q and q[0] < cutoff:
+                q.popleft()
+            login_attempts.move_to_end(ip)
+        q.append(now)
+        while len(login_attempts) > MAX_LOGIN_IPS:
+            login_attempts.popitem(last=False)
 
     def too_many() -> ProblemError:
         return ProblemError(
@@ -315,12 +366,11 @@ def create_app(
             return 200, None
         h = conn.headers.get("authorization", "")
         if h[:7].lower() == "bearer ":
-            q = attempts(conn)
-            if len(q) >= LOGIN_LIMIT:
+            if len(attempts(conn)) >= LOGIN_LIMIT:
                 return 429, None
             if hmac.compare_digest(h[7:].strip().encode(), token):
                 return 200, None
-            q.append(time.time())
+            record_failed_attempt(conn)
         sid = conn.cookies.get(COOKIE)
         if sid and store.session_valid(sid):
             return 200, sid
@@ -368,13 +418,12 @@ def create_app(
     @app.post("/api/v1/auth/login")
     async def login(body: LoginBody, request: Request, response: Response) -> dict:
         check_origin(request)
-        q = attempts(request)
-        if len(q) >= LOGIN_LIMIT:
+        if len(attempts(request)) >= LOGIN_LIMIT:
             raise too_many()
-        q.append(time.time())
         if not auth_enabled:
             return {"ok": True, "auth_required": False}
         if not hmac.compare_digest(body.token.encode(), token):
+            record_failed_attempt(request)
             raise ProblemError(
                 401,
                 "Wrong token",
@@ -430,17 +479,8 @@ def create_app(
         return src
 
     def require_reachable(src: NodeSource) -> None:
-        if src.state.status in ("offline", "error"):
-            raise ProblemError(
-                503,
-                "",
-                problem=src.state.error
-                or Problem(
-                    message=f"{src.node_id} is {src.state.status}",
-                    cause="The agent is not connected",
-                    fix="Wait for the console to reconnect, or press Retry",
-                ),
-            )
+        if (problem := node_unreachable_problem(src)) is not None:
+            raise ProblemError(503, "", problem=problem)
 
     @app.get("/api/v1/cluster", dependencies=Auth)
     async def get_cluster() -> ClusterState:
@@ -475,18 +515,7 @@ def create_app(
             h = await asyncio.to_thread(demo_history, model, key_list or None, from_, to, points)
             return Response(h.model_dump_json(), media_type="application/json")
         params: dict[str, str | float] = {"keys": keys, "from": from_, "to": to, "points": points}
-        try:
-            r = await http["c"].get(
-                f"{src.url.rstrip('/')}/api/v1/history",
-                params=params,
-                headers={"Authorization": f"Bearer {cfg.agent_token}"},
-            )
-        except Exception as e:  # noqa: BLE001
-            raise ProblemError(503, "", problem=classify(e, src.node_id, src.url)[1]) from None
-        if r.status_code in (401, 403):
-            raise ProblemError(
-                502, "", problem=classify(AuthRejected(r.status_code), src.node_id, src.url)[1]
-            )
+        r = await agent_http.request(src, "GET", "/api/v1/history", params=params)
         if r.status_code != 200:
             raise ProblemError(
                 502,
@@ -512,16 +541,7 @@ def create_app(
         require_reachable(src)
         if demo:
             return {"ok": True, "demo": True}
-        try:
-            r = await http["c"].request(
-                "DELETE",
-                f"{src.url.rstrip('/')}/api/v1/history",
-                json=body.model_dump(),
-                headers={"Authorization": f"Bearer {cfg.agent_token}"},
-            )
-        except Exception as e:  # noqa: BLE001
-            _, p = classify(e, src.node_id, src.url)
-            raise ProblemError(503, "", problem=p) from None
+        r = await agent_http.request(src, "DELETE", "/api/v1/history", json=body.model_dump())
         if r.status_code != 200:
             raise ProblemError(
                 502,
@@ -537,9 +557,10 @@ def create_app(
     ) -> HistoryResponse:
         src = source(node)
         want = [k for k in keys.split(",") if k]
-        rows = src.ring.rows(time.time() - seconds, keys=want or None)
+        cutoff = time.time() - seconds
 
         def build() -> HistoryResponse:
+            rows = src.ring.since(cutoff, keys=want or None)
             names = want or sorted({k for _, f in rows for k in f})
             return HistoryResponse(
                 node_id=node,
@@ -559,7 +580,7 @@ def create_app(
     async def put_rules(rules: list[AlertRule]) -> list[AlertRule]:
         try:
             validate_rules(rules)
-        except ValueError as e:
+        except (ValueError, OverflowError) as e:
             raise ProblemError(422, "Invalid alert rules", str(e), "Fix the rule and save again") from None
         cluster.update_rules(rules)
         return rules
@@ -594,7 +615,7 @@ def create_app(
     async def put_settings(s: ConsoleSettings) -> ConsoleSettings:
         try:
             validate_settings(s)
-        except ValueError as e:
+        except (ValueError, OverflowError) as e:
             raise ProblemError(422, "Invalid settings", str(e), "Correct the value and save again") from None
         cluster.update_settings(s)
         return s
@@ -654,10 +675,9 @@ def create_app(
                 tg.start_soon(until_done, lambda: _drain(ws))
         finally:
             hub.remove(client)
-            if client.overflowed:
-                await ws.close(code=1013)
-            elif client.kicked:
-                await ws.close(code=1008)
+            if client.close_code is not None:
+                with contextlib.suppress(Exception):
+                    await ws.close(code=client.close_code)
 
     # -- will it fit ----------------------------------------------------------------------------------
     @app.get("/api/v1/fit/lookup", dependencies=Auth, response_model=ModelFacts)
@@ -678,7 +698,7 @@ def create_app(
                 "Hugging Face",
                 "Type an id of that form, or enter the size and the shape by hand",
             )
-        facts = await fetch_facts(http["c"], repo_id)
+        facts = await fetch_facts(hf_http["c"], repo_id)
         if isinstance(facts, LookupFailure):
             return JSONResponse(facts.model_dump(), status_code=502)
         return facts
@@ -690,7 +710,7 @@ def create_app(
         return FitResponse(estimate=est, nodes=fits)
 
     app.include_router(bench_router(bench, Auth))
-    recs: RecBackend = DemoRecs(cluster) if demo else AgentRecs(cluster, cfg.agent_token, lambda: http["c"])
+    recs: RecBackend = DemoRecs(cluster) if demo else AgentRecs(cluster, agent_http)
     app.include_router(recommend_router(cluster, recs, Auth))
     app.include_router(serve_router(serve, Auth))
 
@@ -704,45 +724,62 @@ def create_app(
     async def static(path: str, request: Request) -> Response:
         if path == "api" or path.startswith("api/"):
             raise ProblemError(404, "Not found", f"No API endpoint /{path}", "")
-        dist = cfg.web_dist.resolve()
-        index = dist / "index.html"
-        if not index.is_file():
-            return HTMLResponse(NOT_BUILT, headers={"Cache-Control": "no-cache"})
-        if path:
-            f = (dist / path).resolve()
-            if f.is_relative_to(dist) and f.is_file():
-                hashed = f.relative_to(dist).parts[0] == "assets"
-                cache = "public, max-age=31536000, immutable" if hashed else "no-cache"
-                return _static_file(f, request, cache)
-            if path.startswith("assets/"):
-                raise ProblemError(404, "Not found", f"/{path} is not part of this build", "Reload the page")
-        return _static_file(index, request, "no-cache")
+        accept_gzip = "gzip" in request.headers.get("accept-encoding", "")
+        return await asyncio.to_thread(_resolve_static, cfg.web_dist, path, accept_gzip)
 
     return app
 
 
 _COMPRESSIBLE = {".js", ".css", ".html", ".svg", ".json", ".map", ".txt", ".webmanifest"}
-_gz_cache: dict[Path, tuple[float, bytes]] = {}
+MAX_GZ_CACHE = 128
+_gz_cache: OrderedDict[Path, tuple[float, bytes]] = OrderedDict()
+_gz_lock = threading.Lock()
 
 
-def _static_file(f: Path, request: Request, cache_control: str) -> Response:
-    """A web-app file, gzip-compressed (once per build file, kept in memory) for clients that accept it:
+def _resolve_static(web_dist: Path, path: str, accept_gzip: bool) -> Response:
+    dist = web_dist.resolve()
+    index = dist / "index.html"
+    if not index.is_file():
+        return HTMLResponse(NOT_BUILT, headers={"Cache-Control": "no-cache"})
+    if path:
+        f = (dist / path).resolve()
+        if f.is_relative_to(dist) and f.is_file():
+            hashed = f.relative_to(dist).parts[0] == "assets"
+            cache = "public, max-age=31536000, immutable" if hashed else "no-cache"
+            return _static_file(f, accept_gzip, cache)
+        if path.startswith("assets/"):
+            raise ProblemError(404, "Not found", f"/{path} is not part of this build", "Reload the page")
+    return _static_file(index, accept_gzip, "no-cache")
+
+
+def _static_file(f: Path, accept_gzip: bool, cache_control: str) -> Response:
+    """A web-app file, gzip-compressed (once per build file, bounded LRU cache) for clients that accept it:
     the initial JS is ~3x smaller on the wire. Other files and clients get the plain file."""
     headers = {"Cache-Control": cache_control}
     if f.suffix not in _COMPRESSIBLE:
         return FileResponse(f, headers=headers)
     headers["Vary"] = "Accept-Encoding"
-    if "gzip" not in request.headers.get("accept-encoding", ""):
+    if not accept_gzip:
         return FileResponse(f, headers=headers)
     mtime = f.stat().st_mtime
-    hit = _gz_cache.get(f)
-    if hit is None or hit[0] != mtime:
-        hit = (mtime, gzip.compress(f.read_bytes(), compresslevel=6, mtime=0))
-        _gz_cache[f] = hit
+    with _gz_lock:
+        hit = _gz_cache.get(f)
+        if hit is not None and hit[0] == mtime:
+            _gz_cache.move_to_end(f)
+            compressed = hit[1]
+        else:
+            compressed = None
+    if compressed is None:
+        compressed = gzip.compress(f.read_bytes(), compresslevel=6, mtime=0)
+        with _gz_lock:
+            _gz_cache[f] = (mtime, compressed)
+            _gz_cache.move_to_end(f)
+            while len(_gz_cache) > MAX_GZ_CACHE:
+                _gz_cache.popitem(last=False)
     media = mimetypes.guess_type(f.name)[0] or "application/octet-stream"
     if media.startswith("text/") or media == "application/javascript":
         media += "; charset=utf-8"
-    return Response(hit[1], media_type=media, headers={**headers, "Content-Encoding": "gzip"})
+    return Response(compressed, media_type=media, headers={**headers, "Content-Encoding": "gzip"})
 
 
 async def _drain(ws: WebSocket) -> None:

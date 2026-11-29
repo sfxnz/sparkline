@@ -15,7 +15,8 @@ import random
 import socket
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from enum import Enum
 from typing import Protocol
 from urllib.parse import urlsplit
 
@@ -217,20 +218,35 @@ def classify(exc: BaseException, node: str, url: str, new: bool = False) -> tupl
     )
 
 
+class ConnPhase(Enum):
+    """Explicit connection lifecycle phase for a ``NodeSource``."""
+
+    CONNECTING = "connecting"
+    AWAITING_SAMPLE = "awaiting_sample"
+    ONLINE = "online"
+    STALE = "stale"
+    BACKOFF = "backoff"
+
+
 class NodeSource:
     def __init__(self, node_id: str, url: str, listener: Listener):
         self.node_id = node_id
         self.url = url
         self.listener = listener
+        self.conn_phase = ConnPhase.CONNECTING
         self.state = NodeState(node_id=node_id, url=url, status="connecting", since=time.time())
         self.ring = SampleRing(RING_S, int(RING_S * 4))  # bounded even at 250 ms intervals
         self._latest: Sample | None = None
+        self._latest_flat: Mapping[str, float] | None = None
         self._procs: tuple[int, list[ProcSample]] | None = None
         self._attempt = 0
-        self._next_try = 0.0
-        # when the agent refused this console's token, oldest first
+        self._next_try_mono = 0.0
+        # Monotonic timestamps when the agent refused this console's token, oldest first
         self._turned_away: deque[float] = deque(maxlen=WRONG_TOKEN_TRIES)
-        self.connected_at: float | None = None  # when the current session connected; None between sessions
+        self.connected_at: float | None = None  # wall-clock connect time (wire/cache identity); None offline
+        self.connected_mono: float | None = None  # monotonic connect time for NTP-safe watchdog ages
+        self.last_sample_mono: float | None = None  # monotonic receipt time of newest sample
+        self._retry_requested = False
         self._skew_warned = False
         self._wake = asyncio.Event()
         self._session_task: asyncio.Task | None = None
@@ -246,25 +262,35 @@ class NodeSource:
     def got_hello(self, info: NodeInfo) -> None:
         info = info.model_copy(update={"node_id": self.node_id})
         self.connected_at = time.time()
+        self.connected_mono = time.monotonic()
+        self.conn_phase = ConnPhase.AWAITING_SAMPLE
         self.state = self.state.model_copy(update={"info": info, "next_retry_ts": None})  # connected
         self.listener.on_hello(self)
 
     def got_sample(self, s: Sample) -> None:
         if s.node_id != self.node_id:
             s = s.model_copy(update={"node_id": self.node_id})
-        arrival = self.ring.add(s.ts, flatten(s))
+        flat = flatten(s)
+        arrival = self.ring.append_flat(s.ts, flat)
         self._latest = s
+        self._latest_flat = flat
         if s.procs is not None:
             self._procs = (arrival, s.procs)
         self._attempt = 0
         now = time.time()
+        self.last_sample_mono = time.monotonic()
         self.state.last_sample_ts = now  # console clock: the watchdog must not depend on the agent's clock
         if abs(s.ts - now) > SKEW_WARN_S and not self._skew_warned:
             self._skew_warned = True
             log.warning("%s: agent clock is %+.0f s off the console's; check NTP", self.node_id, s.ts - now)
+        self.conn_phase = ConnPhase.ONLINE
         if self.state.status != "online":
             self.set_status("online", None, None)
         self.listener.on_sample(self, s)
+
+    def latest_flat(self) -> Mapping[str, float] | None:
+        """The flattened dict of the newest sample, avoiding redundant ``flatten()`` calls."""
+        return self._latest_flat
 
     def latest_sample(self) -> Sample | None:
         """The newest sample, carrying the last process list while the sample that brought it is still in
@@ -286,6 +312,12 @@ class NodeSource:
     def set_status(self, status: NodeStatus, problem: Problem | None, next_retry_ts: float | None) -> None:
         old = self.state
         changed_status = status != old.status
+        if status == "online":
+            self.conn_phase = ConnPhase.ONLINE
+        elif status == "stale":
+            self.conn_phase = ConnPhase.STALE
+        elif status in ("offline", "error"):
+            self.conn_phase = ConnPhase.BACKOFF
         if not changed_status and problem == old.error and next_retry_ts == old.next_retry_ts:
             return
         self.state = old.model_copy(
@@ -304,12 +336,13 @@ class NodeSource:
 
     def force_reconnect(self, status: NodeStatus, problem: Problem) -> None:
         """Watchdog/retry: drop the current session (if any) and reconnect with backoff."""
+        self._retry_requested = False
         self.set_status(status, problem, None)
         if self._session_task and not self._session_task.done():
             self._session_task.cancel()
 
-    def _room_at(self) -> float:
-        """The earliest time a try is not the wrong token that fills the agent's limit."""
+    def _room_at_mono(self) -> float:
+        """The earliest monotonic time a try is not the wrong token that fills the agent's limit."""
         q = self._turned_away
         return q[0] + WRONG_TOKEN_WINDOW_S if len(q) == q.maxlen else 0.0
 
@@ -320,12 +353,16 @@ class NodeSource:
         if self.state.status == "online" or task is None:
             return
         if not task.done():
-            if self.connected_at is not None:  # a stream that is open and silent: start over
+            if self.connected_at is not None:  # a stream that is open and silent: start over immediately
+                self._retry_requested = True
+                self.set_status(self.state.status, self.state.error, None)
                 task.cancel()
             return
-        now = time.time()
-        self._next_try = max(now, self._room_at())
-        self.set_status(self.state.status, self.state.error, self._next_try if self._next_try > now else None)
+        mono = time.monotonic()
+        self._next_try_mono = max(mono, self._room_at_mono())
+        delay = max(0.0, self._next_try_mono - mono)
+        next_wall = time.time() + delay if delay > 0 else None
+        self.set_status(self.state.status, self.state.error, next_wall)
         self._wake.set()
 
     def backoff_delay(self, status: NodeStatus, token_refused: bool = False) -> float:
@@ -341,6 +378,8 @@ class NodeSource:
 
     async def run(self) -> None:
         while True:
+            self.conn_phase = ConnPhase.CONNECTING
+            self._retry_requested = False
             self._session_task = asyncio.create_task(self.session())
             failure: BaseException | None = None
             try:
@@ -350,22 +389,44 @@ class NodeSource:
                 me = asyncio.current_task()
                 if me is not None and me.cancelling():
                     self._session_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await self._session_task
                     raise
                 # cancelled by force_reconnect/retry_now: status already set
             except Exception as e:  # noqa: BLE001 - a node must never crash the console
                 failure = e
             self.connected_at = None
+            self.connected_mono = None
+            if self._retry_requested and failure is None:
+                # Open-and-silent stream cancelled by retry_now(): reconnect immediately (respecting token
+                # window) without sleeping full backoff or bumping _attempt.
+                self._retry_requested = False
+                mono = time.monotonic()
+                room_delay = max(0.0, self._room_at_mono() - mono)
+                if room_delay <= 0:
+                    continue
+                self._next_try_mono = mono + room_delay
+                self._wake.clear()
+                self.set_status(self.state.status, self.state.error, time.time() + room_delay)
+                while (wait := self._next_try_mono - time.monotonic()) > 0:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(self._wake.wait(), wait)
+                    self._wake.clear()
+                continue
+            self.conn_phase = ConnPhase.BACKOFF
             status, problem = self.state.status, self.state.error
             token_refused = failure is not None and http_status(failure) in (401, 403)
+            mono = time.monotonic()
             if failure is not None:
                 status, problem = classify(failure, self.node_id, self.url, self.state.first_seen is None)
                 log.debug("%s: session failed: %r", self.node_id, failure)
                 if token_refused:
-                    self._turned_away.append(time.time())
-            self._next_try = max(time.time() + self.backoff_delay(status, token_refused), self._room_at())
+                    self._turned_away.append(mono)
+            delay = max(self.backoff_delay(status, token_refused), max(0.0, self._room_at_mono() - mono))
+            self._next_try_mono = mono + delay
             self._wake.clear()
-            self.set_status(status, problem, self._next_try)
-            while (wait := self._next_try - time.time()) > 0:
+            self.set_status(status, problem, time.time() + delay)
+            while (wait := self._next_try_mono - time.monotonic()) > 0:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._wake.wait(), wait)
                 self._wake.clear()
@@ -406,6 +467,7 @@ class AgentClient(NodeSource):
                 raise HandshakeTimeout() from None
             raise
         self.connected_at = time.time()
+        self.connected_mono = time.monotonic()
         async with ws:
             async for raw in ws:
                 msg = json.loads(raw)

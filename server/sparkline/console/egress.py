@@ -30,7 +30,7 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import SecretStr
 
-from ..common.netutil import is_private
+from ..common.netutil import is_cloud_metadata, is_private
 from ..common.schema import NotifyFailure
 from ..common.version import PACKAGE_VERSION
 
@@ -41,9 +41,11 @@ Resolver = Callable[[str, int], Awaitable[list[str]]]
 TOTAL_TIMEOUT_S = 10.0
 CONNECT_TIMEOUT_S = 5.0
 MAX_ADDRESSES = 3  # AAAA records with no IPv6 route are common, so a failed connect tries the next address
+MAX_DNS_THREADS = 16  # cap concurrent daemon DNS lookup threads so hung resolvers cannot exhaust threads
 RETRY_AFTER_MIN_S = 1.0
 RETRY_AFTER_MAX_S = 900.0
 USER_AGENT = f"sparkline/{PACKAGE_VERSION}"
+_dns_slots = threading.Semaphore(MAX_DNS_THREADS)
 
 # At DEBUG httpcore logs every response header, and a redirect's Location can repeat the channel url. So
 # while a send is in flight, nothing httpcore reads from the service is logged. Its connection lines (the
@@ -72,8 +74,9 @@ def _literal(host: str) -> Address | None:
 
 def address_allowed(scheme: Scheme, ip: Address) -> bool:
     """http:// reaches private addresses only. https:// reaches any unicast address: verifying the
-    certificate against the configured name is what makes a public or rebound address safe there."""
-    if ip.is_unspecified or ip.is_multicast:
+    certificate against the configured name is what makes a public or rebound address safe there.
+    Cloud metadata endpoints are refused for both schemes."""
+    if ip.is_unspecified or ip.is_multicast or is_cloud_metadata(ip):
         return False
     return scheme == "https" or is_private(str(ip))
 
@@ -179,8 +182,11 @@ def _is_tls(exc: BaseException | None) -> bool:
 
 
 async def _getaddrinfo(host: str, port: int) -> list[str]:
-    # In a daemon thread, not loop.getaddrinfo: that runs in the default executor, which asyncio.run joins
-    # at exit, so a resolver that hangs would hold the process long after Notifier.stop gave up.
+    # In a bounded pool of daemon threads, not loop.getaddrinfo: that runs in the default executor, which
+    # asyncio.run joins at exit, so a resolver that hangs would hold the process long after Notifier.stop gave
+    # up. Bounding active threads with _dns_slots prevents unbounded thread growth when DNS hangs.
+    while not _dns_slots.acquire(blocking=False):
+        await asyncio.sleep(0.05)
     loop = asyncio.get_running_loop()
     answer: asyncio.Future[list[str]] = loop.create_future()
 
@@ -200,10 +206,16 @@ async def _getaddrinfo(host: str, port: int) -> list[str]:
             ips = list(dict.fromkeys(str(info[4][0]) for info in infos))
         except Exception as e:  # noqa: BLE001
             error = e
+        finally:
+            _dns_slots.release()
         with contextlib.suppress(RuntimeError):  # the loop closed while the name was resolving
             loop.call_soon_threadsafe(hand_back, ips, error)
 
-    threading.Thread(target=resolve, name="sparkline-egress-dns", daemon=True).start()
+    try:
+        threading.Thread(target=resolve, name="sparkline-egress-dns", daemon=True).start()
+    except BaseException:
+        _dns_slots.release()
+        raise
     return await answer
 
 

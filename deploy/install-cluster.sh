@@ -107,7 +107,8 @@ say "Agent on $LOCAL_ID"
 say "Agent on $PEER_ID (copying the installer to ~/$REMOTE_DIR there)"
 ssh "$PEER" "mkdir -p ~/$REMOTE_DIR"
 rsync -a --delete --exclude .venv --exclude __pycache__ --exclude node_modules --exclude var --exclude web \
-	--exclude .git "$REPO/" "$PEER:$REMOTE_DIR/"
+	--exclude .git --exclude formal --exclude .claude --exclude .ruff_cache --exclude docs \
+	--exclude answer_rate_compare.out "$REPO/" "$PEER:$REMOTE_DIR/"
 # The token goes over ssh stdin into a private file, never onto a command line.
 ssh "$PEER" "umask 077; mkdir -p ~/$REMOTE_DIR/var && cat > ~/$REMOTE_DIR/var/.agent_token" <<<"$SPARKLINE_AGENT_TOKEN"
 remote_sudo="sudo --preserve-env=SPARKLINE_AGENT_TOKEN"
