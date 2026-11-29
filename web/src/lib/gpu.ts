@@ -1,7 +1,9 @@
 import { lostGpu, notReported, type NotReported } from './capabilities';
-import { formatDuration } from './format';
+import { andList, formatDuration, sentence } from './format';
 import { GPU_TOTALS, gpuKey, gpuTotals, gpuValue, isReadingTotal, type GpuField, type GpuReading, type NodeTotal, type ReadingTotal } from './metrics';
 import type { GpuInfo, GpuSample, NodeInfo, Sample } from './types';
+
+export { andList, sentence };
 
 /** The GPU with this `index`. A sample holds only the GPUs that reported this tick, so when one vendor's backend
  *  fails, position 0 is another vendor's card: never read a GPU by its position. */
@@ -194,17 +196,9 @@ export function notResponding(info: NodeInfo | null | undefined, s: Sample | nul
   return { kind: 'hardware', label: 'Not responding', detail: sentence(silentClause([index], silent?.message ?? null, silentFor)), silent: true };
 }
 
-/** "1", "1 and 2", "1, 2 and 3". */
-export function andList(items: readonly (string | number)[]): string {
-  const s = items.map(String);
-  return s.length <= 1 ? (s[0] ?? '') : `${s.slice(0, -1).join(', ')} and ${s[s.length - 1] ?? ''}`;
-}
-
 export function stillReport(indexes: readonly number[]): string {
   return indexes.length === 1 ? `GPU ${String(indexes[0])} still reports.` : `GPUs ${andList(indexes)} still report.`;
 }
-
-export const sentence = (s: string) => (/[.!?]$/.test(s) ? s : `${s}.`);
 
 export function gpuProcessesGap(info: NodeInfo | null | undefined, s: Sample | null, quiet: readonly number[], silentFor?: SilentFor): NotReported | null {
   const declared = notReported(info, 'procs') ?? gpuSetGap(info, 'proc_mem', 'any');

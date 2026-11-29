@@ -3,6 +3,7 @@ import { Button } from '../design/components/Button';
 import { InlineCode } from '../design/components/InlineCode';
 import { useNow } from '../design/useNow';
 import type { ConnState } from '../lib/ws';
+import { useConnection } from '../store/connection';
 import { retryConnection } from '../store/session';
 import './ConnectionProblem.css';
 
@@ -42,8 +43,11 @@ export function problemCopy(s: Pick<ConnState, 'status' | 'lastError'>): Copy {
 }
 
 /** Full-page state while the console has never been reached in this session. The shell chrome stays usable. */
-export function ConnectionProblem({ state }: { state: ConnState }) {
-  const now = useNow(250);
+export function ConnectionProblem({ state: stateProp }: { state?: ConnState }) {
+  const storeState = useConnection();
+  const state = stateProp ?? storeState;
+  const countingDown = state.status === 'reconnecting' && state.retryAt !== null;
+  const now = useNow(250, countingDown);
   const copy = problemCopy(state);
   const secs = state.retryAt === null ? null : Math.max(0, Math.ceil((state.retryAt - now) / 1000));
   const Icon = state.status === 'offline' ? WifiOff : Unplug;

@@ -23,7 +23,7 @@ import Overview from '../views/Overview';
 import { ChartPanelSkeleton } from '../views/placeholders';
 import { ConnectionIndicator } from './ConnectionIndicator';
 import { ConnectionProblem } from './ConnectionProblem';
-import { Alerts, Benchmarks, Fit, Recipes, Recommendations, Settings, pageTitle, paths } from './routes';
+import { Alerts, Benchmarks, Fit, Recipes, Recommendations, Settings, isNodeRouteActive, pageKey, pageTitle, parseNodeId, paths } from './routes';
 import './Shell.css';
 
 const RANGES: readonly Segment<TimeRange>[] = [
@@ -36,12 +36,12 @@ const RANGES: readonly Segment<TimeRange>[] = [
 
 export function Shell() {
   const [location] = useLocation();
-  const conn = useConnection();
+  // Narrow boolean selector: Shell does not re-render on retryAt/attempts ticks.
+  const showProblem = useConnection((s) => !s.everLive && (s.status === 'reconnecting' || s.status === 'offline'));
   // Below ~40rem (a phone, or 400% zoom on a laptop) the sidebar is icons only, whatever the preference, so the page
   // keeps a usable width. In rem, so it also applies when the user's font size is large.
   const narrow = useMediaQuery('(max-width: 40rem)');
   const collapsed = usePrefs((s) => s.sidebarCollapsed) || narrow;
-  const showProblem = !conn.everLive && (conn.status === 'reconnecting' || conn.status === 'offline');
   useFocusAfterNavigation(location);
 
   return (
@@ -52,11 +52,11 @@ export function Shell() {
         <Toolbar location={location} />
         <main id="main" className="shell__content" tabIndex={-1}>
           {showProblem ? (
-            <ConnectionProblem state={conn} />
+            <ConnectionProblem />
           ) : (
             <ErrorBoundary what={pageTitle(location)} resetKey={location}>
               <m.div
-                key={location.split('/').slice(0, 3).join('/')}
+                key={pageKey(location)}
                 className="shell__page"
                 initial={{ opacity: 0, y: 6 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -109,18 +109,18 @@ function useMediaQuery(query: string): boolean {
  * page instead of the document body. Links that keep focus (sidebar, in-page) are left alone.
  */
 function useFocusAfterNavigation(location: string) {
-  const first = useRef(true);
-  // A new page (same key as the page transition below; node tabs keep their place) starts at the top, not at the
-  // scroll position of the page it was opened from.
-  const page = location.split('/').slice(0, 3).join('/');
+  const page = pageKey(location);
+  const prevPage = useRef(page);
+  const prevLocation = useRef(location);
+  // StrictMode-safe: compares against the previous location/page rather than flipping a boolean on mount.
   useEffect(() => {
-    if (!first.current) window.scrollTo(0, 0);
+    if (prevPage.current === page) return;
+    prevPage.current = page;
+    window.scrollTo(0, 0);
   }, [page]);
   useEffect(() => {
-    if (first.current) {
-      first.current = false;
-      return;
-    }
+    if (prevLocation.current === location) return;
+    prevLocation.current = location;
     const raf = requestAnimationFrame(() => {
       const a = document.activeElement;
       if (a && a !== document.body && a.isConnected) return;
@@ -189,7 +189,7 @@ function Sidebar({ collapsed, canExpand, location }: { collapsed: boolean; canEx
             {order.length ? (
               <ul className="nav">
                 {order.map((id, i) => (
-                  <NodeNavItem key={id} id={id} index={i} active={location.startsWith(`/node/${encodeURIComponent(id)}`)} collapsed={collapsed} />
+                  <NodeNavItem key={id} id={id} index={i} active={isNodeRouteActive(location, id)} collapsed={collapsed} />
                 ))}
               </ul>
             ) : (
@@ -248,7 +248,7 @@ function Toolbar({ location }: { location: string }) {
   const setPrefs = usePrefs((s) => s.set);
   const openPalette = useUi((s) => s.setPalette);
   const title = pageTitle(location);
-  const nodeId = /^\/node\/([^/]+)/.exec(location)?.[1];
+  const nodeId = parseNodeId(location);
   const apple = isApple();
   const [scrolled, setScrolled] = useState(false);
   const bar = useRef<HTMLElement>(null);
@@ -282,7 +282,7 @@ function Toolbar({ location }: { location: string }) {
           <Search aria-hidden="true" />
           <span>Search</span>
           <span className="toolbar__kbd" aria-hidden="true">
-            <Kbd>{apple ? '⌘' : 'Ctrl'}</Kbd>
+            <Kbd>mod</Kbd>
             <Kbd>K</Kbd>
           </span>
         </button>

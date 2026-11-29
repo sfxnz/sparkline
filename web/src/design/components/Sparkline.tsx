@@ -50,7 +50,10 @@ export function Sparkline({ label, format, values, ts, source, store = liveStore
   const readoutRef = useRef<HTMLDivElement>(null);
   const data = useRef<Data>({ ts: [], values: [] });
   const cursor = useRef<number | null>(null);
+  /** Timestamp pinned by the cursor so live window shifts keep the cursor on the same sample. */
+  const cursorTs = useRef<number | null>(null);
   const width = useRef(0);
+  const rectRef = useRef<DOMRect | null>(null);
   const formatRef = useRef(format);
   const [summary, setSummary] = useState('');
   const themeVersion = useThemeVersion();
@@ -162,17 +165,42 @@ export function Sparkline({ label, format, values, ts, source, store = liveStore
     updateSummary();
   }, [values, ts, source, draw, updateSummary]);
 
-  // Live data: copy the window once per notification (coalesced per frame by the store).
+  // Live data: subscribe to this single key, and pause canvas redraws while offscreen or in a hidden tab.
   const node = source?.node;
   const metric = source?.metric;
   const windowS = source?.windowS ?? 180;
   useEffect(() => {
     if (!node || !metric) return;
     let lastSummary = 0;
+    let visible = true;
+    let dirty = true;
+
+    const reconcileCursor = (nextTs: readonly number[]) => {
+      const pinned = cursorTs.current;
+      if (pinned === null) return;
+      // Binary search for the pinned timestamp so live shifts do not drift the hover readout.
+      let lo = 0;
+      let hi = nextTs.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const t = nextTs[mid] ?? 0;
+        if (t === pinned) {
+          cursor.current = mid;
+          return;
+        }
+        if (t < pinned) lo = mid + 1;
+        else hi = mid - 1;
+      }
+      cursor.current = null;
+      cursorTs.current = null;
+    };
+
     const pull = () => {
       const now = serverNow();
       const w = store.window(node, [metric], now - windowS);
       data.current = { ts: w.ts, values: w.values[0] ?? [], from: now - windowS, to: now };
+      reconcileCursor(w.ts);
+      dirty = false;
       draw();
       const t = performance.now();
       if (t - lastSummary > 5000) {
@@ -180,8 +208,35 @@ export function Sparkline({ label, format, values, ts, source, store = liveStore
         updateSummary();
       }
     };
+
+    const onUpdate = () => {
+      dirty = true;
+      if (visible && !document.hidden) pull();
+    };
+
+    const el = wrapRef.current;
+    const io =
+      el && typeof IntersectionObserver === 'function'
+        ? new IntersectionObserver((entries) => {
+            const last = entries[entries.length - 1];
+            visible = last ? last.isIntersecting : true;
+            if (visible && dirty && !document.hidden) pull();
+          })
+        : null;
+    if (el && io) io.observe(el);
+
+    const onVis = () => {
+      if (!document.hidden && visible && dirty) pull();
+    };
+    document.addEventListener('visibilitychange', onVis);
+
     pull();
-    return store.subscribeSample(node, pull);
+    const unsub = store.subscribe(node, metric, onUpdate);
+    return () => {
+      unsub();
+      io?.disconnect();
+      document.removeEventListener('visibilitychange', onVis);
+    };
   }, [node, metric, windowS, store, draw, updateSummary]);
 
   // Size + DPR.
@@ -190,6 +245,7 @@ export function Sparkline({ label, format, values, ts, source, store = liveStore
     if (!el) return;
     const ro = new ResizeObserver((entries) => {
       width.current = entries[0]?.contentRect.width ?? el.clientWidth;
+      rectRef.current = null;
       draw();
     });
     ro.observe(el);
@@ -198,25 +254,40 @@ export function Sparkline({ label, format, values, ts, source, store = liveStore
 
   useEffect(() => { draw(); }, [themeVersion, draw]);
 
+  const setCursorAt = (idx: number | null) => {
+    cursor.current = idx;
+    cursorTs.current = idx === null ? null : (data.current.ts[idx] ?? null);
+  };
+
   const indexAt = (clientX: number) => {
     const el = wrapRef.current;
     const n = data.current.values.length;
     if (!el || n < 2) return null;
-    const r = el.getBoundingClientRect();
+    const r = rectRef.current ?? (rectRef.current = el.getBoundingClientRect());
     // The point drawn nearest the pointer (points sit by time in a live window, not evenly).
     let best = 0;
+    let bestDist = Math.abs(sparkX(data.current, 0, r.width) + r.left - clientX);
     for (let i = 1; i < n; i++) {
-      if (Math.abs(sparkX(data.current, i, r.width) + r.left - clientX) < Math.abs(sparkX(data.current, best, r.width) + r.left - clientX)) best = i;
+      const dist = Math.abs(sparkX(data.current, i, r.width) + r.left - clientX);
+      if (dist < bestDist) {
+        best = i;
+        bestDist = dist;
+      }
     }
     return best;
   };
 
+  const onPointerEnter = () => {
+    const el = wrapRef.current;
+    if (el) rectRef.current = el.getBoundingClientRect();
+  };
   const onPointerMove = (e: PointerEvent) => {
-    cursor.current = indexAt(e.clientX);
+    setCursorAt(indexAt(e.clientX));
     draw();
   };
   const onLeave = () => {
-    cursor.current = null;
+    rectRef.current = null;
+    setCursorAt(null);
     draw();
   };
   const onKeyDown = (e: KeyboardEvent) => {
@@ -226,7 +297,7 @@ export function Sparkline({ label, format, values, ts, source, store = liveStore
     const next = e.key === 'ArrowLeft' ? Math.max(0, c - 1) : e.key === 'ArrowRight' ? Math.min(n - 1, c + 1) : e.key === 'Home' ? 0 : e.key === 'End' ? n - 1 : e.key === 'Escape' ? null : undefined;
     if (next === undefined) return;
     e.preventDefault();
-    cursor.current = next;
+    setCursorAt(next);
     draw();
   };
 
@@ -242,9 +313,10 @@ export function Sparkline({ label, format, values, ts, source, store = liveStore
       // fits a scrubbable chart better, so the non-interactive role keeps screen readers on the summary.
       // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
       tabIndex={0}
+      onPointerEnter={onPointerEnter}
       onPointerMove={onPointerMove}
       onPointerLeave={onLeave}
-      onFocus={() => { cursor.current = data.current.values.length ? data.current.values.length - 1 : null; draw(); }}
+      onFocus={() => { setCursorAt(data.current.values.length ? data.current.values.length - 1 : null); draw(); }}
       onBlur={onLeave}
       onKeyDown={onKeyDown}
     >

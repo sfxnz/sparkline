@@ -62,12 +62,21 @@ describe('HistoryCache', () => {
     expect(fetcher).toHaveBeenCalledTimes(4);
   });
 
-  it('does not cache failures', async () => {
-    const fetcher = vi.fn().mockRejectedValueOnce(new Error('boom')).mockResolvedValue(resp('spark1'));
+  it('does not cache failures or synchronous fetcher throws, and supports per-node/range invalidation', async () => {
+    const fetcher = vi
+      .fn()
+      .mockImplementationOnce(() => { throw new Error('sync boom'); })
+      .mockRejectedValueOnce(new Error('boom'))
+      .mockImplementation((n: string) => Promise.resolve(resp(n)));
     const c = new HistoryCache(fetcher, () => 0);
+    await expect(c.load('spark1', ['a'], '5m')).rejects.toThrow('sync boom');
     await expect(c.load('spark1', ['a'], '5m')).rejects.toThrow('boom');
     await expect(c.load('spark1', ['a'], '5m')).resolves.toMatchObject({ node_id: 'spark1' });
-    expect(fetcher).toHaveBeenCalledTimes(2);
+    await c.load('spark2', ['a'], '5m');
+    c.invalidate('spark1', '5m');
+    await c.load('spark1', ['a'], '5m');
+    await c.load('spark2', ['a'], '5m'); // still cached
+    expect(fetcher).toHaveBeenCalledTimes(5);
   });
 
   it('is bounded', async () => {
