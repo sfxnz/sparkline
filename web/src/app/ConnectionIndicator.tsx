@@ -30,9 +30,13 @@ export function connectionLabel(s: Pick<ConnState, 'status' | 'retryAt'>, now: n
 export function ConnectionIndicator({ showRetry = true }: { showRetry?: boolean }) {
   const state = useConnection();
   const demo = useCluster((s) => s.cluster?.demo ?? false);
-  const now = useNow(state.status === 'reconnecting' ? 250 : 5000);
-  // The stream is open, and no node has ever sent this console a reading: nothing on the page is live yet.
-  const noneAnswered = useCluster((s) => Object.values(s.nodes).every(isNewNode));
+  const countingDown = state.status === 'reconnecting' && state.retryAt !== null;
+  const now = useNow(250, countingDown);
+  // The stream is open, and at least one configured node exists yet none has ever sent a reading.
+  const noneAnswered = useCluster((s) => {
+    const list = Object.values(s.nodes);
+    return list.length > 0 && list.every(isNewNode);
+  });
   const { text, tone } = state.status === 'live' && noneAnswered ? { text: 'Connected', tone: 'stale' } : connectionLabel(state, now);
   const canRetry = showRetry && (state.status === 'reconnecting' || state.status === 'offline');
 

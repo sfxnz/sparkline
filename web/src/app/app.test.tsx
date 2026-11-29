@@ -18,7 +18,7 @@ import { CommandPalette } from './CommandPalette';
 import { ConnectionIndicator, connectionLabel } from './ConnectionIndicator';
 import { problemCopy } from './ConnectionProblem';
 import { loginErrorCopy } from './Login';
-import { documentTitle, pageTitle } from './routes';
+import { documentTitle, isNodeRouteActive, pageKey, pageTitle } from './routes';
 
 const cluster: ClusterState = {
   nodes: ['spark1', 'spark2'].map((id) => ({ node_id: id, url: `http://${id}:9750`, status: 'online', since: 0, last_sample_ts: null, error: null, info: null, next_retry_ts: null })),
@@ -52,6 +52,9 @@ describe('connection copy', () => {
     // A console from before 0.3.0 sends no first_seen: its nodes have answered.
     act(() => { useCluster.getState().setHello(cluster); });
     expect(pill).toHaveTextContent(/^Live$/);
+    // An empty live cluster (0 configured nodes) also reads "Live", not "Connected".
+    act(() => { useCluster.getState().setHello({ ...cluster, demo: false, nodes: [] }); });
+    expect(pill).toHaveTextContent(/^Live$/);
   });
   it('explains the no-backend state with a concrete fix', () => {
     expect(problemCopy({ status: 'reconnecting', lastError: 'unreachable' })).toMatchObject({ title: 'Can’t reach Sparkline' });
@@ -78,6 +81,10 @@ describe('connection copy', () => {
     expect(documentTitle('/wall')).toBe('Wall mode · Sparkline');
     expect(documentTitle('/login')).toBe('Sign in · Sparkline');
     expect(documentTitle('/nowhere')).toBe('Sparkline');
+    expect(pageTitle('/node/%E0%A4%A')).toBe('%E0%A4%A');
+    expect(isNodeRouteActive('/node/spark10', 'spark1')).toBe(false);
+    expect(isNodeRouteActive('/node/spark1/gpu', 'spark1')).toBe(true);
+    expect(pageKey('/benchmarks/runs/abc')).toBe('/benchmarks');
   });
 });
 

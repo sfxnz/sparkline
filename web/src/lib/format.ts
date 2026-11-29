@@ -121,3 +121,20 @@ export function formatClock(ts: number): string {
   const p = (x: number) => String(x).padStart(2, '0');
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
+
+/** Format milliseconds compactly: "420 ms", "1.5 s", or compact duration above 60 s. */
+export function formatMs(ms: number | null | undefined): string {
+  if (missing(ms)) return DASH;
+  if (Math.abs(ms) < 1000) return `${Math.round(ms)}${NBSP}ms`;
+  if (Math.abs(ms) < 60_000) return `${(ms / 1000).toFixed(1)}${NBSP}s`;
+  return formatDuration(ms / 1000);
+}
+
+/** "1", "1 and 2", "1, 2 and 3". */
+export function andList(items: readonly (string | number)[]): string {
+  const s = items.map(String);
+  return s.length <= 1 ? (s[0] ?? '') : `${s.slice(0, -1).join(', ')} and ${s[s.length - 1] ?? ''}`;
+}
+
+/** Ensure a sentence ends with terminal punctuation. */
+export const sentence = (s: string) => (/[.!?]$/.test(s) ? s : `${s}.`);

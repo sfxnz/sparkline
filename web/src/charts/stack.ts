@@ -14,9 +14,47 @@ export function runningTotals(layers: readonly ArrayLike<number | null | undefin
   return out;
 }
 
+const colorCache = new Map<string, string>();
+let lastThemeSig = '';
+
+function currentThemeSig(): string {
+  if (typeof document === 'undefined') return '';
+  const el = document.documentElement;
+  return `${el.getAttribute('data-theme') ?? ''}|${el.hasAttribute('data-reduce-transparency') ? '1' : '0'}`;
+}
+
+/** Resolve all layer segment colours in one batched layout/style read, cached per theme. */
+function resolveSegColors(layers: readonly StackLayer[], host: HTMLElement): string[] {
+  const sig = currentThemeSig();
+  if (sig !== lastThemeSig) {
+    colorCache.clear();
+    lastThemeSig = sig;
+  }
+  const missing: string[] = [];
+  for (const l of layers) {
+    if (!colorCache.has(l.className) && !missing.includes(l.className)) missing.push(l.className);
+  }
+  if (missing.length) {
+    // Append all probes first, then read computed styles together (single style recalc), then remove.
+    const probes = missing.map((className) => {
+      const probe = document.createElement('span');
+      probe.className = className;
+      probe.style.cssText = 'position:absolute;visibility:hidden;color:var(--seg)';
+      host.appendChild(probe);
+      return { className, probe };
+    });
+    for (const { className, probe } of probes) {
+      colorCache.set(className, getComputedStyle(probe).color);
+    }
+    for (const { probe } of probes) probe.remove();
+  }
+  return layers.map((l) => colorCache.get(l.className) ?? '');
+}
+
 export function stackedSeries(layers: readonly StackLayer[], host: HTMLElement, separatorColor: string): { series: uPlot.Series[]; bands: uPlot.Band[] } {
-  const fills = layers.map((l) => {
-    const c = segColor(l.className, host);
+  const colors = resolveSegColors(layers, host);
+  const fills = layers.map((l, i) => {
+    const c = colors[i] ?? '';
     return l.hatched ? hatch(c) : c;
   });
   return {
@@ -44,14 +82,4 @@ function hatch(color: string): CanvasPattern | string {
   }
   ctx.stroke();
   return ctx.createPattern(c, 'repeat') ?? color;
-}
-
-function segColor(className: string, host: HTMLElement): string {
-  const probe = document.createElement('span');
-  probe.className = className;
-  probe.style.cssText = 'position:absolute;visibility:hidden;color:var(--seg)';
-  host.appendChild(probe);
-  const c = getComputedStyle(probe).color;
-  probe.remove();
-  return c;
 }

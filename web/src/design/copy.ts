@@ -7,12 +7,22 @@ export type Copied = { key: string; ok: boolean } | null;
 export function useCopy() {
   const [copied, setCopied] = useState<Copied>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  useEffect(() => () => { clearTimeout(timer.current); }, []);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      clearTimeout(timer.current);
+    };
+  }, []);
   const copy = (key: string, text: string) => {
     void copyText(text).then((ok) => {
+      if (!mounted.current) return;
       setCopied({ key, ok });
       clearTimeout(timer.current);
-      timer.current = setTimeout(() => { setCopied(null); }, 2000);
+      timer.current = setTimeout(() => {
+        if (mounted.current) setCopied(null);
+      }, 2000);
     });
   };
   return { copied, copy };

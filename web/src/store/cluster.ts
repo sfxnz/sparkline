@@ -13,7 +13,7 @@ interface ClusterStore {
   setHello: (c: ClusterState) => void;
   setNode: (n: NodeState) => void;
   setSettings: (settings: ConsoleSettings) => void;
-  setOnboarding: (onboarding: Onboarding) => void;
+  setOnboarding: (onboarding: Onboarding | null) => void;
 }
 
 export const useCluster = create<ClusterStore>()((set) => ({
@@ -32,16 +32,23 @@ export const useCluster = create<ClusterStore>()((set) => ({
     });
   },
   setNode: (n) => {
-    set((s) => ({
-      nodes: { ...s.nodes, [n.node_id]: n },
-      order: s.order.includes(n.node_id) ? s.order : [...s.order, n.node_id],
-    }));
+    set((s) => {
+      const nodes = { ...s.nodes, [n.node_id]: n };
+      const order = s.order.includes(n.node_id) ? s.order : [...s.order, n.node_id];
+      const cluster = s.cluster
+        ? { ...s.cluster, nodes: order.map((id) => nodes[id]).filter((x): x is NodeState => x !== undefined) }
+        : null;
+      return { nodes, order, cluster };
+    });
   },
   setSettings: (settings) => {
     set((s) => (s.cluster ? { cluster: { ...s.cluster, settings } } : {}));
   },
   setOnboarding: (onboarding) => {
-    set({ onboarding });
+    set((s) => ({
+      onboarding,
+      cluster: s.cluster ? (onboarding ? { ...s.cluster, onboarding } : { ...s.cluster, onboarding: undefined }) : null,
+    }));
   },
 }));
 

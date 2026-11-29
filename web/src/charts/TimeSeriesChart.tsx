@@ -109,10 +109,29 @@ function legendTime(ts: number): string {
   return d.toDateString() === new Date().toDateString() ? fmtLegendTime(d) : fmtLegendDay(d);
 }
 
-/** Per y group: each chart's highest visible value (keyed by a token per plot). */
+/** Per y group: each chart's highest visible value and redraw notifier (keyed by a token per plot). */
 const yGroups = new Map<string, Map<object, number>>();
+const yGroupPeers = new Map<string, Map<object, () => void>>();
+const yGroupTops = new Map<string, number>();
 
-/** Record `self`'s visible maximum in `group` and return the group's maximum (just `dmax` without a group). */
+function registerYGroupPeer(group: string, token: object, notify: () => void): () => void {
+  let peers = yGroupPeers.get(group);
+  if (!peers) yGroupPeers.set(group, (peers = new Map<object, () => void>()));
+  peers.set(token, notify);
+  return () => {
+    const g = yGroups.get(group);
+    g?.delete(token);
+    if (g && g.size === 0) {
+      yGroups.delete(group);
+      yGroupTops.delete(group);
+    }
+    const p = yGroupPeers.get(group);
+    p?.delete(token);
+    if (p && p.size === 0) yGroupPeers.delete(group);
+  };
+}
+
+/** Record `self`'s visible maximum in `group`, notify sibling charts if the ceiling grew, and return the group's max. */
 export function sharedYMax(group: string | undefined, self: object, dmax: number): number {
   if (!group) return dmax;
   let g = yGroups.get(group);
@@ -121,6 +140,20 @@ export function sharedYMax(group: string | undefined, self: object, dmax: number
   else g.delete(self);
   let top = dmax;
   for (const v of g.values()) top = Number.isFinite(top) ? Math.max(top, v) : v;
+  const prevTop = yGroupTops.get(group);
+  if (Number.isFinite(top) && prevTop !== undefined && top > prevTop) {
+    yGroupTops.set(group, top);
+    const peers = yGroupPeers.get(group);
+    if (peers && peers.size > 1) {
+      queueMicrotask(() => {
+        for (const [peer, notify] of peers) {
+          if (peer !== self) notify();
+        }
+      });
+    }
+  } else if (Number.isFinite(top)) {
+    yGroupTops.set(group, top);
+  }
   return top;
 }
 
@@ -197,12 +230,15 @@ export function TimeSeriesChart({
   const [showTable, setShowTable] = useState(false);
   const [tableData, setTableData] = useState<{ ts: number[]; values: (number | null)[][] } | null>(null);
   const tableId = useId();
-  /** Set by the plot effect: return to live / the full range. */
+  /** Set by the plot/data effects: return to live / the full range. */
   const resetRef = useRef<() => void>(() => undefined);
+  /** Set by the live data effect so ResizeObserver can wake a loop paused at width 0. */
+  const wakeRef = useRef<() => void>(() => undefined);
+  const programmaticRef = useRef(false);
 
   const [reloadKey, setReloadKey] = useState(0);
-  // Keyed by content, not identity: callers pass a fresh `series` literal on every render, and a new array here
-  // would destroy and rebuild the plot on every sample.
+  // Keyed by content, not identity: callers pass fresh literals on every render, and a new array identity would
+  // otherwise destroy and rebuild the plot on every sample.
   const keysId = JSON.stringify(series.map((s) => s.key));
   const keys = useMemo(() => JSON.parse(keysId) as string[], [keysId]);
   const dataId = `${node}|${keysId}|${range}|${reloadKey}`;
@@ -211,12 +247,15 @@ export function TimeSeriesChart({
   const labels = useMemo(() => JSON.parse(labelsId) as string[], [labelsId]);
   const seriesGpuId = JSON.stringify(series.map((s) => s.gpu ?? null));
   const seriesGpu = useMemo(() => JSON.parse(seriesGpuId) as (number | null)[], [seriesGpuId]);
+  const yIncrsId = JSON.stringify(yIncrs ?? null);
+  const yIncrsStable = useMemo(() => JSON.parse(yIncrsId) as number[] | null, [yIncrsId]);
   const thresholdsId = JSON.stringify(thresholds ?? []);
   const layersId = stack ? JSON.stringify(series) : '';
+  const seriesGapsAll = useMemo(() => series.map((s) => notReported(info, s.key)), [info, series]);
   const unsupported =
-    unsupportedProp ?? (keys.length && keys.every((k) => notReported(info, k)) ? notReported(info, keys[0] ?? '') : null);
+    unsupportedProp ?? (keys.length && seriesGapsAll.every(Boolean) ? (seriesGapsAll[0] ?? null) : null);
   const isUnsupported = unsupported !== null;
-  const seriesGaps = isUnsupported ? [] : series.map((s) => notReported(info, s.key));
+  const seriesGaps = isUnsupported ? [] : seriesGapsAll;
 
   useEffect(() => {
     formatRef.current = format;
@@ -260,6 +299,10 @@ export function TimeSeriesChart({
     });
     setSummary(`${title}, ${live ? `last ${Math.round(liveWindowS / 60)} minutes` : RANGE_LABEL[range]}. ${parts.join('; ')}.`);
   }, [labels, title, live, liveWindowS, range]);
+  const updateSummaryRef = useRef(updateSummary);
+  useEffect(() => {
+    updateSummaryRef.current = updateSummary;
+  }, [updateSummary]);
 
   const snapshotTable = useCallback(() => {
     const u = uRef.current;
@@ -276,12 +319,22 @@ export function TimeSeriesChart({
       })),
     });
   }, [keys]);
+  const snapshotTableRef = useRef(snapshotTable);
+  useEffect(() => {
+    snapshotTableRef.current = snapshotTable;
+  }, [snapshotTable]);
+
   const showTableRef = useRef(showTable);
   useEffect(() => {
     showTableRef.current = showTable;
   }, [showTable]);
 
-  // Create / destroy the uPlot instance.
+  const plotted = useCallback(
+    (): uPlot.AlignedData => (layersId ? [dataRef.current[0], ...runningTotals(dataRef.current.slice(1))] : dataRef.current),
+    [layersId],
+  );
+
+  // Effect 1: Create / destroy the uPlot instance (decoupled from title/summary/reloadKey/yIncrs identity).
   useEffect(() => {
     const el = plotRef.current;
     if (!el || isUnsupported) return;
@@ -291,14 +344,13 @@ export function TimeSeriesChart({
       return (gpu == null ? theme.series[i % theme.series.length] : theme.gpuColors[gpu]) ?? theme.axis;
     };
     const k = theme.fontPx / 11; // axis room grows with the user's font size
-    const setLoad = (state: 'loading' | Plotted) => { updateLoad(state === 'loading' ? state : { data: state }); };
-    const sameData = dataIdRef.current === dataId;
-    dataIdRef.current = dataId;
     const thresholdList: Threshold[] = JSON.parse(thresholdsId) as Threshold[];
     const layers = layersId ? (JSON.parse(layersId) as StackLayer[]) : null;
     const stacked = layers && stackedSeries(layers, el, theme.surface);
-    const plotted = (): uPlot.AlignedData => (layers ? [dataRef.current[0], ...runningTotals(dataRef.current.slice(1))] : dataRef.current);
-    let programmatic = false;
+
+    // Cache the primary-series gradient across redraws instead of allocating a CanvasGradient every frame.
+    let cachedGrad: { ctx: CanvasRenderingContext2D; top: number; height: number; grad: CanvasGradient } | null = null;
+    const primaryColor = lineColor(0);
 
     const yToken = {};
     const yRange: uPlot.Range.Function = (_u, dmin, dataMax) => {
@@ -335,7 +387,7 @@ export function TimeSeriesChart({
           gap: 8,
           size: Math.round(64 * k),
           space: Math.round(32 * k),
-          ...(yIncrs ? { incrs: [...yIncrs] } : {}),
+          ...(yIncrsStable ? { incrs: [...yIncrsStable] } : {}),
           values: (_u, splits) => axisLabels(splits, formatRef.current),
         },
       ],
@@ -352,9 +404,13 @@ export function TimeSeriesChart({
             fill:
               i === 0 && seriesGpu[0] == null
                 ? (u) => {
+                    if (cachedGrad && cachedGrad.ctx === u.ctx && cachedGrad.top === u.bbox.top && cachedGrad.height === u.bbox.height) {
+                      return cachedGrad.grad;
+                    }
                     const g = u.ctx.createLinearGradient(0, u.bbox.top, 0, u.bbox.top + u.bbox.height);
-                    g.addColorStop(0, withAlpha(color, 0.2));
-                    g.addColorStop(1, withAlpha(color, 0));
+                    g.addColorStop(0, withAlpha(primaryColor, 0.2));
+                    g.addColorStop(1, withAlpha(primaryColor, 0));
+                    cachedGrad = { ctx: u.ctx, top: u.bbox.top, height: u.bbox.height, grad: g };
                     return g;
                   }
                 : undefined,
@@ -396,7 +452,7 @@ export function TimeSeriesChart({
         ],
         setScale: [
           (_u, key) => {
-            if (key === 'x' && showTableRef.current && !programmatic) snapshotTable();
+            if (key === 'x' && showTableRef.current && !programmaticRef.current) snapshotTableRef.current();
           },
         ],
         // Threshold lines only: their labels sit in the legend row (a reserved gutter), so the data line never
@@ -428,17 +484,59 @@ export function TimeSeriesChart({
     const u = new uPlot(opts, plotted(), el);
     uRef.current = u;
 
-    const setX = (min: number, max: number) => {
-      programmatic = true;
-      u.setScale('x', { min, max });
-      programmatic = false;
+    // Reset any active drag-zoom cleanly when the plot rebuilds (e.g. range switch or theme toggle).
+    if (pausedRef.current) {
+      pausedRef.current = false;
+      setPaused(false);
+    }
+
+    const unregYGroup = yGroup
+      ? registerYGroupPeer(yGroup, yToken, () => {
+          if (uRef.current === u) u.setData(plotted(), true);
+        })
+      : null;
+
+    const ro = new ResizeObserver(() => {
+      u.setSize({ width: Math.max(100, el.clientWidth), height });
+      wakeRef.current();
+    });
+    ro.observe(el);
+
+    return () => {
+      unregYGroup?.();
+      ro.disconnect();
+      u.destroy();
+      uRef.current = null;
     };
-    function resetView() {
+  }, [keys, labels, seriesGpu, range, height, yMin, yMax, yIncrsStable, yGroup, thresholdsId, layersId, themeVersion, isUnsupported, plotted, paintLegend]);
+
+  // Effect 2: Data binding, continuous live scroll, and history refresh (no uPlot teardown on retry/title change).
+  useEffect(() => {
+    const el = plotRef.current;
+    const u = uRef.current;
+    if (!el || !u || isUnsupported) return;
+
+    const setLoad = (state: 'loading' | Plotted) => { updateLoad(state === 'loading' ? state : { data: state }); };
+    const sameData = dataIdRef.current === dataId;
+    dataIdRef.current = dataId;
+
+    // Switching range/node/keys resets zoom so history ranges never render frozen on an old zoomed scale.
+    if (!sameData && pausedRef.current) {
+      pausedRef.current = false;
+      setPaused(false);
+    }
+
+    const setX = (min: number, max: number) => {
+      programmaticRef.current = true;
+      u.setScale('x', { min, max });
+      programmaticRef.current = false;
+    };
+    const resetView = () => {
       const now = serverNow();
       const span = live ? liveWindowS : RANGE_SECONDS[range];
       setX(now - span, now);
-    }
-    /** Restarts the live scroll loop (set below in Live mode). */
+    };
+
     let resume: () => void = () => undefined;
     resetRef.current = () => {
       pausedRef.current = false;
@@ -447,14 +545,8 @@ export function TimeSeriesChart({
       resume();
     };
 
-    const ro = new ResizeObserver(() => {
-      u.setSize({ width: Math.max(100, el.clientWidth), height });
-    });
-    ro.observe(el);
-
-    // Data + continuous scroll.
-    const cleanups: (() => void)[] = [];
     if (live) {
+      let active = true;
       let dirty = true;
       let lastNow = 0;
       let raf = 0;
@@ -473,12 +565,11 @@ export function TimeSeriesChart({
         setLoad(state);
         return state;
       };
-      // The loop sleeps between redraws instead of polling every frame: a pending animation frame makes the
-      // browser run a full main-thread frame (style for every running CSS animation included) at 60 Hz, while the
-      // scroll only needs a redraw each time it has moved half a pixel. Wake-ups sit on a shared grid
-      // (multiples of the interval), so the charts of one screen redraw in the same frame. New data wakes it at once.
+      // The loop sleeps between redraws instead of polling every frame: wake-ups sit on a shared grid so charts
+      // redraw in the same frame, and new data wakes it at once.
       const sleep = (pxPerSec: number) => {
-        const step = Math.max(16, 500 / Math.max(pxPerSec, 1e-3));
+        if (pxPerSec <= 0) return; // plot has 0 width (hidden); ResizeObserver or next sample will wake it
+        const step = Math.max(16, 500 / pxPerSec);
         const t = performance.now();
         timer = window.setTimeout(() => {
           timer = 0;
@@ -487,7 +578,7 @@ export function TimeSeriesChart({
       };
       const frame = () => {
         raf = 0;
-        if (!visible || document.hidden || pausedRef.current) return;
+        if (!active || !visible || document.hidden || pausedRef.current) return;
         const now = serverNow();
         const pxPerSec = u.bbox.width / uPlot.pxRatio / liveWindowS;
         sleep(pxPerSec);
@@ -499,9 +590,9 @@ export function TimeSeriesChart({
           const t = performance.now();
           if (t - lastSummary > 5000) {
             lastSummary = t;
-            updateSummary();
+            updateSummaryRef.current();
           }
-          if (showTableRef.current) snapshotTable();
+          if (showTableRef.current) snapshotTableRef.current();
           dirty = false;
         }
         lastNow = now;
@@ -516,71 +607,69 @@ export function TimeSeriesChart({
         start();
       };
       resume = wake;
+      wakeRef.current = wake;
       const io = new IntersectionObserver((entries) => {
-        visible = entries.some((e) => e.isIntersecting);
-        start();
+        const last = entries[entries.length - 1];
+        visible = last ? last.isIntersecting : true;
+        if (visible) start();
       });
       io.observe(el);
-      const onVis = () => { start(); };
+      const onVis = () => {
+        if (!document.hidden) start();
+      };
       document.addEventListener('visibilitychange', onVis);
       const unsub = store.subscribeSample(node, () => {
         dirty = true;
         // Offscreen charts do not draw, but their overlay and summary must not keep saying "no data" once data
         // has arrived: a cheap pull settles the state, and the plot draws on intersect.
-        if (!visible && state !== 'points' && pull() === 'points') updateSummary();
+        if (!visible && state !== 'points' && pull() === 'points') updateSummaryRef.current();
         wake();
       });
       pull();
       u.setData(plotted(), false);
       resetView();
       paintLegend(null);
-      updateSummary();
+      updateSummaryRef.current();
       start();
-      cleanups.push(() => {
+      return () => {
+        active = false;
+        wakeRef.current = () => undefined;
         if (raf) cancelAnimationFrame(raf);
         if (timer) clearTimeout(timer);
         io.disconnect();
         document.removeEventListener('visibilitychange', onVis);
         unsub();
-      });
-    } else {
-      let cancelled = false;
-      const fetchOnce = () => {
-        historyCache
-          .load(node, keys, range, serverNow())
-          .then((resp) => {
-            if (cancelled) return;
-            const w = insertGaps(resp.ts, keys.map((k) => resp.series[k] ?? resp.ts.map(() => null)));
-            dataRef.current = [w.ts, ...w.values];
-            u.setData(plotted(), false);
-            if (!pausedRef.current) resetView();
-            paintLegend(null);
-            updateSummary();
-            setLoad(anyValue(w.values) ? 'points' : 'empty');
-          })
-          .catch((error: unknown) => {
-            if (!cancelled) updateLoad({ error });
-          });
       };
-      // The summary names the new range at once (no longer "last 3 minutes" while the history loads).
-      if (!sameData) dataRef.current = [[]];
-      updateSummary();
-      fetchOnce();
-      const stop = joinHistoryRefresh(range, fetchOnce);
-      cleanups.push(() => {
-        cancelled = true;
-        stop();
-      });
     }
 
-    return () => {
-      cleanups.forEach((f) => { f(); });
-      ro.disconnect();
-      u.destroy();
-      uRef.current = null;
-      if (yGroup) yGroups.get(yGroup)?.delete(yToken);
+    let cancelled = false;
+    const fetchOnce = () => {
+      historyCache
+        .load(node, keys, range, serverNow())
+        .then((resp) => {
+          if (cancelled) return;
+          const w = insertGaps(resp.ts, keys.map((k) => resp.series[k] ?? resp.ts.map(() => null)));
+          dataRef.current = [w.ts, ...w.values];
+          u.setData(plotted(), false);
+          if (!pausedRef.current) resetView();
+          paintLegend(null);
+          updateSummaryRef.current();
+          setLoad(anyValue(w.values) ? 'points' : 'empty');
+        })
+        .catch((error: unknown) => {
+          if (!cancelled) updateLoad({ error });
+        });
     };
-  }, [node, keys, labels, seriesGpu, range, live, liveWindowS, height, yMin, yMax, yIncrs, yGroup, thresholdsId, layersId, themeVersion, isUnsupported, store, reloadKey, dataId, updateLoad, updateSummary, snapshotTable, paintLegend]);
+    // The summary names the new range at once (no longer "last 3 minutes" while the history loads).
+    if (!sameData) dataRef.current = [[]];
+    updateSummaryRef.current();
+    fetchOnce();
+    const stop = joinHistoryRefresh(range, fetchOnce);
+    return () => {
+      cancelled = true;
+      stop();
+    };
+  }, [node, keys, labels, seriesGpu, range, live, liveWindowS, height, yMin, yMax, yIncrsStable, yGroup, thresholdsId, themeVersion, store, reloadKey, dataId, isUnsupported, plotted, updateLoad, paintLegend]);
 
   const swatches = stack
     ? series.map((s) => `tschart__swatch--area ${s.className}${s.hatched ? ' tschart__swatch--hatched' : ''}`)
@@ -665,7 +754,15 @@ export function TimeSeriesChart({
           </div>
         ) : load.state === 'error' ? (
           <div className="tschart__overlay">
-            <HistoryUnavailable node={node} error={load.error} offerLive={rangeProp === undefined} onRetry={() => { historyCache.clear(); setReloadKey((k) => k + 1); }} />
+            <HistoryUnavailable
+              node={node}
+              error={load.error}
+              offerLive={rangeProp === undefined}
+              onRetry={() => {
+                if (!live) historyCache.invalidate(node, range);
+                setReloadKey((k) => k + 1);
+              }}
+            />
           </div>
         ) : null}
       </div>

@@ -69,8 +69,8 @@ export function ChartDataTable({ id, caption, ts, series, format, maxRows = 60 }
               <td colSpan={series.length + 1} className="table__empty">No data in this range</td>
             </tr>
           ) : (
-            rows.map((r) => (
-              <tr key={r.ts}>
+            rows.map((r, rowIdx) => (
+              <tr key={`${r.ts}-${rowIdx}`}>
                 <th scope="row">
                   <time dateTime={new Date(r.ts * 1000).toISOString()}>{formatClock(r.ts)}</time>
                 </th>

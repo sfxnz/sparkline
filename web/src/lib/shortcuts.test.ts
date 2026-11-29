@@ -24,10 +24,10 @@ describe('shortcuts', () => {
     return { h, calls };
   };
 
-  it('fires sequences and single keys', () => {
+  it('fires sequences and single keys (including uppercase under Caps Lock)', () => {
     const { h, calls } = setup();
-    h(key('g'));
-    h(key('o'));
+    h(key('G'));
+    h(key('O'));
     h(key('?', { shiftKey: true }));
     h(key('1'));
     expect(calls).toEqual(['overview', 'help', 'node1']);

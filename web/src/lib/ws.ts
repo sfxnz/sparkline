@@ -7,17 +7,30 @@ import type { WsMessage } from './types';
 
 export type ConnStatus = 'connecting' | 'live' | 'reconnecting' | 'offline' | 'unauthorized';
 export type ConnError = 'unreachable' | 'server' | 'socket' | null;
+export type ReconnectPhase = { kind: 'trying' } | { kind: 'backoff'; retryAt: number };
 
-export interface ConnState {
-  status: ConnStatus;
-  /** Epoch ms of the next scheduled attempt, when one is scheduled. */
-  retryAt: number | null;
-  /** Consecutive failed attempts since the last successful hello. */
-  attempts: number;
-  lastError: ConnError;
-  /** True once any hello was received in this page session. */
-  everLive: boolean;
-}
+export type ConnState =
+  | { status: 'connecting'; everLive: false; retryAt: null; attempts: 0; lastError: null }
+  | { status: 'live'; everLive: true; retryAt: null; attempts: 0; lastError: null }
+  | {
+      status: 'reconnecting';
+      everLive: boolean;
+      attempts: number;
+      lastError: ConnError;
+      phase: ReconnectPhase;
+      /** Epoch ms of the next scheduled attempt when in backoff, else null. */
+      retryAt: number | null;
+    }
+  | { status: 'offline'; everLive: boolean; retryAt: null; attempts: number; lastError: ConnError }
+  | { status: 'unauthorized'; everLive: boolean; retryAt: null; attempts: 0; lastError: null };
+
+export const INITIAL_CONN_STATE: ConnState = {
+  status: 'connecting',
+  everLive: false,
+  retryAt: null,
+  attempts: 0,
+  lastError: null,
+};
 
 export type AuthResult = 'ok' | 'unauthorized' | 'unreachable' | 'server';
 
@@ -49,12 +62,36 @@ export function backoffDelay(attempt: number, random: () => number = Math.random
   return Math.round(random() * ceiling);
 }
 
-function isWsMessage(x: unknown): x is WsMessage {
-  return typeof x === 'object' && x !== null && typeof (x as { type?: unknown }).type === 'string';
+const isRecord = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);
+
+export function isWsMessage(x: unknown): x is WsMessage {
+  if (!isRecord(x) || typeof x.type !== 'string') return false;
+  switch (x.type) {
+    case 'hello':
+      return isRecord(x.cluster) && Array.isArray(x.cluster.nodes);
+    case 'sample':
+      return isRecord(x.sample) && typeof x.sample.node_id === 'string' && typeof x.sample.ts === 'number';
+    case 'node_status':
+      return isRecord(x.node) && typeof x.node.node_id === 'string';
+    case 'event':
+      return isRecord(x.event) && typeof x.event.id === 'number';
+    case 'bench':
+      return isRecord(x.run) && typeof x.run.id === 'string';
+    case 'serve':
+      return isRecord(x.serve) && typeof x.serve.id === 'string';
+    case 'settings':
+      return isRecord(x.settings);
+    case 'onboarding':
+      return isRecord(x.onboarding);
+    case 'ping':
+      return typeof x.ts === 'number';
+    default:
+      return false;
+  }
 }
 
 export class ReconnectingSocket {
-  private state: ConnState = { status: 'connecting', retryAt: null, attempts: 0, lastError: null, everLive: false };
+  private state: ConnState = INITIAL_CONN_STATE;
   private readonly listeners = new Set<(s: ConnState) => void>();
   private socket: SocketLike | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -97,6 +134,36 @@ export class ReconnectingSocket {
     void this.attempt();
   }
 
+  /** Immediately transition to 'offline' when the browser fires its offline event. */
+  markOffline(): void {
+    if (!this.running || this.state.status === 'offline' || this.state.status === 'unauthorized') return;
+    this.generation++;
+    this.clearTimers();
+    this.closeSocket();
+    this.transition({
+      status: 'offline',
+      everLive: this.state.everLive,
+      retryAt: null,
+      attempts: this.state.attempts,
+      lastError: this.state.lastError,
+    });
+  }
+
+  /** Transition to 'unauthorized' when a REST call returns HTTP 401 while the stream is open. */
+  markUnauthorized(): void {
+    if (!this.running || this.state.status === 'unauthorized') return;
+    this.generation++;
+    this.clearTimers();
+    this.closeSocket();
+    this.transition({
+      status: 'unauthorized',
+      everLive: this.state.everLive,
+      retryAt: null,
+      attempts: 0,
+      lastError: null,
+    });
+  }
+
   stop(): void {
     this.running = false;
     this.generation++;
@@ -104,8 +171,8 @@ export class ReconnectingSocket {
     this.closeSocket();
   }
 
-  private set(patch: Partial<ConnState>): void {
-    this.state = { ...this.state, ...patch };
+  private transition(next: ConnState): void {
+    this.state = next;
     for (const fn of this.listeners) fn(this.state);
   }
 
@@ -132,15 +199,43 @@ export class ReconnectingSocket {
     this.clearTimers();
     this.closeSocket();
     if (!this.isOnline()) {
-      this.set({ status: 'offline', retryAt: null });
+      this.transition({
+        status: 'offline',
+        everLive: this.state.everLive,
+        retryAt: null,
+        attempts: this.state.attempts,
+        lastError: this.state.lastError,
+      });
       return; // the owner calls retry() on the browser 'online' event
     }
-    this.set({ status: this.state.attempts > 0 || this.state.everLive ? 'reconnecting' : 'connecting', retryAt: null });
+    if (this.state.attempts > 0 || this.state.everLive) {
+      this.transition({
+        status: 'reconnecting',
+        everLive: this.state.everLive,
+        attempts: this.state.attempts,
+        lastError: this.state.lastError,
+        phase: { kind: 'trying' },
+        retryAt: null,
+      });
+    } else {
+      this.transition(INITIAL_CONN_STATE);
+    }
 
-    const auth = await this.opts.checkAuth();
+    let auth: AuthResult;
+    try {
+      auth = await this.opts.checkAuth();
+    } catch {
+      auth = 'unreachable';
+    }
     if (gen !== this.generation) return;
     if (auth === 'unauthorized') {
-      this.set({ status: 'unauthorized', retryAt: null, lastError: null });
+      this.transition({
+        status: 'unauthorized',
+        everLive: this.state.everLive,
+        retryAt: null,
+        attempts: 0,
+        lastError: null,
+      });
       return;
     }
     if (auth !== 'ok') {
@@ -148,7 +243,13 @@ export class ReconnectingSocket {
       return;
     }
 
-    const ws = this.createSocket(this.opts.url());
+    let ws: SocketLike;
+    try {
+      ws = this.createSocket(this.opts.url());
+    } catch {
+      this.scheduleRetry('socket');
+      return;
+    }
     this.socket = ws;
     this.armHeartbeat(gen); // also bounds a connect that never produces a hello
     ws.onmessage = (ev) => {
@@ -161,8 +262,15 @@ export class ReconnectingSocket {
         return; // malformed frame: ignore, the stream continues
       }
       if (!isWsMessage(msg)) return;
-      if (msg.type === 'hello') this.set({ status: 'live', attempts: 0, retryAt: null, lastError: null, everLive: true });
-      this.opts.onMessage(msg);
+      try {
+        this.opts.onMessage(msg);
+      } catch (err) {
+        console.error('[ws] failed to handle stream message', msg.type, err);
+        return;
+      }
+      if (msg.type === 'hello') {
+        this.transition({ status: 'live', everLive: true, retryAt: null, attempts: 0, lastError: null });
+      }
     };
     ws.onclose = () => {
       if (gen === this.generation) this.drop();
@@ -181,6 +289,17 @@ export class ReconnectingSocket {
 
   private drop(): void {
     this.closeSocket();
+    if (!this.isOnline()) {
+      this.clearTimers();
+      this.transition({
+        status: 'offline',
+        everLive: this.state.everLive,
+        retryAt: null,
+        attempts: this.state.attempts,
+        lastError: 'socket',
+      });
+      return;
+    }
     this.scheduleRetry('socket');
   }
 
@@ -188,8 +307,16 @@ export class ReconnectingSocket {
     this.clearTimers();
     const attempts = this.state.attempts + 1;
     const delay = backoffDelay(attempts, this.random);
+    const retryAt = this.now() + delay;
     const gen = this.generation;
-    this.set({ status: 'reconnecting', attempts, retryAt: this.now() + delay, lastError: error });
+    this.transition({
+      status: 'reconnecting',
+      everLive: this.state.everLive,
+      attempts,
+      lastError: error,
+      phase: { kind: 'backoff', retryAt },
+      retryAt,
+    });
     this.retryTimer = setTimeout(() => {
       if (gen === this.generation) void this.attempt();
     }, delay);
