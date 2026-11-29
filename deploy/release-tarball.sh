@@ -3,13 +3,16 @@
 # sparkline-X.Y.Z/, plus the built web/dist) and SHA256SUMS. .github/workflows/image.yml runs it for a vX.Y.Z
 # tag. Build web/dist from the same REF first. The same REF and web/dist give the same bytes.
 #
-#   deploy/release-tarball.sh X.Y.Z OUTDIR [REF]    # REF defaults to vX.Y.Z
+#   deploy/release-tarball.sh X.Y.Z[-pre.N] OUTDIR [REF]    # REF defaults to v<version>
 set -euo pipefail
-usage="usage: deploy/release-tarball.sh X.Y.Z OUTDIR [REF]"
+usage="usage: deploy/release-tarball.sh X.Y.Z[-pre.N] OUTDIR [REF]"
 version=${1:?$usage}
 out=${2:?$usage}
 ref=${3:-v$version}
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "release-tarball.sh: version must be X.Y.Z" >&2; exit 1; }
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$ ]] || {
+	echo "release-tarball.sh: version must be X.Y.Z or X.Y.Z-(alpha|beta|rc).N" >&2
+	exit 1
+}
 repo=$(cd "$(dirname "$0")/.." && pwd)
 [[ -f $repo/web/dist/index.html ]] || { echo "release-tarball.sh: build web/dist first (cd web && npm ci && npm run build)" >&2; exit 1; }
 

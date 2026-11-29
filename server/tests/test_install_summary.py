@@ -19,13 +19,16 @@ AGENT = ("--bind", "127.0.0.1", "--port", "9829")
 CONSOLE = ("--bind", "127.0.0.1", "--port", "9828")
 OTHER_NODES = "n1=http://192.0.2.11:9750,node-two=http://192.0.2.12:9750"
 
+_BIN = Path(sys.executable).parent
 FAKE_UV = f"""#!/bin/sh
 # `uv venv ... DIR` makes DIR/bin/python run the interpreter of this test run. `uv pip ...` installs nothing.
 [ "$1" = venv ] || exit 0
 for venv; do :; done
 mkdir -p "$venv/bin" "$venv/lib"
 printf '#!/bin/sh\\nexec "{sys.executable}" "$@"\\n' > "$venv/bin/python"
-chmod +x "$venv/bin/python"
+printf '#!/bin/sh\\nexec "{_BIN / "sparkline"}" "$@"\\n' > "$venv/bin/sparkline"
+printf '#!/bin/sh\\nexec "{_BIN / "sparkline-agent"}" "$@"\\n' > "$venv/bin/sparkline-agent"
+chmod +x "$venv/bin/python" "$venv/bin/sparkline" "$venv/bin/sparkline-agent"
 """
 
 

@@ -1,8 +1,9 @@
 name: Image
 
 # Builds the console image for linux/amd64 and linux/arm64 and publishes it as ghcr.io/<owner>/sparkline.
-# For a vX.Y.Z tag, it then creates the GitHub release vX.Y.Z from that version's CHANGELOG.md section, with
-# the sparkline-X.Y.Z.tar.gz and SHA256SUMS assets that `sparkline update` installs.
+# On main, publishes :main and :sha-<short>.
+# On a vX.Y.Z tag (or vX.Y.Z-(alpha|beta|rc).N prerelease), validates the tag against main/versions/CHANGELOG.md,
+# pushes the attested image, publishes the attested release tarball + GitHub release, and smoke-tests the release.
 on:
   push:
     branches: [main]
@@ -12,11 +13,89 @@ on:
 permissions: {}
 
 jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      is_tag: ${{ steps.check.outputs.is_tag }}
+      version: ${{ steps.check.outputs.version }}
+      is_prerelease: ${{ steps.check.outputs.is_prerelease }}
+      is_stable: ${{ steps.check.outputs.is_stable }}
+      should_push: ${{ steps.check.outputs.should_push }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ startsWith(github.ref, 'refs/tags/v') && 0 || 1 }}
+      - id: check
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag=${GITHUB_REF#refs/tags/}
+            version=${tag#v}
+            if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$ ]]; then
+              echo "Tag '$tag' must match vX.Y.Z or vX.Y.Z-(alpha|beta|rc).N" >&2
+              exit 1
+            fi
+            git fetch origin main
+            if ! git merge-base --is-ancestor HEAD origin/main; then
+              echo "Tagged commit $(git rev-parse HEAD) is not an ancestor of origin/main" >&2
+              exit 1
+            fi
+            python3 - "$version" <<'PY'
+          import json, sys, tomllib
+          target = sys.argv[1]
+          py_ver = tomllib.load(open("server/pyproject.toml", "rb"))["project"]["version"]
+          pkg_ver = json.load(open("web/package.json"))["version"]
+          lock = json.load(open("web/package-lock.json"))
+          found = {
+              "server/pyproject.toml": py_ver,
+              "web/package.json": pkg_ver,
+              "web/package-lock.json": lock["version"],
+              'web/package-lock.json packages[""]': lock["packages"][""]["version"],
+          }
+          for k, v in found.items():
+              if v != target:
+                  raise SystemExit(f"{k} has version {v!r}, expected {target!r} for tag v{target}")
+          PY
+            deploy/release-notes.sh "$version" >/dev/null
+            if [[ "$version" == *-* ]]; then
+              prerelease=true
+              stable=false
+            else
+              prerelease=false
+              stable=true
+            fi
+            {
+              echo "is_tag=true"
+              echo "version=$version"
+              echo "is_prerelease=$prerelease"
+              echo "is_stable=$stable"
+              echo "should_push=true"
+            } >> "$GITHUB_OUTPUT"
+          else
+            push_main=false
+            if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
+              push_main=true
+            fi
+            {
+              echo "is_tag=false"
+              echo "version="
+              echo "is_prerelease=false"
+              echo "is_stable=false"
+              echo "should_push=$push_main"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
   image:
+    needs: preflight
+    if: needs.preflight.outputs.should_push == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -33,11 +112,13 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository_owner }}/sparkline
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=main,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ needs.preflight.outputs.is_stable == 'true' }}
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ needs.preflight.outputs.is_stable == 'true' }}
             type=sha
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+      - id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: deploy/Dockerfile
@@ -45,15 +126,23 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: SPARKLINE_GIT_SHA=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/sparkline
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: image
+    needs: [preflight, image]
+    if: needs.preflight.outputs.is_tag == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -64,11 +153,64 @@ jobs:
       - run: npm ci && npm run build
         working-directory: web
       - env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
           deploy/release-notes.sh "${TAG#v}" > "$RUNNER_TEMP/notes.md"
           deploy/release-tarball.sh "${TAG#v}" "$RUNNER_TEMP/assets" HEAD
-          gh release create "$TAG" --verify-tag --title "Sparkline ${TAG#v}" --notes-file "$RUNNER_TEMP/notes.md" \
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/assets/*
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
+        run: |
+          args=(--verify-tag --title "Sparkline ${TAG#v}" --notes-file "$RUNNER_TEMP/notes.md")
+          if [[ "$PRERELEASE" == "true" ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$TAG" "${args[@]}" \
             "$RUNNER_TEMP/assets/sparkline-${TAG#v}.tar.gz" "$RUNNER_TEMP/assets/SHA256SUMS"
+
+  verify-release:
+    needs: [preflight, image, release]
+    if: needs.preflight.outputs.is_tag == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Verify published container image
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/sparkline:${{ needs.preflight.outputs.version }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          docker pull "$IMAGE"
+          cid=$(docker run -d -p 127.0.0.1:9701:9700 "$IMAGE" --demo)
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          expected_sha=${GITHUB_SHA:0:12}
+          for _ in $(seq 1 30); do
+            if body=$(curl -fsS http://127.0.0.1:9701/healthz 2>/dev/null); then
+              echo "healthz: $body"
+              python3 -c 'import json, sys; d = json.loads(sys.argv[1]); assert d == {"ok": True, "version": sys.argv[2], "commit": sys.argv[3]}, d' \
+                "$body" "$VERSION" "$expected_sha"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$cid" >&2
+          exit 1
+      - name: Verify published GitHub release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/dl"
+          gh release download "$TAG" --dir "$RUNNER_TEMP/dl" \
+            --pattern "sparkline-${VERSION}.tar.gz" --pattern "SHA256SUMS"
+          (cd "$RUNNER_TEMP/dl" && sha256sum -c SHA256SUMS)
+          tar -tzf "$RUNNER_TEMP/dl/sparkline-${VERSION}.tar.gz" \
+            "sparkline-${VERSION}/deploy/install.sh" "sparkline-${VERSION}/web/dist/index.html" >/dev/null

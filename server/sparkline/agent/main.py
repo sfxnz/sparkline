@@ -13,6 +13,7 @@ import uvicorn
 
 from ..common import logsafe
 from ..common.netutil import resolve_bind
+from ..common.version import format_cli_version
 from . import recommend
 from .app import create_app
 from .bench.runner import BenchRunner
@@ -46,6 +47,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--allow-public", action="store_true", default=None, help="allow binding public addresses or 0.0.0.0"
     )
     p.add_argument("--log-level", default="info", choices=["debug", "info", "warning", "error"])
+    p.add_argument("--version", action="version", version=format_cli_version("sparkline-agent"))
     return p.parse_args(argv)
 
 

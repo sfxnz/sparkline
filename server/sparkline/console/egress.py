@@ -24,7 +24,6 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
-from importlib.metadata import version as pkg_version
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -33,6 +32,7 @@ from pydantic import SecretStr
 
 from ..common.netutil import is_private
 from ..common.schema import NotifyFailure
+from ..common.version import PACKAGE_VERSION
 
 Scheme = Literal["http", "https"]
 Address = ipaddress.IPv4Address | ipaddress.IPv6Address
@@ -43,7 +43,7 @@ CONNECT_TIMEOUT_S = 5.0
 MAX_ADDRESSES = 3  # AAAA records with no IPv6 route are common, so a failed connect tries the next address
 RETRY_AFTER_MIN_S = 1.0
 RETRY_AFTER_MAX_S = 900.0
-USER_AGENT = f"sparkline/{pkg_version('sparkline')}"
+USER_AGENT = f"sparkline/{PACKAGE_VERSION}"
 
 # At DEBUG httpcore logs every response header, and a redirect's Location can repeat the channel url. So
 # while a send is in flight, nothing httpcore reads from the service is logged. Its connection lines (the

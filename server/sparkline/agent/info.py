@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import importlib.metadata
 import logging
 import platform
 from collections.abc import Callable
 from typing import TypeVar
 
 from ..common.schema import NodeInfo, Platform, Unsupported, UnsupportedKind
+from ..common.version import PACKAGE_VERSION
 from .collectors import VOCABULARY, Collector, declares
 from .collectors.cpu import CpuCollector
 from .collectors.gpu import GpuCollector
@@ -25,10 +25,7 @@ log = logging.getLogger(__name__)
 
 C = TypeVar("C", bound=Collector)
 
-try:
-    AGENT_VERSION = importlib.metadata.version("sparkline")
-except importlib.metadata.PackageNotFoundError:  # pragma: no cover
-    AGENT_VERSION = "0.0.0"
+AGENT_VERSION = PACKAGE_VERSION
 
 
 def os_name(fs: RootFs) -> str:

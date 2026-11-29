@@ -29,11 +29,12 @@ RUN python -m venv /opt/sparkline/venv \
 
 # --- 3. runtime ---------------------------------------------------------------------------------------
 FROM python:3.12-slim-bookworm@sha256:34386ef0cb081344d7ec1c103ba398e6e9f64e9ab3a1509accc92a4e24a07258
+ARG SPARKLINE_GIT_SHA=""
 LABEL org.opencontainers.image.title="Sparkline console" \
       org.opencontainers.image.description="Live telemetry and benchmarking for NVIDIA DGX Spark clusters" \
       org.opencontainers.image.source="https://github.com/sfxnz/sparkline" \
       org.opencontainers.image.licenses="MIT"
-ENV PATH=/opt/sparkline/venv/bin:$PATH PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 SPARKLINE_CONTAINER=1
+ENV PATH=/opt/sparkline/venv/bin:$PATH PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 SPARKLINE_CONTAINER=1 SPARKLINE_BUILD_SHA=$SPARKLINE_GIT_SHA
 # Fixed uid/gid, so a host-mounted config can be made readable with `chgrp 10001`.
 RUN groupadd --system --gid 10001 sparkline \
  && useradd --system --uid 10001 --gid sparkline --no-create-home --home-dir /nonexistent \

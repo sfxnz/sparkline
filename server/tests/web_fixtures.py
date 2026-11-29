@@ -16,6 +16,7 @@ from sparkline.console.demo_fleets import FLEETS
 
 OUT = Path(__file__).resolve().parents[2] / "web" / "src" / "test" / "fixtures" / "platforms"
 COMMAND = "python tests/web_fixtures.py"
+FIXTURE_VERSION = "0.0.0-fixture"
 T = 1_791_288_000.5
 T0 = T - 30
 PLATFORMS = {
@@ -45,10 +46,11 @@ def build() -> dict[str, str]:
         out = {}
         for platform, (node, notes) in PLATFORMS.items():
             model = FLEETS["mixed"][node](T0, 1.0)
+            info = model.info.model_copy(update={"agent_version": FIXTURE_VERSION})
             sample = model.sample_at(T, procs=True)
             sample.procs_ts = T
             meta = {"node": node, "generated_by": COMMAND, "synthesized": True, "notes": notes}
-            out[f"{platform}/info.json"] = _json(model.info.model_dump(mode="json"))
+            out[f"{platform}/info.json"] = _json(info.model_dump(mode="json"))
             out[f"{platform}/sample.json"] = _json(sample.model_dump(mode="json"))
             out[f"{platform}/meta.json"] = _json(meta)
         return out

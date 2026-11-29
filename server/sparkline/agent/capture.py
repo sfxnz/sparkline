@@ -47,6 +47,7 @@ import psutil
 
 from ..common.metrics import flatten
 from ..common.schema import NodeInfo, Sample
+from ..common.version import format_cli_version
 from . import capture_entry
 from .capture_entry import print_no_traceback_from_python, stopped
 from .collectors.gpu import GpuCollector
@@ -763,6 +764,7 @@ def _run(argv: list[str] | None) -> int:
         prog="sparkline-capture",
         description="Record this machine as a redacted recorded platform to attach to a Sparkline issue.",
     )
+    parser.add_argument("--version", action="version", version=format_cli_version("sparkline-capture"))
     default = f"sparkline-{sys.platform}-{platform.machine()}"
     parser.add_argument(
         "out",

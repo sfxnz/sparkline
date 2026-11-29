@@ -17,7 +17,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    image: sparkline:latest
+    image: ${SPARKLINE_IMAGE:-ghcr.io/sfxnz/sparkline:latest}
     # Host networking, so bind = "auto" in the config resolves to this host's private LAN IP, exactly as under
     # systemd. Sparkline refuses 0.0.0.0 and public addresses. Port: `port` in the config (default 9700).
     network_mode: host

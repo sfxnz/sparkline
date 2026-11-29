@@ -26,6 +26,15 @@ jobs:
       - run: ruff format --check .
       - run: mypy
       - run: pytest -q
+      - name: Locked production install
+        run: |
+          python -m venv "$RUNNER_TEMP/lock-venv"
+          "$RUNNER_TEMP/lock-venv/bin/pip" install --require-hashes -r requirements.lock
+          "$RUNNER_TEMP/lock-venv/bin/pip" install --no-deps --no-build-isolation .
+          "$RUNNER_TEMP/lock-venv/bin/pip" check
+          "$RUNNER_TEMP/lock-venv/bin/sparkline" --version
+          "$RUNNER_TEMP/lock-venv/bin/sparkline-agent" --version
+          "$RUNNER_TEMP/lock-venv/bin/sparkline-capture" --version
 
   web:
     runs-on: ubuntu-latest
@@ -42,6 +51,7 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci
+      - run: npm audit --omit=dev --audit-level=high
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test
@@ -53,10 +63,95 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
       - run: shellcheck install.sh deploy/*.sh
       - run: ./deploy/install.sh agent --dry-run
-      - name: Release tarball builds and verifies
+      - run: ./deploy/install.sh console --nodes spark1=http://192.0.2.1:9750 --dry-run
+      - run: ./deploy/install.sh uninstall --purge --dry-run
+      - run: docker compose -f deploy/docker-compose.yml config >/dev/null
+      - name: Release tarball builds and staged install
         run: |
           mkdir -p web/dist && echo '<!doctype html>' > web/dist/index.html
-          deploy/release-tarball.sh 0.0.0 "$RUNNER_TEMP/assets" HEAD
-          cd "$RUNNER_TEMP/assets" && sha256sum -c SHA256SUMS && tar -tzf sparkline-0.0.0.tar.gz sparkline-0.0.0/deploy/install.sh sparkline-0.0.0/web/dist/index.html
+          deploy/release-tarball.sh 0.0.0 "$RUNNER_TEMP/assets/stable" HEAD
+          deploy/release-tarball.sh 0.0.0-rc.1 "$RUNNER_TEMP/assets/rc" HEAD
+          (cd "$RUNNER_TEMP/assets/stable" && sha256sum -c SHA256SUMS)
+          (cd "$RUNNER_TEMP/assets/rc" && sha256sum -c SHA256SUMS)
+          tar -tzf "$RUNNER_TEMP/assets/stable/sparkline-0.0.0.tar.gz" \
+            sparkline-0.0.0/deploy/install.sh sparkline-0.0.0/web/dist/index.html >/dev/null
+          mkdir -p "$RUNNER_TEMP/unpack"
+          tar -xzf "$RUNNER_TEMP/assets/stable/sparkline-0.0.0.tar.gz" -C "$RUNNER_TEMP/unpack"
+          "$RUNNER_TEMP/unpack/sparkline-0.0.0/deploy/install.sh" agent --destdir "$RUNNER_TEMP/stage"
+          "$RUNNER_TEMP/unpack/sparkline-0.0.0/deploy/install.sh" console --destdir "$RUNNER_TEMP/stage"
+          "$RUNNER_TEMP/unpack/sparkline-0.0.0/deploy/install.sh" agent --destdir "$RUNNER_TEMP/stage"
+          test -L "$RUNNER_TEMP/stage/opt/sparkline/venv"
+          "$RUNNER_TEMP/stage/opt/sparkline/venv/bin/sparkline" --version
+          "$RUNNER_TEMP/stage/opt/sparkline/venv/bin/sparkline-agent" --version
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install server venv
+        working-directory: server
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --require-hashes -r requirements.lock
+          .venv/bin/pip install --no-deps --no-build-isolation .
+      - run: npm ci
+        working-directory: web
+      - run: npx playwright install --with-deps chromium
+        working-directory: web
+      - run: npm run e2e
+        working-directory: web
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure()
+        with:
+          name: playwright-test-results
+          path: web/test-results
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: deploy/Dockerfile
+          push: false
+          load: true
+          tags: sparkline:ci-test
+          build-args: SPARKLINE_GIT_SHA=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test container
+        run: |
+          cid=$(docker run -d -p 127.0.0.1:9701:9700 sparkline:ci-test --demo)
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          expected_version=$(python3 -c 'import tomllib; print(tomllib.load(open("server/pyproject.toml","rb"))["project"]["version"])')
+          expected_sha=${GITHUB_SHA:0:12}
+          for _ in $(seq 1 30); do
+            if body=$(curl -fsS http://127.0.0.1:9701/healthz 2>/dev/null); then
+              echo "healthz: $body"
+              python3 -c 'import json, sys; d = json.loads(sys.argv[1]); assert d == {"ok": True, "version": sys.argv[2], "commit": sys.argv[3]}, d' \
+                "$body" "$expected_version" "$expected_sha"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$cid" >&2
+          exit 1

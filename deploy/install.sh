@@ -179,6 +179,14 @@ run() {
 	fi
 }
 
+STAGE_NEW_VENV=""
+cleanup_staged_venv() {
+	if [[ -n $STAGE_NEW_VENV && -e $STAGE_NEW_VENV ]]; then
+		rm -rf "$STAGE_NEW_VENV"
+	fi
+}
+trap cleanup_staged_venv EXIT
+
 # Staged path: the final path under --destdir.
 p() { printf '%s%s' "$DESTDIR" "$1"; }
 
@@ -383,6 +391,19 @@ build_web() {
 	[[ -f $REPO/web/dist/index.html ]] || die "web build did not produce web/dist/index.html"
 }
 
+prune_venvs() {
+	local venvs_dir=$1 active=$2 kept_prev=0 entry name
+	while IFS= read -r entry; do
+		name=${entry#* }
+		[[ $name == "$active" ]] && continue
+		if [[ $kept_prev == 0 ]]; then
+			kept_prev=1
+			continue
+		fi
+		rm -rf "${venvs_dir:?}/${name:?}"
+	done < <(find "$venvs_dir" -mindepth 1 -maxdepth 1 -printf '%T@ %f\n' 2>/dev/null | sort -rn)
+}
+
 install_code() {
 	local root
 	root=$(p "$PREFIX")
@@ -393,30 +414,50 @@ install_code() {
 		run copy_tree "$REPO/web" "$root/web" dist
 	fi
 
-	local venv
+	local venv venvs_dir rel_id new_venv
 	venv=$(p "$VENV")
-	if [[ -x $venv/bin/python ]] && ! "$venv/bin/python" -c 'import sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null; then
-		info "existing venv is broken or too old: recreating"
-		run rm -rf "$venv"
+	venvs_dir="$root/venvs"
+	rel_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+	new_venv="$venvs_dir/$rel_id"
+	run mkdir -p "$venvs_dir"
+	if [[ $DRY_RUN == 0 ]]; then
+		STAGE_NEW_VENV=$new_venv
 	fi
+
 	if command -v uv >/dev/null; then
-		[[ -x $venv/bin/python ]] || run env UV_PYTHON_DOWNLOADS=never uv venv --quiet --python "$(command -v "$PY")" "$venv"
+		run env UV_PYTHON_DOWNLOADS=never uv venv --quiet --python "$(command -v "$PY")" "$new_venv"
 		# Dependencies only at the pinned, hash-checked versions; then the package itself, built offline.
-		run env UV_PYTHON_DOWNLOADS=never uv pip install --quiet --python "$venv/bin/python" \
+		run env UV_PYTHON_DOWNLOADS=never uv pip install --quiet --python "$new_venv/bin/python" \
 			--require-hashes -r "$root/server/requirements.lock"
-		run env UV_PYTHON_DOWNLOADS=never uv pip install --quiet --python "$venv/bin/python" \
-			--no-deps --no-build-isolation --reinstall-package sparkline "$root/server"
+		run env UV_PYTHON_DOWNLOADS=never uv pip install --quiet --python "$new_venv/bin/python" \
+			--no-deps --no-build-isolation "$root/server"
 	else
-		# Also covers a venv made earlier by uv, which has no pip: venv adds it and keeps site-packages.
-		[[ -x $venv/bin/pip ]] || run "$PY" -m venv "$venv"
-		run "$venv/bin/pip" install --quiet --disable-pip-version-check --require-hashes -r "$root/server/requirements.lock"
-		run "$venv/bin/pip" install --quiet --disable-pip-version-check --no-deps --no-build-isolation --upgrade "$root/server"
+		run "$PY" -m venv "$new_venv"
+		run "$new_venv/bin/pip" install --quiet --disable-pip-version-check --require-hashes -r "$root/server/requirements.lock"
+		run "$new_venv/bin/pip" install --quiet --disable-pip-version-check --no-deps --no-build-isolation "$root/server"
 	fi
 	# Compile now: at runtime /opt is read-only to the service.
-	run "$venv/bin/python" -m compileall -q "$venv/lib"
+	run "$new_venv/bin/python" -m compileall -q "$new_venv/lib"
+	if [[ $DRY_RUN == 0 ]]; then
+		"$new_venv/bin/sparkline" --version >/dev/null || die "staged sparkline --version check failed"
+		"$new_venv/bin/sparkline-agent" --version >/dev/null || die "staged sparkline-agent --version check failed"
+	fi
 	if [[ $SYSTEM == 1 ]]; then
 		run chown -R root:root "$root"
 		run chmod -R u=rwX,go=rX "$root"
+	fi
+	if [[ -e $venv && ! -L $venv ]]; then
+		# Migrate a pre-0.4.0 non-symlink venv directory into venvs/previous before flipping the symlink.
+		run rm -rf "$venvs_dir/previous"
+		run mv "$venv" "$venvs_dir/previous"
+		run ln -sfn "venvs/$rel_id" "$venv"
+	else
+		run ln -sfn "venvs/$rel_id" "$venv.next"
+		run mv -Tf "$venv.next" "$venv"
+	fi
+	STAGE_NEW_VENV=""
+	if [[ $DRY_RUN == 0 ]]; then
+		prune_venvs "$venvs_dir" "$rel_id"
 	fi
 }
 
