@@ -34,6 +34,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--interval-ms", type=int, help="sample interval, 250..5000")
     p.add_argument("--data-dir")
     p.add_argument("--token", help="bearer token (prefer the config file: argv is visible to other users)")
+    p.add_argument(
+        "--read-token",
+        help="read-only bearer token (prefer the config file: argv is visible to other users)",
+    )
     p.add_argument("--node-id")
     p.add_argument(
         "--allow-public", action="store_true", default=None, help="allow binding public addresses or 0.0.0.0"
@@ -55,6 +59,7 @@ def main(argv: list[str] | None = None) -> int:
                 "interval_ms": a.interval_ms,
                 "data_dir": a.data_dir,
                 "token": a.token,
+                "read_token": a.read_token,
                 "node_id": a.node_id,
                 "allow_public": a.allow_public,
             },
@@ -102,6 +107,7 @@ def main(argv: list[str] | None = None) -> int:
             close=collectors.close,
             # Test seam: a staged root, as for sparkline update.
             update_root=Path(os.environ.get("SPARKLINE_UPDATE_ROOT") or "/"),
+            read_token=cfg.read_token,
         )
         log.info(
             "sparkline-agent %s node=%s listening on %s:%d, interval %d ms, data %s",

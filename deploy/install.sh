@@ -24,6 +24,9 @@ Options:
   --nodes LIST          console: id=url pairs, e.g. spark1=http://192.168.1.11:9750,spark2=http://192.168.1.12:9750
   --agent-token TOKEN   Use this agent token instead of generating one (or set SPARKLINE_AGENT_TOKEN, which keeps
                         it out of the process list). Every agent and the console must share one agent token.
+  --read-token TOKEN    agent: set a read-only bearer token in a new config (or set SPARKLINE_READ_TOKEN,
+                        which keeps it out of the process list). Opens GET info/snapshot/history and WS stream.
+  --generate-read-token agent: generate a read-only bearer token and write it to a new config.
   --peers LIST          agent: far ends of the ConnectX-7 rails as id=ip pairs, one per rail, so the UI can
                         name the links, e.g. spark2=10.0.8.2,spark2=10.0.9.2
   --enable-benchmarks   agent: allow benchmarks. Adds the agent to the docker group (root-equivalent) and lifts
@@ -43,6 +46,8 @@ EOF
 MODE=agent
 NODES=""
 AGENT_TOKEN=${SPARKLINE_AGENT_TOKEN:-}
+READ_TOKEN=${SPARKLINE_READ_TOKEN:-}
+GEN_READ_TOKEN=0
 ENABLE_BENCH=0
 PEERS=""
 BIND=""
@@ -67,6 +72,8 @@ while [[ $# -gt 0 ]]; do
 	case $1 in
 	--nodes) need_arg "$@"; NODES=$2; shift ;;
 	--agent-token) need_arg "$@"; AGENT_TOKEN=$2; shift ;;
+	--read-token) need_arg "$@"; READ_TOKEN=$2; shift ;;
+	--generate-read-token) GEN_READ_TOKEN=1 ;;
 	--peers) need_arg "$@"; PEERS=$2; shift ;;
 	--enable-benchmarks) ENABLE_BENCH=1 ;;
 	--bind) need_arg "$@"; BIND=$2; shift ;;
@@ -92,6 +99,12 @@ fi
 [[ -z $BIND || $BIND =~ ^[A-Za-z0-9.:_-]+$ ]] || die "--bind must be an IP address, a hostname or \"auto\""
 [[ -z $AGENT_TOKEN || $AGENT_TOKEN =~ ^[A-Za-z0-9_-]{16,256}$ ]] ||
 	die "agent token must be 16-256 characters of A-Z a-z 0-9 _ -"
+[[ -z $READ_TOKEN || $READ_TOKEN =~ ^[A-Za-z0-9_-]{16,256}$ ]] ||
+	die "read token must be 16-256 characters of A-Z a-z 0-9 _ -"
+[[ -z $READ_TOKEN || $GEN_READ_TOKEN == 0 ]] ||
+	die "--read-token (or SPARKLINE_READ_TOKEN) and --generate-read-token cannot be used together"
+[[ $MODE == agent || (-z $READ_TOKEN && $GEN_READ_TOKEN == 0) ]] ||
+	die "--read-token and --generate-read-token only apply to agent"
 [[ $MODE == console || -z $NODES ]] || die "--nodes only applies to console"
 [[ $MODE == agent || $ENABLE_BENCH == 0 ]] || die "--enable-benchmarks only applies to agent"
 [[ $MODE == agent || -z $PEERS ]] || die "--peers only applies to agent"
@@ -188,13 +201,19 @@ show_secret() {
 	fi
 }
 
+token_line() {
+	local label=$1 file=$2 key=$3 suffix=${4:-} val
+	val=$(toml_get "$file" "$key")
+	info "$label$(show_secret "$val" "$file" "$key")$suffix"
+}
+
 # Write a file from stdin with mode/owner. Owner root:sparkline only when making system changes.
 write_file() {
 	local dst=$1 mode=$2 tmp
 	if [[ $DRY_RUN == 1 ]]; then
 		printf '    + write %s (mode %s%s):\n' "$dst" "$mode" "$([[ $SYSTEM == 1 ]] && echo ", root:$SVC_USER")"
-		# A token passed in (--agent-token, SPARKLINE_AGENT_TOKEN, an existing agent.toml) is never printed.
-		sed -E 's/^((agent_)?token = ")[^<"][^"]*"/\1<hidden>"/; s/^/        | /'
+		# A token passed in (--agent-token, --read-token, env, an existing config) is never printed.
+		sed -E 's/^((agent_|read_)?token = ")[^<"][^"]*"/\1<hidden>"/; s/^/        | /'
 		return
 	fi
 	tmp=$(mktemp "$(dirname "$dst")/.install.XXXXXX")
@@ -390,7 +409,7 @@ config_dir() {
 }
 
 write_agent_config() {
-	local file token
+	local file token read_token="" read_token_line
 	file=$(p "$ETC/agent.toml")
 	say "Agent config $file"
 	if [[ -f $file ]]; then
@@ -398,9 +417,21 @@ write_agent_config() {
 		CONFIG_KEPT=1
 		[[ -z $BIND && -z $PORT ]] || warn "--bind/--port ignored: edit $ETC/agent.toml instead"
 		[[ -z $AGENT_TOKEN ]] || warn "--agent-token ignored: $ETC/agent.toml already has a token"
+		[[ -z $READ_TOKEN && $GEN_READ_TOKEN == 0 ]] ||
+			warn "--read-token/--generate-read-token ignored: edit $ETC/agent.toml instead"
 		return
 	fi
 	if [[ -n $AGENT_TOKEN ]]; then token=$AGENT_TOKEN; elif [[ $DRY_RUN == 1 ]]; then token="<generated>"; else token=$(new_token); fi
+	if [[ -n $READ_TOKEN ]]; then
+		read_token=$READ_TOKEN
+	elif [[ $GEN_READ_TOKEN == 1 ]]; then
+		if [[ $DRY_RUN == 1 ]]; then read_token="<generated>"; else read_token=$(new_token); fi
+	fi
+	if [[ -n $read_token ]]; then
+		read_token_line="read_token = \"$read_token\""
+	else
+		read_token_line='# read_token = ""'
+	fi
 	local peers_line='# peers = { spark2 = ["10.0.8.2", "10.0.9.2"] }'
 	[[ -z $PEERS ]] || peers_line="peers = $(peers_toml "$PEERS")"
 	write_file "$file" 0640 <<EOF
@@ -413,6 +444,8 @@ bind = "${BIND:-auto}"
 port = ${PORT:-9750}
 # Shared agent token: the console's agent_token must match it on every node.
 token = "$token"
+# Optional read-only bearer token (GET /api/v1/info, /snapshot, /history and WS /api/v1/stream only):
+$read_token_line
 data_dir = "$AGENT_DATA"
 
 # interval_ms = 1000          # 250..5000
@@ -616,7 +649,7 @@ install_agent() {
 	start_unit sparkline-agent.service
 	start_unit sparkline-update.path
 
-	local file url token
+	local file url
 	file=$(p "$ETC/agent.toml")
 	echo
 	say "sparkline-agent $([[ $CONFIG_KEPT == 1 ]] && echo updated || echo installed)$([[ $DRY_RUN == 1 ]] && echo " (dry run: nothing was changed)")"
@@ -625,8 +658,10 @@ install_agent() {
 	wait_healthy sparkline-agent.service "$url"
 	info "Agent URL:    $url"
 	if [[ $CONFIG_KEPT == 0 ]]; then
-		token=$(toml_get "$file" token)
-		info "Agent token:  $(show_secret "$token" "$file" token)"
+		token_line "Agent token:  " "$file" token
+		if [[ -n $(toml_get "$file" read_token) ]]; then
+			token_line "Read token:   " "$file" read_token
+		fi
 		info "Put this URL in the console's --nodes list, and the same token in the console's agent_token."
 		info "On every other node, pass the token through the environment (never on the command line, which sudo logs):"
 		info "  read -rs SPARKLINE_AGENT_TOKEN && export SPARKLINE_AGENT_TOKEN"

@@ -7,6 +7,15 @@ version. [docs/RELEASING.md](docs/RELEASING.md) says how to cut a release.
 
 ## [Unreleased]
 
+### Added
+
+- **Agent read-only token.** Optional `read_token` in `agent.toml` (or `SPARKLINE_READ_TOKEN` /
+  `--read-token`, at least 16 characters) opens `GET /api/v1/info`, `GET /api/v1/snapshot`,
+  `GET /api/v1/history`, and `WS /api/v1/stream` (`Authorization: Bearer` or `?token=`), while
+  `DELETE /api/v1/history`, `POST /api/v1/update`, and `/api/v1/bench/*` still require the full `token`.
+  Failed attempts share the 10-per-minute per-IP limit with `token`. `install.sh agent` accepts
+  `--generate-read-token`, `--read-token`, and `SPARKLINE_READ_TOKEN`.
+
 ## [0.2.0] - 2026-11-18
 
 ### Upgrading

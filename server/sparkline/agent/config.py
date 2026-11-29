@@ -35,6 +35,7 @@ class AgentConfig:
     bind: str = "auto"
     port: int = 9750
     token: str = ""
+    read_token: str = field(default="", repr=False)
     interval_ms: int = 1000
     data_dir: str = field(default_factory=default_data_dir)
     ring_seconds: int = 900
@@ -55,6 +56,10 @@ class AgentConfig:
             raise ValueError(f"interval_ms must be between 250 and 5000 (got {self.interval_ms})")
         if self.token and len(self.token) < 16:
             raise ValueError("token must be at least 16 characters (install.sh generates one)")
+        if not isinstance(self.read_token, str):
+            raise ValueError("read_token must be a string")
+        if self.read_token and len(self.read_token) < 16:
+            raise ValueError("read_token must be at least 16 characters")
         if not 1 <= self.port <= 65535:
             raise ValueError(f"port out of range: {self.port}")
         if self.ring_seconds < 10 or self.procs_interval_s < 1:
@@ -97,6 +102,7 @@ def env_overrides(env: Mapping[str, str]) -> dict:
     out: dict = {}
     for key, names in {
         "token": ("SPARKLINE_AGENT_TOKEN", "SPARKLINE_TOKEN"),
+        "read_token": ("SPARKLINE_READ_TOKEN",),
         "bind": ("SPARKLINE_BIND",),
         "port": ("SPARKLINE_PORT",),
         "data_dir": ("SPARKLINE_DATA_DIR",),
