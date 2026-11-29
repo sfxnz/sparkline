@@ -14,6 +14,7 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS serves (
   id TEXT PRIMARY KEY, status TEXT NOT NULL, created_ts REAL NOT NULL, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS serves_created ON serves(created_ts);
+CREATE INDEX IF NOT EXISTS serves_status ON serves(status);
 """
 
 

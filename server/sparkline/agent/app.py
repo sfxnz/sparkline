@@ -38,9 +38,13 @@ from . import recommend
 from .bench.runner import BenchRunner, Rejected
 from .sampler import Sampler
 from .serve import ServeRunner
+from .workload import WorkloadCoordinator
 
 PING_EVERY_S = 15.0
+WS_SEND_TIMEOUT_S = 10.0
 FAIL_LIMIT = 10  # wrong bearer tokens per minute per client IP (the console's sign-in limit)
+FAIL_WINDOW_S = 60.0
+MAX_FAILURE_HOSTS = 4096
 UPDATE_PATH_UNIT = Path("etc/systemd/system/sparkline-update.path")
 SERVE_ID = re.compile(r"[0-9a-z]{1,40}")  # as ServeStart.serve_id: it is written into a docker filter
 
@@ -50,7 +54,7 @@ def update_request_file(root: Path) -> Path | None:
     that install.sh agent installed under root, or None if there is no such unit."""
     try:
         unit = (root / UPDATE_PATH_UNIT).read_text()
-    except FileNotFoundError:
+    except OSError:
         return None
     m = re.search(r"^PathExists=(/\S+)$", unit, re.MULTILINE)
     return root / m[1].lstrip("/") if m else None
@@ -123,26 +127,52 @@ def create_app(
             close()
 
     app = FastAPI(title="sparkline-agent", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    coordinator = WorkloadCoordinator(sampler.node_id)
+    if bench is not None:
+        bench.bind_coordinator(coordinator)
+    if serve is not None:
+        serve.bind_coordinator(coordinator)
+    app.state.coordinator = coordinator
+
     failures: dict[str, deque[float]] = {}
 
-    def recent_failures(host: str) -> deque[float]:
-        """Wrong tokens from this client IP in the last minute (guessing the token is throttled)."""
-        now = time.time()
-        q = failures.setdefault(host, deque())
-        while q and q[0] < now - 60:
+    def _prune_failures(now: float) -> None:
+        cutoff = now - FAIL_WINDOW_S
+        stale = [h for h, q in failures.items() if not q or q[-1] < cutoff]
+        for h in stale:
+            del failures[h]
+        while len(failures) >= MAX_FAILURE_HOSTS:
+            failures.pop(next(iter(failures)))
+
+    def recent_failures(host: str, now: float) -> deque[float] | None:
+        """Wrong tokens from this client IP in the last minute, or None if none are active."""
+        q = failures.get(host)
+        if q is None:
+            return None
+        cutoff = now - FAIL_WINDOW_S
+        while q and q[0] < cutoff:
             q.popleft()
+        if not q:
+            del failures[host]
+            return None
         return q
 
     def token_check(host: str, got: str | None, *, allow_read: bool = False) -> int:
         """200, 401 (wrong or missing token, counted) or 429 (too many wrong tokens from this IP)."""
         if not token:
             return 200
-        q = recent_failures(host)
-        if len(q) >= FAIL_LIMIT:
+        now = time.monotonic()
+        q = recent_failures(host, now)
+        if q is not None and len(q) >= FAIL_LIMIT:
             return 429
         if _token_ok(token, got) or (allow_read and read_token and _token_ok(read_token, got)):
             return 200
-        q.append(time.time())
+        if q is None:
+            if len(failures) >= MAX_FAILURE_HOSTS:
+                _prune_failures(now)
+            q = deque()
+            failures[host] = q
+        q.append(now)
         return 401
 
     def _check_auth(request: Request, *, allow_read: bool) -> None:
@@ -206,7 +236,9 @@ def create_app(
     @app.post("/api/v1/update", dependencies=[Depends(auth)], status_code=202, response_model=None)
     async def request_update() -> dict | JSONResponse:
         """Ask this node's root helper to install the latest release. The request carries nothing else."""
-        request = update_request_file(update_root) if update_root is not None else None
+        request = (
+            await asyncio.to_thread(update_request_file, update_root) if update_root is not None else None
+        )
         if request is None:
             return problem(
                 501,
@@ -216,27 +248,8 @@ def create_app(
                     fix="Update it the way it was installed, or reinstall it with install.sh agent",
                 ),
             )
-        if bench is not None and bench.current is not None:
-            cur = bench.current.state
-            return problem(
-                409,
-                Problem(
-                    message=f"A benchmark is running on {sampler.node_id}",
-                    cause=f"{cur.bench_id} (run {cur.run_id}) is {cur.status}",
-                    fix="Update again when it finishes, or cancel it",
-                ),
-            )
-        starting = serve.current if serve is not None else None
-        if starting is not None and starting.status == "starting":
-            # The restart would end the start half-way. A recipe that already serves outlives it.
-            return problem(
-                409,
-                Problem(
-                    message=f"A recipe is starting on {sampler.node_id}",
-                    cause=f"{starting.owner}/{starting.repo} is at: {starting.phase}",
-                    fix="Update again when it serves, or stop it",
-                ),
-            )
+        if (busy := coordinator.check_update()) is not None:
+            return problem(409, busy)
         try:
             await asyncio.to_thread(write_request, request)
         except OSError as e:
@@ -264,25 +277,31 @@ def create_app(
                         fix=f"Type the commands shown for it on {sampler.node_id}",
                     ),
                 )
-            requests = recommend.request_dir(machine.root)
-            if requests is None:
-                return problem(501, recommend.no_helper(sampler.node_id))
-            if bench is not None and bench.current is not None:
-                cur = bench.current.state
+            try:
+                requests = await asyncio.to_thread(recommend.request_dir, machine.root)
+            except OSError as e:
                 return problem(
-                    409,
+                    500,
                     Problem(
-                        message=f"A benchmark is running on {sampler.node_id}",
-                        cause=f"{cur.bench_id} (run {cur.run_id}) is {cur.status}",
-                        fix="Change the setting when it finishes, or cancel it",
+                        message="Cannot check the tuning helper",
+                        cause=str(e),
+                        fix=f"Check permissions on /etc/systemd/system on {sampler.node_id}",
                     ),
                 )
+            if requests is None:
+                return problem(501, recommend.no_helper(sampler.node_id))
+            if (busy := coordinator.check_tune()) is not None:
+                return problem(409, busy)
             # The page offers Apply and Undo only where they fit. The node holds every caller to the same.
             if verb == "apply":
                 state, detail = await asyncio.to_thread(recommend.read, machine, rec.id)
                 refusal = recommend.cannot_apply(rec, sampler.node_id, state, detail)
             else:
-                refusal = None if machine.recorded(rec.id) else recommend.cannot_undo(rec, sampler.node_id)
+                refusal = (
+                    None
+                    if await asyncio.to_thread(machine.recorded, rec.id)
+                    else recommend.cannot_undo(rec, sampler.node_id)
+                )
             if refusal is not None:
                 return problem(409, refusal)
             try:
@@ -323,17 +342,6 @@ def create_app(
                 return JSONResponse(
                     {"problem": {"message": "Invalid benchmark request", "cause": str(e), "fix": ""}},
                     status_code=422,
-                )
-            starting = serve.current if serve is not None else None
-            if starting is not None and starting.status == "starting":
-                # The two would compete for the node's memory. A recipe that already serves can be measured.
-                return problem(
-                    409,
-                    Problem(
-                        message=f"A recipe is starting on {starting.node_id}",
-                        cause=f"{starting.repo} is at {starting.phase}",
-                        fix="Run the benchmark when it serves, or stop it on the Recipes page",
-                    ),
                 )
             try:
                 return await bench.start(req)
@@ -413,25 +421,33 @@ def create_app(
         q = sampler.subscribe()
 
         async def drain() -> None:  # read (and ignore) client messages so disconnects are noticed
-            with contextlib.suppress(WebSocketDisconnect):
+            with contextlib.suppress(WebSocketDisconnect, RuntimeError):
                 while True:
-                    await ws.receive_text()
+                    msg = await ws.receive()
+                    if msg["type"] == "websocket.disconnect":
+                        return
+
+        async def send_bounded(payload: str) -> None:
+            await asyncio.wait_for(ws.send_text(payload), timeout=WS_SEND_TIMEOUT_S)
 
         reader = asyncio.create_task(drain())
         try:
-            await ws.send_text('{"type":"hello","info":' + info().model_dump_json() + "}")
+            await send_bounded('{"type":"hello","info":' + info().model_dump_json() + "}")
             next_ping = time.monotonic() + PING_EVERY_S
             while not reader.done():
                 try:
                     msg = await asyncio.wait_for(q.get(), timeout=max(0.0, next_ping - time.monotonic()))
-                    await ws.send_text(msg)
                 except TimeoutError:
-                    await ws.send_text(f'{{"type":"ping","ts":{time.time():.3f}}}')
+                    await send_bounded(f'{{"type":"ping","ts":{time.time():.3f}}}')
                     next_ping = time.monotonic() + PING_EVERY_S
-        except (WebSocketDisconnect, RuntimeError):
+                else:
+                    await send_bounded(msg)
+        except (WebSocketDisconnect, RuntimeError, TimeoutError):
             pass
         finally:
             sampler.unsubscribe(q)
             reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await reader
 
     return app

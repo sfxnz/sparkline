@@ -2447,3 +2447,51 @@ async def test_catalog_flags_cpu_smoke_mode_only_where_it_applies(tmp_path):
     notes = {s.id: "SMOKE MODE" in s.description for s in await r.catalog()}
     assert notes == {b: b in ("gpu-matmul", "mem-bandwidth", "thermal-soak") for b in specs.REGISTRY}
     assert not any("SMOKE MODE" in s.description for s in await make_runner(tmp_path).catalog())
+
+
+async def test_cancel_dominates_timeout_in_execute(tmp_path):
+    started = asyncio.Event()
+
+    async def slow(job: Job, _p) -> None:
+        started.set()
+        try:
+            await asyncio.sleep(10)
+        finally:
+            await asyncio.sleep(0.05)
+
+    r = make_runner(tmp_path, {"cpu-throughput": slow})
+    r.timeout_s = 0.08
+    await r.start(req("r-dom"))
+    await started.wait()
+    # Cancel before timeout finishes cleanup: final status must be "cancelled", never "failed".
+    r.cancel("r-dom")
+    await r.current.task
+    st = r.get("r-dom")
+    assert st is not None and st.status == "cancelled"
+
+
+async def test_cancel_during_slow_env_probe_aborts_start_before_launching(tmp_path):
+    launched = False
+    in_probe = asyncio.Event()
+    release_probe = asyncio.Event()
+
+    async def slow_probe(fresh: bool = False) -> probes.Env:
+        in_probe.set()
+        await release_probe.wait()
+        return probes.Env()
+
+    async def never_run(job: Job, _p) -> None:
+        nonlocal launched
+        launched = True
+
+    r = make_runner(tmp_path, {"cpu-throughput": never_run})
+    r.env = slow_probe  # type: ignore[method-assign]
+    start_task = asyncio.create_task(r.start(req("r-pre")))
+    await in_probe.wait()
+    assert r.cancel("r-pre") is not None
+    release_probe.set()
+    st = await start_task
+    assert st.status == "cancelled"
+    assert launched is False
+    assert r.current is None
+    assert r.get("r-pre") is not None and r.get("r-pre").status == "cancelled"
