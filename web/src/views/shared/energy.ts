@@ -3,7 +3,7 @@
 import { andList, DASH, type Formatter } from '../../lib/format';
 import { gpuIndexes, gpuList } from '../../lib/gpu';
 import { gpuKey } from '../../lib/metrics';
-import type { NodeInfo } from '../../lib/types';
+import type { NodeInfo, Sample } from '../../lib/types';
 import type { LiveStore } from '../../store/live';
 
 const J_PER_KWH = 3.6e6;
@@ -79,9 +79,14 @@ export function historyPlusLive(resp: { ts: readonly number[]; resolution_s: num
   return (base ?? 0) + extra;
 }
 
-/** Energy counter keys for a node's GPUs. Empty when NodeInfo explicitly reports 0 GPUs; defaults to gpu0 before NodeInfo arrives. */
-export const energyKeys = (info: NodeInfo | null | undefined) =>
-  info && info.gpus.length === 0 ? [] : gpuIndexes(info).map((i) => gpuKey(i, 'energy_j'));
+/** Energy counter keys for a node's GPUs. Empty when NodeInfo explicitly reports 0 GPUs and the latest sample has none
+ *  either; defaults to gpu0 before NodeInfo arrives. */
+export const energyKeys = (info: NodeInfo | null | undefined, sample?: Sample | null) => {
+  if (info && info.gpus.length === 0) {
+    return sample?.gpu.length ? sample.gpu.map((g) => gpuKey(g.index, 'energy_j')) : [];
+  }
+  return gpuIndexes(info).map((i) => gpuKey(i, 'energy_j'));
+};
 
 /** historyPlusLive summed over several counters (one per GPU), or null when none of them has a reading. */
 export function sumCounters(resp: Parameters<typeof historyPlusLive>[0], keys: readonly string[], liveAfter: (key: string, ts: number) => readonly (number | null)[]): number | null {

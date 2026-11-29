@@ -153,6 +153,19 @@ const sameNodeStops = (a: Record<string, GpuStop[]>, b: Record<string, GpuStop[]
  */
 export function useEnergyToday(ids: readonly string[]): EnergyToday {
   const idsListKey = ids.join('\u0000');
+  // Observe live GPU indexes so nodes with empty info.gpus that still send GPU samples (minimal info / older agents)
+  // poll energy history as soon as their first sample arrives, while genuinely 0-GPU nodes stay silent.
+  const sampleGpuKey = useAcross(
+    ids,
+    () =>
+      ids
+        .map((id) => {
+          const g = liveStore.latest(id)?.gpu;
+          return g?.length ? g.map((x) => x.index).join(',') : '';
+        })
+        .join('\u0000'),
+    Object.is,
+  );
   // Narrow subscription: only re-render when energy keys, support flags, or node online status change.
   const metaKey = useCluster((s) =>
     ids
@@ -161,20 +174,19 @@ export function useEnergyToday(ids: readonly string[]): EnergyToday {
         const info = n?.info;
         const unsupported = gpuSetGap(info, 'energy_j', 'every') !== null;
         const keys = unsupported ? [] : energyKeys(info).filter(Boolean);
-        return `${id}\u0001${n?.status ?? ''}\u0001${String(n?.last_sample_ts ?? '')}\u0001${keys.join(',')}`;
+        return `${id}\u0001${n?.status ?? ''}\u0001${String(n?.last_sample_ts ?? '')}\u0001${unsupported ? '1' : '0'}\u0001${keys.join(',')}`;
       })
       .join('\u0000'),
   );
-  const fetchKey = useCluster((s) =>
-    ids
-      .flatMap((id) => {
-        const info = s.nodes[id]?.info;
-        if (gpuSetGap(info, 'energy_j', 'every') !== null) return [];
-        const keys = energyKeys(info).filter(Boolean);
-        return keys.length ? [`${id}\u0001${keys.join('\u0001')}`] : [];
-      })
-      .join('\u0000'),
-  );
+  const currentNodes = useCluster.getState().nodes;
+  const fetchKey = ids
+    .flatMap((id) => {
+      const info = currentNodes[id]?.info;
+      if (gpuSetGap(info, 'energy_j', 'every') !== null) return [];
+      const keys = energyKeys(info, liveStore.latest(id)).filter(Boolean);
+      return keys.length ? [`${id}\u0001${keys.join('\u0001')}`] : [];
+    })
+    .join('\u0000');
 
   // Per node: undefined = not loaded yet, null = history unavailable and nothing loaded before.
   const [bases, setBases] = useState<{ key: string; at: number; data: Record<string, HistoryResponse | null | undefined> }>({ key: '', at: 0, data: {} });
@@ -226,7 +238,7 @@ export function useEnergyToday(ids: readonly string[]): EnergyToday {
         const info = nodes[id]?.info;
         const r = data[id];
         if (!r || gpuSetGap(info, 'energy_j', 'every')) continue;
-        const keys = energyKeys(info).filter(Boolean);
+        const keys = energyKeys(info, liveStore.latest(id)).filter(Boolean);
         if (!keys.length) continue;
         const j = sumCounters(r, keys, (k, t) => liveStore.window(id, [k], t).values[0] ?? []);
         if (j === null) {
@@ -241,7 +253,7 @@ export function useEnergyToday(ids: readonly string[]): EnergyToday {
       return { joules: sum === null ? null : Math.round(sum / 360) * 360, empty: empty.join('\n'), stops };
     },
     (a, b) => a.joules === b.joules && a.empty === b.empty && sameNodeStops(a.stops, b.stops),
-    `${idsListKey}|${metaKey}|${bases.key}|${String(bases.at)}`,
+    `${idsListKey}|${sampleGpuKey}|${metaKey}|${bases.key}|${String(bases.at)}`,
   );
 
   const nodes = useCluster.getState().nodes;

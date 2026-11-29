@@ -1,4 +1,4 @@
-import { act, render, screen } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Router } from 'wouter';
 import { memoryLocation } from 'wouter/memory-location';
@@ -14,6 +14,7 @@ import { liveStore } from '../store/live';
 import { dispatch } from '../store/session';
 import { useUi } from '../store/ui';
 import { serve } from '../views/recipes/fixtures';
+import { CommandPaletteSlot } from './App';
 import { CommandPalette } from './CommandPalette';
 import { ConnectionIndicator, connectionLabel } from './ConnectionIndicator';
 import { problemCopy } from './ConnectionProblem';
@@ -245,6 +246,53 @@ describe('CommandPalette', () => {
     act(() => { useUi.getState().setPalette(true); });
     await user.type(screen.getByRole('combobox', { name: /Search views/ }), 'getting started');
     expect(screen.queryByRole('option', { name: /Open getting started/ })).toBeNull();
+    act(() => { useUi.getState().setPalette(false); });
+  });
+});
+
+describe('CommandPaletteSlot', () => {
+  it('warms the palette chunk on mount so opening it is synchronous', async () => {
+    useUi.getState().setPalette(false);
+    useCluster.getState().setHello(cluster);
+    const load = vi.fn(() => Promise.resolve(CommandPalette));
+    render(
+      <Router hook={memoryLocation({ path: '/' }).hook}>
+        <CommandPaletteSlot load={load} />
+      </Router>,
+    );
+    expect(load).toHaveBeenCalledTimes(1);
+    await act(async () => { await Promise.resolve(); });
+    act(() => { useUi.getState().setPalette(true); });
+    expect(screen.getByRole('combobox', { name: /Search views/ })).toHaveFocus();
+    act(() => { useUi.getState().setPalette(false); });
+  });
+
+  it('resets modal state on chunk error and retries cleanly on the next open', async () => {
+    useUi.getState().setPalette(false);
+    useCluster.getState().setHello(cluster);
+    let attempt = 0;
+    const load = vi.fn(() => {
+      attempt++;
+      return attempt < 3 ? Promise.reject(new Error('chunk failed')) : Promise.resolve(CommandPalette);
+    });
+    render(
+      <Router hook={memoryLocation({ path: '/' }).hook}>
+        <CommandPaletteSlot load={load} />
+      </Router>,
+    );
+    // Initial mount attempt fails once and does not loop while closed.
+    await waitFor(() => { expect(load).toHaveBeenCalledTimes(1); });
+    expect(useUi.getState().modal).toBe('none');
+
+    // First Ctrl+K retries, fails again, and closes the modal so shortcuts stay unblocked.
+    act(() => { useUi.getState().setPalette(true); });
+    await waitFor(() => { expect(load).toHaveBeenCalledTimes(2); });
+    await waitFor(() => { expect(useUi.getState().modal).toBe('none'); });
+
+    // Second Ctrl+K retries once network recovers and opens the palette.
+    act(() => { useUi.getState().setPalette(true); });
+    expect(await screen.findByRole('combobox', { name: /Search views/ })).toBeInTheDocument();
+    expect(load).toHaveBeenCalledTimes(3);
     act(() => { useUi.getState().setPalette(false); });
   });
 });

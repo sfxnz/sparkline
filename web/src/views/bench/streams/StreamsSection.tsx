@@ -4,7 +4,7 @@
 // (or, when the run recorded none, the last snapshot's). Runs without stream data (older runs and agents, or a run that failed before streaming) render
 // nothing, and the run view's own panels explain them.
 import { ChevronRight } from 'lucide-react';
-import { useMemo, useState, type ReactNode } from 'react';
+import { Fragment, useMemo, useState, type ReactNode } from 'react';
 import { Panel } from '../../../design/components/Panel';
 import { SegmentedControl } from '../../../design/components/SegmentedControl';
 import type { BenchRun, RunStatus } from '../../../lib/types';
@@ -61,11 +61,11 @@ export function StreamsSection({ run }: { run: BenchRun }) {
   const timelines = detail?.timelines ?? [];
   // The node picker rides on the first panel; the others follow it.
   return (
-    <>
-      {sweep ? <SweepPanel key={node} levels={levels} planned={planned} status={run.status} actions={picker} /> : null}
-      {timelines.length ? <TimelinePanel key={node} timelines={timelines} actions={sweep ? null : picker} /> : null}
-      {live?.streams.length ? <FinalOutputs key={node} snap={live} status={run.status} sweep={planned.length > 1} actions={sweep || timelines.length ? null : picker} modelled={modelled} /> : null}
-    </>
+    <Fragment key={node}>
+      {sweep ? <SweepPanel levels={levels} planned={planned} status={run.status} actions={picker} /> : null}
+      {timelines.length ? <TimelinePanel timelines={timelines} actions={sweep ? null : picker} /> : null}
+      {live?.streams.length ? <FinalOutputs snap={live} status={run.status} sweep={planned.length > 1} actions={sweep || timelines.length ? null : picker} modelled={modelled} /> : null}
+    </Fragment>
   );
 }
 

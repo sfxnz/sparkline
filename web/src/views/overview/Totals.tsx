@@ -138,6 +138,10 @@ export function Totals() {
   const energyExcl = [...new Set([...energyGaps.excl, ...energy.missing])];
   const powerOnly = power.excl.filter((id) => !energyExcl.includes(id));
   const nowExcl = powerOnly.length ? `Now ${excl(powerOnly)}\u00a0· ` : '';
+  // When energy.joules is null, the fallback only lists energyGaps.excl (not energy.missing), so keep any power-excluded
+  // node not already named in energyGaps.excl in the "Now excl." prefix.
+  const fallbackPowerOnly = power.excl.filter((id) => !energyGaps.excl.includes(id));
+  const fallbackNowExcl = fallbackPowerOnly.length ? `Now ${excl(fallbackPowerOnly)}\u00a0· ` : '';
   const today = (prefix: string) =>
     energy.joules === null ? null : (
       <span className="num">
@@ -162,7 +166,7 @@ export function Totals() {
           format={wattsParts}
           {...staleProps}
           unsupported={power.gap}
-          footer={energy.loading ? <Skeleton width={150} height={12} /> : (today(nowExcl) ?? `${nowExcl}Energy today unavailable${exclText(energyGaps.excl)}`)}
+          footer={energy.loading ? <Skeleton width={150} height={12} /> : (today(nowExcl) ?? `${fallbackNowExcl}Energy today unavailable${exclText(energyGaps.excl)}`)}
           gapFooter={today('')}
         />
         <Stat

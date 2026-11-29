@@ -237,6 +237,45 @@ describe('after the run', () => {
     expect(screen.queryByRole('radiogroup', { name: 'Level' })).toBeNull();
     expect(screen.getByRole('region', { name: 'Final outputs' })).toHaveTextContent('when the run finished');
   });
+
+  it('renders exactly one Stream timeline landmark across updates and node switches (no duplicate keys)', () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const sim2 = simulate({ concurrency: 16, sweep: true, requests: 8, maxTokens: 64, seed: 23 });
+      const makeRun = (progress: number): BenchRun => {
+        const base = llmRun({ status: 'succeeded', progress, params: params(32, true), live: sim.liveAt(sim.duration), detail: sim.detail() });
+        return {
+          ...base,
+          nodes: ['spark1', 'ws1'],
+          node_states: {
+            ...base.node_states,
+            ws1: nodeState({ node_id: 'ws1', status: 'succeeded', live: sim2.liveAt(sim2.duration), detail: sim2.detail() }),
+          },
+        };
+      };
+      const { rerender } = show(makeRun(1));
+      expect(screen.getAllByRole('region', { name: 'Concurrency sweep' })).toHaveLength(1);
+      expect(screen.getAllByRole('region', { name: 'Stream timeline' })).toHaveLength(1);
+      expect(screen.getAllByRole('region', { name: 'Final outputs' })).toHaveLength(1);
+
+      // Re-render with updated run props and switch nodes back and forth.
+      rerender(<StreamsSection run={makeRun(1)} />);
+      expect(screen.getAllByRole('region', { name: 'Stream timeline' })).toHaveLength(1);
+
+      fireEvent.click(screen.getByRole('radio', { name: 'ws1' }));
+      expect(screen.getAllByRole('region', { name: 'Concurrency sweep' })).toHaveLength(1);
+      expect(screen.getAllByRole('region', { name: 'Stream timeline' })).toHaveLength(1);
+      expect(screen.getAllByRole('region', { name: 'Final outputs' })).toHaveLength(1);
+
+      fireEvent.click(screen.getByRole('radio', { name: 'spark1' }));
+      expect(screen.getAllByRole('region', { name: 'Stream timeline' })).toHaveLength(1);
+
+      const dupKeyWarnings = errSpy.mock.calls.filter((args) => args.some((a) => typeof a === 'string' && a.includes('same key')));
+      expect(dupKeyWarnings).toEqual([]);
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
 });
 
 describe('llm-showcase', () => {

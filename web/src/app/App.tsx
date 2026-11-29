@@ -16,24 +16,44 @@ import { ShortcutsHelp } from './ShortcutsHelp';
 /** Animation features are a separate chunk: the first paint does not wait for them (m.* render static until loaded). */
 const loadMotionFeatures = () => import('./motionFeatures').then((mod) => mod.default);
 
-/** Lazy-loaded CommandPalette that retries cleanly after a transient chunk error instead of staying permanently disabled. */
-function CommandPaletteSlot() {
+let paletteLoad: Promise<ComponentType> | null = null;
+function loadCommandPalette(): Promise<ComponentType> {
+  paletteLoad ??= import('./CommandPalette').then(
+    (mod) => mod.CommandPalette,
+    (err: unknown) => {
+      paletteLoad = null;
+      throw err;
+    },
+  );
+  return paletteLoad;
+}
+
+/** Lazy-loaded CommandPalette: starts fetching after mount so Ctrl+K opens synchronously without adding to startup JS,
+ *  and retries on the next open if a transient chunk error failed the initial fetch. */
+export function CommandPaletteSlot({ load = loadCommandPalette }: { load?: () => Promise<ComponentType> }) {
   const open = useUi((s) => s.modal === 'palette');
   const [Loaded, setLoaded] = useState<ComponentType | null>(null);
+  const [failed, setFailed] = useState(false);
 
   useEffect(() => {
-    if (!open || Loaded) return;
+    if (Loaded) return;
+    if (failed && !open) return;
     let active = true;
-    import('./CommandPalette').then(
-      (mod) => {
-        if (active) setLoaded(() => mod.CommandPalette);
+    load().then(
+      (Comp) => {
+        if (active) {
+          setLoaded(() => Comp);
+          setFailed(false);
+        }
       },
       () => {
-        if (active) useUi.getState().setPalette(false);
+        if (!active) return;
+        setFailed(true);
+        if (useUi.getState().modal === 'palette') useUi.getState().setPalette(false);
       },
     );
     return () => { active = false; };
-  }, [open, Loaded]);
+  }, [open, Loaded, failed, load]);
 
   return Loaded ? <Loaded /> : null;
 }
