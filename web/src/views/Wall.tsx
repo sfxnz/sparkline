@@ -6,12 +6,11 @@ import { AnimatedNumber } from '../design/components/AnimatedNumber';
 import { Button } from '../design/components/Button';
 import { StatusPill } from '../design/components/StatusPill';
 import { springs } from '../design/motion';
+import { useNow } from '../design/useNow';
 import { DASH, formatDuration, wattsParts } from '../lib/format';
 import { serverNow, useCluster } from '../store/cluster';
 import { useConnection } from '../store/connection';
 import { useEvents } from '../store/events';
-import { SeverityBadge } from './alerts/parts/SeverityBadge';
-import { useTick } from './alerts/parts/tick';
 import { clusterGpuNow, shallowEqual, useAcross, useClusterHealth, useOnlineIds } from './overview/hooks';
 import { excl } from './shared/totalGap';
 import { tickerAlerts, wallColumns } from './wall/model';
@@ -84,11 +83,13 @@ const liveNodes = (n: number) => (n === 1 ? '1 live node' : `${String(n)} live n
 /** Cluster-wide GPU load and GPU-rail power, from the nodes that are live right now. */
 function ClusterLine() {
   const ids = useOnlineIds();
-  const nodes = useCluster((s) => s.nodes);
+  const nodesKey = useCluster((s) =>
+    ids.map((id) => `${id}:${s.nodes[id]?.info?.gpus.length ?? -1}:${s.nodes[id]?.info?.unsupported.length ?? 0}`).join('|'),
+  );
   const v = useAcross(
     ids,
     () => {
-      const now = clusterGpuNow(ids, nodes);
+      const now = clusterGpuNow(ids, useCluster.getState().nodes);
       return {
         util: now.util === null ? null : Math.round(now.util),
         power: now.power === null ? null : Math.round(now.power * 2) / 2,
@@ -100,7 +101,7 @@ function ClusterLine() {
       };
     },
     shallowEqual,
-    Object.keys(nodes).join(),
+    nodesKey,
   );
   if (!ids.length) return <p className="wall-hero__line">No live data</p>;
   const across = v.utilNodes === ids.length ? liveNodes(ids.length) : `${String(v.utilNodes)} of ${liveNodes(ids.length)}`;
@@ -128,8 +129,9 @@ function ClusterLine() {
   );
 }
 
+/** Shows hours & minutes only: ticks every 15 s on the shared visibility-aware clock instead of 1 Hz. */
 function WallClock() {
-  const now = useTick(1000);
+  const now = useNow(15_000);
   const d = new Date(now);
   const time = d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
   const date = d.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
@@ -152,6 +154,18 @@ function WaitingTile() {
 
 const CYCLE_MS = 8000;
 
+/** Quiet footer only calls `useClusterHealth()` when there are no open alerts to display. */
+function QuietTicker() {
+  const health = useClusterHealth();
+  const clear = health.status === 'healthy';
+  return (
+    <footer className={`wall-ticker wall-ticker--quiet${clear ? '' : ' wall-ticker--pending'}`}>
+      {clear ? <CircleCheck className="wall-ticker__ok" aria-hidden="true" /> : <Clock className="wall-ticker__wait" aria-hidden="true" />}
+      <span>{clear ? 'No open alerts' : 'No open alerts yet'}</span>
+    </footer>
+  );
+}
+
 /** Open alerts, one at a time, changing calmly every 8 s. Visual only: alerts are announced once by the app. */
 function AlertTicker() {
   const events = useEvents((s) => s.events);
@@ -163,22 +177,14 @@ function AlertTicker() {
     const t = setInterval(next, CYCLE_MS);
     return () => { clearInterval(t); };
   }, [alerts.length, next]);
-  useTick(10_000);
-  const health = useClusterHealth();
+  useNow(10_000, alerts.length > 0);
 
-  if (!alerts.length) {
-    // The all-clear only when the hero agrees: a node can be offline or flagged before its alert rule fires.
-    const clear = health.status === 'healthy';
-    return (
-      <footer className={`wall-ticker wall-ticker--quiet${clear ? '' : ' wall-ticker--pending'}`}>
-        {clear ? <CircleCheck className="wall-ticker__ok" aria-hidden="true" /> : <Clock className="wall-ticker__wait" aria-hidden="true" />}
-        <span>{clear ? 'No open alerts' : 'No open alerts yet'}</span>
-      </footer>
-    );
-  }
+  if (!alerts.length) return <QuietTicker />;
+
   const i = index % alerts.length;
   const a = alerts[i];
   if (!a) return null;
+  const pillStatus = a.severity === 'critical' ? 'critical' : a.severity === 'warning' ? 'warning' : 'unknown';
   return (
     <footer className="wall-ticker">
       <span className="wall-ticker__count num">
@@ -187,7 +193,9 @@ function AlertTicker() {
       </span>
       <AnimatePresence mode="wait" initial={false}>
         <m.div key={a.id} className="wall-ticker__item" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={springs.gentle}>
-          <span className="wall-ticker__sev"><SeverityBadge severity={a.severity} size="md" /></span>
+          <span className="wall-ticker__sev">
+            <StatusPill status={pillStatus} label={a.severity === 'info' ? 'Info' : undefined} size="md" />
+          </span>
           <span className="wall-ticker__title">{a.title}</span>
           <span className="wall-ticker__detail">{a.detail}</span>
           <span className="wall-ticker__since num">{serverNow() - a.ts < 5 ? 'just now' : `for ${formatDuration(serverNow() - a.ts)}`}</span>

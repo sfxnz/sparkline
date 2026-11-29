@@ -1,3 +1,4 @@
+import { nicModel } from '../../../lib/interconnect';
 import type { NodeInfo, SensorInfo } from '../../../lib/types';
 
 export type GroupId = 'gpu' | 'soc' | 'nvme' | 'nic' | 'other';
@@ -23,11 +24,22 @@ const GROUPS: readonly { id: GroupId; title: string }[] = [
   { id: 'gpu', title: 'GPU' },
   { id: 'soc', title: 'SoC · ACPI zones' },
   { id: 'nvme', title: 'NVMe' },
-  { id: 'nic', title: 'ConnectX-7' },
+  { id: 'nic', title: 'Network' },
   { id: 'other', title: 'Other sensors' },
 ];
 
 const groupOf = (s: SensorInfo): GroupId => (s.group === 'soc' || s.group === 'nvme' || s.group === 'nic' ? s.group : s.group === 'gpu' ? 'gpu' : 'other');
+
+/** Title for the NIC sensor group: the node's interconnect NIC model, else a model shared by the NIC sensor labels
+ *  (e.g. "ConnectX-7 ASIC" -> "ConnectX-7"), else "Network". */
+function nicGroupTitle(info: NodeInfo, sensors: readonly Sensor[]): string {
+  const model = nicModel(info.net);
+  if (model) return model;
+  const firstWords = new Set(sensors.map((s) => s.label.trim().split(/\s+/)[0] ?? '').filter(Boolean));
+  const [only] = firstWords;
+  if (firstWords.size === 1 && only && /ConnectX|E8\d\d|BlueField/i.test(only)) return only;
+  return 'Network';
+}
 
 /** Sensors by group in display order (GPU first), empty groups dropped. GPU temperatures come from NodeInfo.gpus. */
 export function buildGroups(info: NodeInfo | null | undefined): SensorGroup[] {
@@ -45,7 +57,11 @@ export function buildGroups(info: NodeInfo | null | undefined): SensorGroup[] {
   for (const s of info.sensors) {
     by.get(groupOf(s))?.push({ key: `temp.${s.id}`, label: s.label, limit: s.crit_c, limitLabel: 'critical', hardLimit: null });
   }
-  return GROUPS.map((g) => ({ ...g, sensors: by.get(g.id) ?? [] })).filter((g) => g.sensors.length > 0);
+  return GROUPS.map((g) => {
+    const sensors = by.get(g.id) ?? [];
+    const title = g.id === 'nic' && sensors.length ? nicGroupTitle(info, sensors) : g.title;
+    return { id: g.id, title, sensors };
+  }).filter((g) => g.sensors.length > 0);
 }
 
 /** Reads the latest value of a metric key (from the LiveStore, which also holds seeded history). */
@@ -70,7 +86,7 @@ export function chartSensors(group: SensorGroup, read: Reader): Sensor[] {
   return scored
     .sort((a, b) => b.c - a.c || a.i - b.i)
     .slice(0, MAX_CHART_SERIES)
-    .sort((a, b) => a.i - b.i) // keep sensor order so colours follow the sensor, not its rank
+    .sort((a, b) => a.i - b.i)
     .map((x) => x.s);
 }
 

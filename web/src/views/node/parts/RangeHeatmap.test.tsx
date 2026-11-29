@@ -1,4 +1,5 @@
 import { act, render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { api } from '../../../lib/api';
 import type { CoreInfo } from '../../../lib/types';
 import { useCluster } from '../../../store/cluster';
@@ -44,11 +45,27 @@ describe('RangeHeatmap on a history range', () => {
     expect(screen.queryByRole('button', { name: /Couldn’t refresh/ })).toBeNull();
   });
 
-  it('offers Retry when the first load fails', async () => {
-    vi.spyOn(api, 'history').mockRejectedValue(new Error('timed out'));
+  it('offers Retry when the first load fails and invalidates only this (node, range)', async () => {
+    const spy = vi.spyOn(api, 'history')
+      .mockResolvedValueOnce({ node_id: 'other', resolution_s: 60, ts: [now - 60], series: { 'cpu.util': [10] }, min: {}, max: {} })
+      .mockRejectedValueOnce(new Error('timed out'))
+      .mockResolvedValueOnce(resp);
+    await historyCache.load('other', ['cpu.util'], '24h', now);
+    const invalidate = vi.spyOn(historyCache, 'invalidate');
+    const clear = vi.spyOn(historyCache, 'clear');
     render(<RangeHeatmap node={NODE} cores={cores} cpuModel="" />);
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    const retry = screen.getByRole('button', { name: 'Retry' });
+    expect(retry).toBeInTheDocument();
     expect(screen.queryByRole('img')).toBeNull();
+
+    await userEvent.click(retry);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(invalidate).toHaveBeenCalledWith(NODE, '24h');
+    expect(clear).not.toHaveBeenCalled();
+    expect(screen.getByRole('img')).toBeInTheDocument();
+    // Cached entry for 'other' remained intact.
+    await historyCache.load('other', ['cpu.util'], '24h', now);
+    expect(spy).toHaveBeenCalledTimes(3);
   });
 });

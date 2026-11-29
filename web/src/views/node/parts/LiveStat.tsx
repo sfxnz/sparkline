@@ -1,3 +1,5 @@
+// Unified LiveStat for all node tabs: binds one Stat leaf to either a Sample selector, a flattened metric key(s),
+// or a derived flattened-key function. Shows skeletons while waiting, keeps last known values dimmed when stale.
 import { ChevronRight } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { Link } from 'wouter';
@@ -7,34 +9,73 @@ import type { NotReported } from '../../../lib/capabilities';
 import type { Formatter } from '../../../lib/format';
 import type { Sample } from '../../../lib/types';
 import { liveStore, useLatest } from '../../../store/live';
-import { lastKnownValue } from '../../shared/live';
-import { useRerenderOnBufferWrite, useFreshness } from './hooks';
+import { lastKnownValue, useNodeFreshness } from '../../shared/live';
+import { useDerived, useRerenderOnBufferWrite, type KeyGetter } from './hooks';
 
-interface Props {
+const selectNone = () => null;
+
+export interface LiveStatProps {
   nodeId: string;
   label: string;
-  /** Must be a stable function (module scope or memoised): it is the subscription's identity. */
-  select: (s: Sample | null) => number | null;
   format: Formatter;
-  /** Flattened metric key(s) (summed) to fall back on when no full sample has arrived since the page loaded
-   *  but the ring buffer holds recent history, e.g. opening an offline node: its last known value, dimmed. */
+  /** Stable Sample selector (module scope or memoised) for sample-based readings. */
+  select?: (s: Sample | null) => number | null;
+  /** Flattened metric key(s) (summed): primary source when `select`/`derive` omitted, or offline fallback for `select`. */
   metric?: string | readonly string[];
+  /** Value derived from several flattened keys (last known values). */
+  derive?: (get: KeyGetter) => number | null;
+  /** Force the dimmed "updated X ago" state (e.g. this collector is failing while the node is fine). */
+  stale?: boolean;
+  /** When the value went stale, if not at the node's last sample. */
+  updatedAt?: number | null;
   unsupported?: NotReported | null;
   /** Makes the whole stat a link to the tab with the detail. */
   href?: string;
-  /** Secondary line under the value; receives the current value. */
-  footer?: (value: number | null) => ReactNode;
+  /** Secondary line under the value; accepts a ReactNode or a render function receiving the current value. */
+  footer?: ReactNode | ((value: number | null) => ReactNode);
   size?: 'md' | 'lg';
 }
 
-/** A Stat bound to one value of the node's latest sample: only this leaf re-renders when that value changes.
- *  Skeleton until the first sample; when the node goes quiet it keeps the last value, dimmed, with its age. */
-export function LiveStat({ nodeId, label, select, format, metric, unsupported, href, footer, size }: Props) {
-  const live = useLatest(nodeId, select);
-  const { stale, waiting } = useFreshness(nodeId);
-  const fallback = live === null && stale && metric !== undefined;
+export function LiveStat({
+  nodeId,
+  label,
+  select,
+  format,
+  metric,
+  derive,
+  stale: forceStale,
+  updatedAt,
+  unsupported,
+  href,
+  footer,
+  size,
+}: LiveStatProps) {
+  const { stale: nodeStale, hasData, waiting } = useNodeFreshness(nodeId);
+  const live = useLatest(nodeId, select ?? selectNone);
+  const useBufferPrimary = !select;
+  const derived = useDerived(
+    nodeId,
+    useBufferPrimary
+      ? (derive ?? ((get) => {
+          if (!metric) return null;
+          if (typeof metric === 'string') return get(metric);
+          if (!metric.length) return null;
+          let sum = 0;
+          for (const k of metric) {
+            const v = get(k);
+            if (v === null) return null;
+            sum += v;
+          }
+          return sum;
+        }))
+      : selectNone,
+  );
+
+  const fallback = !useBufferPrimary && live === null && nodeStale && metric !== undefined;
   useRerenderOnBufferWrite(nodeId, fallback);
-  const value = live ?? (fallback ? lastKnownValue(nodeId, metric) : null);
+  const value = useBufferPrimary ? derived : (live ?? (fallback ? lastKnownValue(nodeId, metric) : null));
+
+  const isStale = !unsupported && (nodeStale || Boolean(forceStale));
 
   if (waiting && !unsupported) {
     return (
@@ -46,19 +87,23 @@ export function LiveStat({ nodeId, label, select, format, metric, unsupported, h
     );
   }
 
+  const resolvedFooter = typeof footer === 'function' ? footer(value) : footer;
+  const lastTs = isStale ? (updatedAt ?? liveStore.lastTs(nodeId)) : null;
+
   const stat = (
     <Stat
       label={label}
       value={value}
       format={format}
-      stale={stale}
-      updatedAt={stale ? liveStore.lastTs(nodeId) : null}
+      stale={isStale}
+      updatedAt={lastTs}
       unsupported={unsupported}
-      reporting={!stale}
-      footer={footer?.(value)}
+      reporting={!isStale && (select ? true : hasData)}
+      footer={resolvedFooter}
       size={size}
     />
   );
+
   if (!href || unsupported) return stat;
   return (
     <Link href={href} className="nstat-link">

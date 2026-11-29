@@ -4,6 +4,7 @@ import { Skeleton } from '../../design/components/Skeleton';
 import { StatusPill } from '../../design/components/StatusPill';
 import { wattsParts } from '../../lib/format';
 import { gpuProcessesGap, gpusWithUnknownProcesses } from '../../lib/gpu';
+import { isNewNode, needsSetup } from '../../lib/onboarding';
 import { quietGpusOf } from '../../store/attention';
 import { useCluster } from '../../store/cluster';
 import { liveStore } from '../../store/live';
@@ -33,10 +34,15 @@ export function Hero() {
 /** "Serving X across 2 nodes · GPU 91% at 58 W". Re-renders when the words change; numbers animate in place. */
 function Activity() {
   const online = useOnlineIds();
-  const nodes = useCluster((s) => s.nodes);
+  const nodesKey = useCluster((s) =>
+    Object.values(s.nodes)
+      .map((n) => `${n.node_id}:${n.status}:${isNewNode(n) ? '1' : '0'}:${needsSetup(n) ? '1' : '0'}:${n.info?.gpus.length ?? -1}:${n.info?.unsupported.length ?? 0}`)
+      .join('|'),
+  );
   const a = useAcross(
     online,
     () => {
+      const nodes = useCluster.getState().nodes;
       const now = clusterGpuNow(online, nodes);
       return {
         workload: workloadSentence(online.map((id) => {
@@ -53,11 +59,11 @@ function Activity() {
       };
     },
     shallowEqual,
-    Object.keys(nodes).join(),
+    nodesKey,
   );
 
   if (!online.length) {
-    const waiting = waitingLine(Object.values(nodes));
+    const waiting = waitingLine(Object.values(useCluster.getState().nodes));
     return <p className={`ov-hero__activity${waiting ? '' : ' ov-dim'}`}>{waiting ?? 'No node is reporting live data.'}</p>;
   }
   if (a.util === null && a.workload === null) {

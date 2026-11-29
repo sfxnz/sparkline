@@ -210,3 +210,51 @@ describe('Processes tab while some of the GPUs send nothing', () => {
     expect(subtitle()).toHaveTextContent(/^The 3 biggest consumers · 2 on the GPU using 84\.0 GiB$/);
   });
 });
+
+describe('Processes F2 regressions: per-node filter, GPU count consistency and collector errors', () => {
+  beforeEach(() => {
+    sessionStorage.clear();
+    liveStore.removeNode(NODE);
+    liveStore.removeNode('ptest2');
+    useCluster.setState({
+      clockOffset: 0,
+      nodes: {
+        [NODE]: node,
+        ptest2: { ...node, node_id: 'ptest2' },
+      },
+    });
+    useConnection.setState({ status: 'live', everLive: true });
+  });
+
+  it('scopes the search filter per node so switching nodes does not hide processes', async () => {
+    push(PROCS);
+    act(() => {
+      liveStore.pushSample({ ...base, node_id: 'ptest2', ts: ++ts, procs: [proc(99, { name: 'llama-server', gpu_mem: 10 * GiB })] });
+      liveStore.flush();
+    });
+    const { rerender } = render(<Processes nodeId={NODE} />);
+    await userEvent.type(screen.getByRole('searchbox', { name: 'Filter processes' }), 'deepseek');
+    expect(bodyRows()).toHaveLength(1);
+
+    rerender(<Processes nodeId="ptest2" />);
+    expect(screen.getByRole('searchbox', { name: 'Filter processes' })).toHaveValue('');
+    expect(bodyRows()).toHaveLength(1);
+    expect(bodyRows()[0]).toHaveTextContent('llama-server');
+  });
+
+  it('ignores zero-byte gpu_mem in the GPU process count and renders procs collector errors', () => {
+    act(() => {
+      liveStore.pushSample({
+        ...base,
+        node_id: NODE,
+        ts: ++ts,
+        procs: [proc(1, { name: 'idle-cuda', gpu_mem: 0 }), proc(2, { name: 'vllm', gpu_mem: 10 * GiB })],
+        errors: { procs: 'Permission denied scanning /proc' },
+      });
+      liveStore.flush();
+    });
+    render(<Processes nodeId={NODE} />);
+    expect(screen.getByText(/1 on the GPU using 10\.0 GiB/)).toBeInTheDocument();
+    expect(screen.getByText(/Permission denied scanning \/proc/)).toBeInTheDocument();
+  });
+});

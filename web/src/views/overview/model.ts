@@ -8,15 +8,11 @@ import { gpuKey } from '../../lib/metrics';
 import { couldNotConnect, isNewNode, needsSetup } from '../../lib/onboarding';
 import type { Event, NetIfInfo, NodeInfo, NodeState, NodeStatus, ProcSample } from '../../lib/types';
 import { linkRecoveries } from '../alerts/model';
+import { listNodes } from '../shared/live';
+
+export { listNodes };
 
 // ------------------------------------------------------------------------------------------------ wording helpers
-
-/** "spark1", "spark1 and spark2", "spark1, spark2 and spark3", "4 nodes". */
-export function listNodes(ids: readonly string[]): string {
-  if (ids.length > 3) return `${ids.length} nodes`;
-  if (ids.length <= 1) return ids[0] ?? '';
-  return `${ids.slice(0, -1).join(', ')} and ${ids[ids.length - 1] ?? ''}`;
-}
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 const isAre = (ids: readonly string[]) => (ids.length === 1 ? 'is' : 'are');

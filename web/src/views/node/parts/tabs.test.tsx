@@ -386,3 +386,36 @@ describe('Summary tab', () => {
     expect(panel).not.toHaveTextContent('Not collected yet');
   });
 });
+
+describe('Track F2 regressions: offline empty states, collector errors and 0-GPU nodes', () => {
+  it('never renders infinite aria-busy skeletons on CPU, Network, or Storage when an offline node has no seeded history', () => {
+    useCluster.setState({ nodes: { [NODE]: state('offline') } });
+    for (const [el, title] of [
+      [<Cpu key="cpu" nodeId={NODE} />, `No CPU readings from ${NODE} yet`],
+      [<Network key="net" nodeId={NODE} />, `No network readings from ${NODE} yet`],
+      [<Storage key="st" nodeId={NODE} />, `No storage readings from ${NODE} yet`],
+    ] as const) {
+      const { container, unmount } = render(el);
+      expect(screen.getByText(title)).toBeInTheDocument();
+      expect(container.querySelector('[aria-busy="true"]')).toBeNull();
+      unmount();
+    }
+  });
+
+  it('shows collector error banners on CPU and Network tabs', () => {
+    push(sample({ errors: { cpu: 'Failed to read /proc/stat', net: 'Failed to read /proc/net/dev' } }));
+    const { unmount } = render(<Cpu nodeId={NODE} />);
+    expect(screen.getByText(/Failed to read \/proc\/stat/)).toBeInTheDocument();
+    unmount();
+    render(<Network nodeId={NODE} />);
+    expect(screen.getByText(/Failed to read \/proc\/net\/dev/)).toBeInTheDocument();
+  });
+
+  it('renders an empty state instead of SingleGpu index 0 on a 0-GPU node', () => {
+    useCluster.setState({ nodes: { [NODE]: { ...state('online'), info: { ...info, gpus: [] } } } });
+    push(sample({ gpu: [] }));
+    render(<Gpu nodeId={NODE} />);
+    expect(screen.getByText(`No GPUs reported on ${NODE}`)).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Clock limits' })).toBeNull();
+  });
+});
