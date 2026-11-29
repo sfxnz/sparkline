@@ -1119,6 +1119,43 @@ describe("the cluster's GPU energy today names each node it cannot count", () =>
     showQuiet([[gb10('spark1'), gb10Reading, null], [gb10('spark2'), gb10Reading, null]]);
     expect(await within(tile('GPU power')).findByText(/Today/)).toHaveTextContent(/^Today [\d.]+ kWh · £[\d.]+$/);
   });
+
+  it('names a node whose energy history fails (502) even when info.gpus is empty and GPUs come from live samples', async () => {
+    vi.mocked(globalThis.fetch).mockImplementation((url) => {
+      const id = typeof url === 'string' ? new URL(url, 'http://x').searchParams.get('node') : null;
+      return id === 'spark1'
+        ? Promise.resolve(Response.json({ node_id: 'spark1', resolution_s: 60, ts: [now - 120, now - 60], series: { 'gpu0.energy_j': [123_000_000, 123_100_000] }, min: {}, max: {} }))
+        : Promise.resolve(new Response('', { status: 502 }));
+    });
+    historyCache.clear();
+    const bare = (id: string): NodeInfo => ({ ...(gb10(id)), gpus: [] });
+    useCluster.getState().setHello(cluster([node('spark1', { info: bare('spark1') }), node('spark2', { info: bare('spark2') })]));
+    act(() => {
+      for (const id of ['spark1', 'spark2']) {
+        liveStore.removeNode(id);
+        liveStore.pushSample({ ...(sampleJson as unknown as Sample), node_id: id, ts: now });
+      }
+      liveStore.flush();
+    });
+    render(<Overview />);
+    const footer = await within(tile('GPU power')).findByText(/^Today/);
+    expect(footer).toHaveTextContent(/^Today [\d.]+ kWh · excl\. spark2 · £/);
+  });
+
+  it('preserves Now excl. <node> when energy today is unavailable for every node and one node lacks live GPU power', async () => {
+    vi.mocked(globalThis.fetch).mockImplementation(() => Promise.resolve(new Response('', { status: 502 })));
+    historyCache.clear();
+    useCluster.getState().setHello(cluster([node('spark1', { info: gb10('spark1') }), node('spark2', { info: gb10('spark2') })]));
+    act(() => {
+      liveStore.removeNode('spark1');
+      liveStore.removeNode('spark2');
+      liveStore.pushSample({ ...gb10Reading, node_id: 'spark1', ts: now });
+      liveStore.pushSample({ ...gb10Reading, node_id: 'spark2', ts: now, gpu: gb10Reading.gpu.map((g) => ({ ...g, power_w: null })) });
+      liveStore.flush();
+    });
+    render(<Overview />);
+    expect(await within(tile('GPU power')).findByText(/Energy today unavailable/)).toHaveTextContent(/^Now excl\. spark2 · Energy today unavailable$/);
+  });
 });
 
 describe('a GPU that has sent nothing for 40 s', () => {
@@ -1146,5 +1183,27 @@ describe('a GPU that has sent nothing for 40 s', () => {
     for (const scope of [cardStat, totalsTile]) {
       expect(why(scope)).toHaveAccessibleDescription('GPU 2 has sent no reading for 40\u00a0s, so a sum would understate.');
     }
+  });
+});
+
+describe('cluster memory unit preservation across IEC scales (>1 TiB)', () => {
+  it('keeps GiB on used memory when total memory is in TiB (512.0 GiB of 1.0 TiB)', () => {
+    const GiB = 1024 ** 3;
+    const TiB = 1024 ** 4;
+    const bigInfo = { ...(wsInfo as unknown as NodeInfo), node_id: 'big1', hostname: 'big1', mem_total: TiB };
+    useCluster.getState().setHello(cluster([node('big1', { info: bigInfo })]));
+    act(() => {
+      liveStore.removeNode('big1');
+      liveStore.pushSample({
+        ...(sampleJson as unknown as Sample),
+        node_id: 'big1',
+        ts: now,
+        mem: { ...(sampleJson as unknown as Sample).mem, total: TiB, used: 512 * GiB, available: 512 * GiB },
+      });
+      liveStore.flush();
+    });
+    render(<Overview />);
+    const memTile = within(screen.getByRole('region', { name: 'Cluster totals' })).getByText(/memory in use/i).closest('.stat');
+    expect(memTile).toHaveTextContent(/512\.0\sGiB of 1\.0\sTiB/);
   });
 });

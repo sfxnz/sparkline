@@ -67,3 +67,4 @@
 .setup-retry__status { flex: 1 1 12rem; display: flex; align-items: flex-start; gap: 6px; text-wrap: pretty; font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--text-2); }
 .setup-retry__status svg { width: 14px; height: 14px; margin-top: calc((var(--lh-footnote) - 14px) / 2); color: var(--text-3); flex: none; }
 .setup-retry__status .num { color: var(--text-1); font-weight: 560; }
+.setup-retry__err { margin: 0; font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--crit-text); }

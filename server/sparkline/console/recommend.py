@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable
 from typing import Literal, Protocol, cast
 
 import httpx
@@ -21,7 +20,7 @@ from ..common.recommendations import BY_ID, CATALOG
 from ..common.schema import NodeRecommendations, NodeRecState, Problem, RecommendationsView, TuneResult
 from .cluster import Cluster
 from .demo import DemoSource
-from .nodes import AuthRejected, classify
+from .http_client import AgentHttpClient, AgentHttpError, agent_problem, node_unreachable_problem
 
 Verb = Literal["apply", "undo"]
 
@@ -48,25 +47,18 @@ class RecAction(BaseModel):
 
 
 class AgentRecs:
-    """sparkline-agent's /api/v1/recommendations endpoints."""
+    """sparkline-agent's /api/v1/recommendations endpoints via the shared ``AgentHttpClient``."""
 
-    def __init__(self, cluster: Cluster, agent_token: str, http: Callable[[], httpx.AsyncClient]):
+    def __init__(self, cluster: Cluster, http: AgentHttpClient):
         self.cluster = cluster
-        self.token = agent_token
         self.http = http
 
     async def _req(self, node: str, method: str, path: str = "") -> httpx.Response:
         src = self.cluster.sources[node]
         try:
-            r = await self.http().request(
-                method,
-                f"{src.url.rstrip('/')}/api/v1/recommendations{path}",
-                headers={"Authorization": f"Bearer {self.token}"},
-            )
-        except Exception as e:  # noqa: BLE001
-            raise RecError(503, classify(e, node, src.url)[1]) from None
-        if r.status_code in (401, 403):
-            raise RecError(502, classify(AuthRejected(r.status_code), node, src.url)[1])
+            r = await self.http.request(src, method, f"/api/v1/recommendations{path}")
+        except AgentHttpError as e:
+            raise RecError(e.status, e.problem) from None
         if r.status_code == 404:  # the console checks the id first, so this is a missing route
             raise RecError(
                 502,
@@ -79,14 +71,8 @@ class AgentRecs:
         return r
 
     def _bad(self, node: str, what: str, r: httpx.Response) -> RecError:
-        return RecError(
-            502,
-            Problem(
-                message=f"Agent on {node} could not {what}",
-                cause=f"HTTP {r.status_code}: {r.text[:200]}",
-                fix=f"Check `journalctl -u sparkline-agent` on {node}",
-            ),
-        )
+        err = self.http.bad_response(node, what, r)
+        return RecError(err.status, err.problem)
 
     async def node(self, node: str) -> NodeRecommendations:
         r = await self._req(node, "GET")
@@ -108,10 +94,9 @@ class AgentRecs:
         r = await self._req(node, "POST", f"/{rec_id}/{verb}")
         if r.status_code == 202:
             return
-        try:
-            problem = Problem.model_validate(r.json()["problem"])
-        except (ValueError, KeyError, TypeError, ValidationError):
-            raise self._bad(node, f"{verb} the setting", r) from None
+        problem = agent_problem(r)
+        if problem is None:
+            raise self._bad(node, f"{verb} the setting", r)
         # 409: not one-click, a benchmark is running, nothing to apply, or not Sparkline's to undo.
         # 501: the node has no root helper.
         raise RecError(r.status_code if r.status_code in (409, 501) else 502, problem)
@@ -213,14 +198,7 @@ def recommend_router(cluster: Cluster, backend: RecBackend, dependencies: list) 
 
     def unreachable(node: str) -> Problem | None:
         """Set while the console has no connection to the node: asking it would only wait for a timeout."""
-        state = cluster.sources[node].state
-        if state.status not in ("offline", "error"):
-            return None
-        return state.error or Problem(
-            message=f"{node} is {state.status}",
-            cause="The agent is not connected",
-            fix="Wait for the console to reconnect, or press Retry",
-        )
+        return node_unreachable_problem(cluster.sources[node])
 
     async def one(node: str) -> NodeRecommendations | Problem:
         try:

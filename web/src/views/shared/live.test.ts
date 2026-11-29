@@ -4,9 +4,8 @@ import { historyCache, historyRefreshMs } from '../../store/history';
 import { LiveStore } from '../../store/live';
 import { usePrefs } from '../../store/prefs';
 import { useRangeData } from '../node/parts/hooks';
-import { useSpanHistory } from '../node/partsC/hooks';
 import { useEnergyToday } from '../overview/hooks';
-import { lastKnown, lastKnownValue, notLive, spanPhrase, useRangeHistory } from './live';
+import { lastKnown, lastKnownValue, notLive, spanPhrase, useRangeHistory, useSpanHistory } from './live';
 
 describe('notLive', () => {
   it('is true for stale/offline/error nodes and whenever the console is lost', () => {

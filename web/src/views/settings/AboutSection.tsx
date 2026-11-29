@@ -4,19 +4,18 @@ import { useLocation } from 'wouter';
 import { paths } from '../../app/routes';
 import { Button } from '../../design/components/Button';
 import { Panel } from '../../design/components/Panel';
+import { ProblemBanner } from '../../design/components/ProblemBanner';
 import { StatusPill, nodeDisplayStatus } from '../../design/components/StatusPill';
 import { Table, type Column } from '../../design/components/Table';
+import { api, problemOf } from '../../lib/api';
 import { DASH } from '../../lib/format';
 import { guideStage, isNewNode } from '../../lib/onboarding';
+import { gpuSetName } from '../../lib/platform';
 import type { NodeState } from '../../lib/types';
 import { useCluster } from '../../store/cluster';
 import { reopenGuide } from '../../store/guide';
 import { stopSession } from '../../store/session';
-import { api, problemOf } from '../../lib/api';
-import { ProblemBanner } from '../alerts/parts/Banner';
 import { SettingRow } from './parts';
-import '../../app/ConnectionIndicator.css';
-import { gpuSetName } from '../../lib/platform';
 
 const COLUMNS: readonly Column<NodeState>[] = [
   { id: 'node', header: 'Node', render: (n) => <span className="t-headline">{n.node_id}</span> },
@@ -58,7 +57,7 @@ export function AboutSection() {
         <SettingRow id="set-version" title="Sparkline" description={demo ? 'Running with simulated telemetry (sparkline --demo). Nothing here touches real hardware.' : 'Console and web app.'}>
           <span className="set-version">
             <span className="num t-headline">{version ? `v${version}` : DASH}</span>
-            {demo ? <span className="conn__demo">Demo</span> : null}
+            {demo ? <span className="set-demo">Demo</span> : null}
           </span>
         </SettingRow>
         <div className="set-table">
@@ -82,7 +81,12 @@ export function AboutSection() {
             {signingOut ? 'Signing out…' : 'Sign out'}
           </Button>
         </SettingRow>
-        {error ? <ProblemBanner problem={error} /> : null}
+        {error ? (
+          <ProblemBanner
+            problem={error}
+            action={<Button size="sm" variant="ghost" onClick={() => { setError(null); }}>Dismiss</Button>}
+          />
+        ) : null}
       </div>
     </Panel>
   );

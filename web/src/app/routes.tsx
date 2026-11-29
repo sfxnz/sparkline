@@ -27,6 +27,48 @@ export const paths = {
   login: '/login',
 };
 
+/** Safe URI component decode that returns the raw segment instead of throwing URIError on malformed URLs. */
+export function safeDecode(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
+/** Extract the encoded node id segment from `/node/:id/...`, if present. */
+export function parseNodeId(location: string): string | undefined {
+  return /^\/node\/([^/]+)/.exec(location)?.[1];
+}
+
+/** Exact match for a node's sidebar entry (`/node/spark1` or `/node/spark1/...`, never `/node/spark10`). */
+export function isNodeRouteActive(location: string, id: string): boolean {
+  const base = `/node/${encodeURIComponent(id)}`;
+  return location === base || location.startsWith(`${base}/`);
+}
+
+/** Page identity key for transitions & scroll-to-top: keeps node tabs and benchmark sub-routes mounted together. */
+export function pageKey(location: string): string {
+  const node = parseNodeId(location);
+  if (node) return `/node/${node}`;
+  if (location.startsWith('/benchmarks')) return '/benchmarks';
+  return location;
+}
+
+let savedReturnPath: string | null = null;
+
+/** Remember an in-app path to return to after re-authenticating (ignores /login and protocol-relative URLs). */
+export function saveReturnPath(path: string): void {
+  if (!path.startsWith('/') || path.startsWith('//') || path === paths.login || path.startsWith(`${paths.login}?`)) return;
+  savedReturnPath = path;
+}
+
+export function takeReturnPath(): string | null {
+  const next = savedReturnPath;
+  savedReturnPath = null;
+  return next;
+}
+
 /** The benchmark suite is its own chunk. So are the pages the first paint never needs (the startup bundle stays
  *  lean: overview, node shell and the stream plumbing). */
 export const Benchmarks = lazy(() => import('../views/Benchmarks'));
@@ -41,8 +83,8 @@ export const Login = lazy(() => import('./Login').then((m) => ({ default: m.Logi
 /** Large title for the toolbar. */
 export function pageTitle(location: string): string {
   if (location === '/') return 'Overview';
-  const node = /^\/node\/([^/]+)/.exec(location);
-  if (node?.[1]) return decodeURIComponent(node[1]);
+  const node = parseNodeId(location);
+  if (node) return safeDecode(node);
   if (location.startsWith('/alerts')) return 'Alerts';
   if (location.startsWith('/benchmarks')) return 'Benchmarks';
   if (location.startsWith('/recommendations')) return 'Recommendations';

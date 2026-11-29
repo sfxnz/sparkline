@@ -1,28 +1,6 @@
 // GPU tab arithmetic: observed peaks, means and temperature headroom (energy maths: views/shared/energy.ts).
 import { tempRoom } from '../../../lib/condition';
-
-/** Largest value across the series (and its per-bucket maxima, when history provides them). */
-export function peak(...series: readonly (readonly (number | null)[] | undefined)[]): number | null {
-  let best: number | null = null;
-  for (const s of series) {
-    if (!s) continue;
-    for (const v of s) if (v != null && Number.isFinite(v) && (best === null || v > best)) best = v;
-  }
-  return best;
-}
-
-/** Mean of the non-null values (e.g. % of time power-capped across a range). */
-export function mean(values: readonly (number | null)[] | undefined): number | null {
-  if (!values) return null;
-  let sum = 0;
-  let n = 0;
-  for (const v of values) {
-    if (v == null || !Number.isFinite(v)) continue;
-    sum += v;
-    n++;
-  }
-  return n ? sum / n : null;
-}
+export { mean, peak } from '../../shared/live';
 
 export interface Headroom {
   /** Degrees below the slowdown threshold (negative when above it). */

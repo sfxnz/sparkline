@@ -20,13 +20,15 @@ REPO_WEB_DIST = Path(__file__).resolve().parents[3] / "web" / "dist"
 
 
 class NodeConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     id: str = Field(pattern=r"^[A-Za-z0-9_.-]{1,64}$")
     url: str  # http://192.168.1.11:9750
 
 
 class ConsoleConfig(BaseModel):
     # On the outermost model: set only on NotifyConfig, a load error still prints the channel url.
-    model_config = ConfigDict(hide_input_in_errors=True)
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     bind: str = "auto"
     port: int = 9700

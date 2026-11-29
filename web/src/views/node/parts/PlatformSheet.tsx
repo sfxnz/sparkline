@@ -50,7 +50,7 @@ export function PlatformSheet({ info }: { info: NodeInfo }) {
           <div className="nsheet__skipped">
             {sheet.backends.length ? <p className="nsheet__sublabel">Skipped</p> : null}
             <ul className="nsheet__list nsheet__skips">
-              {sheet.skipped.map((s) => <SkippedRow key={s.backend ?? ''} item={s} />)}
+              {sheet.skipped.map((s, i) => <SkippedRow key={`${i}:${s.backend ?? ''}`} item={s} />)}
             </ul>
           </div>
         ) : null}

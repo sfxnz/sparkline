@@ -1,38 +1,46 @@
 // One serve: what it is doing on each node, live from the stream's store, the address to send requests to once it
 // answers, its log tail, and Stop.
 import { Check, Copy, ScrollText, Square } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '../../design/components/Button';
 import { ConfirmDialog } from '../../design/components/Dialog';
 import { Panel } from '../../design/components/Panel';
+import { ProblemBanner } from '../../design/components/ProblemBanner';
 import { ProblemState } from '../../design/components/ProblemState';
 import { StatusPill } from '../../design/components/StatusPill';
 import { useCopy } from '../../design/copy';
 import { useNow } from '../../design/useNow';
 import { problemOf, recipesApi } from '../../lib/api';
-import { formatAgo } from '../../lib/format';
+import { andList, formatAgo } from '../../lib/format';
 import type { Problem, Serve } from '../../lib/types';
 import { serverNow, useCluster } from '../../store/cluster';
 import { useServes } from '../../store/serve';
-import { ProblemBanner } from '../alerts/parts/Banner';
 import { isActive, rankLabel, serveAddress, serveDomId, serveLog, shortSha, STATUS_LOOK } from './model';
 
+/** Ticks every 30s ONLY once the serve has ended (zero timer ticks while starting/serving/stopping). */
+function ServeStatusPill({ status, finishedTs }: { status: Serve['status']; finishedTs: number | null }) {
+  const look = STATUS_LOOK[status];
+  const ended = !isActive(status) && finishedTs != null;
+  useNow(30_000, ended);
+  const suffix = ended ? ` ${formatAgo(finishedTs, serverNow())}` : '';
+  return <StatusPill status={look.status} label={`${look.label}${suffix}`} />;
+}
+
 export function ServePanel({ serve }: { serve: Serve }) {
-  useNow(30_000); // "Stopped 4 min ago"
   const [confirming, setConfirming] = useState(false);
   const [stopSent, setStopSent] = useState(false);
   const [problem, setProblem] = useState<Problem | null>(null);
   const { copied, copy } = useCopy();
 
   const look = STATUS_LOOK[serve.status];
-  const nodes = Object.values(serve.nodes).sort((a, b) => a.rank - b.rank);
-  const nodeIds = nodes.length ? nodes.map((n) => n.node_id) : [serve.head];
+  const nodes = useMemo(() => Object.values(serve.nodes).sort((a, b) => a.rank - b.rank), [serve.nodes]);
+  const nodeIds = useMemo(() => (nodes.length ? nodes.map((n) => n.node_id) : [serve.head]), [nodes, serve.head]);
+  const logLines = useMemo(() => serveLog(serve), [serve]);
   const canStop = serve.status === 'starting' || serve.status === 'serving';
   const stopping = serve.status === 'stopping' || (stopSent && canStop);
   const headUrl = useCluster((c) => c.nodes[serve.head]?.url);
   const address = serveAddress(serve, headUrl);
   const error = serve.error ?? nodes.find((n) => n.error)?.error;
-  const ended = !isActive(serve.status) && serve.finished_ts ? ` ${formatAgo(serve.finished_ts, serverNow())}` : '';
 
   const stop = () => {
     setConfirming(false);
@@ -52,7 +60,7 @@ export function ServePanel({ serve }: { serve: Serve }) {
       className="serve"
       actions={
         <>
-          <StatusPill status={look.status} label={`${look.label}${ended}`} />
+          <ServeStatusPill status={serve.status} finishedTs={serve.finished_ts} />
           {isActive(serve.status) ? (
             <Button variant="destructive" size="sm" icon={<Square />} disabled={!canStop || stopping} onClick={() => { setConfirming(true); }} aria-label={stopping ? undefined : `Stop ${serve.name}`}>
               {stopping ? 'Stopping…' : 'Stop'}
@@ -96,14 +104,14 @@ export function ServePanel({ serve }: { serve: Serve }) {
           </ul>
         ) : null}
 
-        <Log lines={serveLog(serve)} name={serve.name} />
+        <Log lines={logLines} name={serve.name} />
       </div>
 
       <ConfirmDialog
         open={confirming && canStop}
         title={`Stop ${serve.name}?`}
         consequences={[
-          `Stops and removes the recipe's containers on ${nodeIds.join(' and ')}.`,
+          `Stops and removes the recipe's containers on ${andList(nodeIds)}.`,
           ...(serve.status === 'serving' ? [`Requests to ${address} fail until it is served again.`] : []),
           'Downloaded images and weights stay on disk, so the next start is faster.',
         ]}
@@ -116,13 +124,31 @@ export function ServePanel({ serve }: { serve: Serve }) {
   );
 }
 
+const NEAR_BOTTOM_PX = 24;
+
 function Log({ lines, name }: { lines: readonly string[]; name: string }) {
   const ref = useRef<HTMLPreElement>(null);
   const [open, setOpen] = useState(false);
+  const pinnedRef = useRef(true);
+  const text = useMemo(() => lines.join('\n'), [lines]);
+  const prevTextRef = useRef<string | null>(null);
+  const prevOpenRef = useRef(false);
+
   useEffect(() => {
     const el = ref.current;
-    if (el && open) el.scrollTop = el.scrollHeight; // follow the tail
-  }, [open, lines]);
+    const justOpened = open && !prevOpenRef.current;
+    const contentChanged = text !== prevTextRef.current;
+    prevOpenRef.current = open;
+    prevTextRef.current = text;
+    if (!el || !open) return;
+    if (justOpened) {
+      pinnedRef.current = true;
+      el.scrollTop = el.scrollHeight;
+    } else if (contentChanged && pinnedRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [open, text]);
+
   if (!lines.length) return null;
   return (
     <details className="serve-log" open={open} onToggle={(e) => { setOpen(e.currentTarget.open); }}>
@@ -131,9 +157,20 @@ function Log({ lines, name }: { lines: readonly string[]; name: string }) {
         {open ? 'Hide log' : 'Show log'} <span className="serve-log__count">last {lines.length} {lines.length === 1 ? 'line' : 'lines'}</span>
       </summary>
       {/* Not a live region: a screen reader must not read every new log line. Focusable so the keyboard can scroll it. */}
-      {/* eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex */}
-      <pre ref={ref} className="serve-log__pre" aria-live="off" tabIndex={0} role="region" aria-label={`Log of ${name}`}>
-        {lines.join('\n')}
+      <pre
+        ref={ref}
+        className="serve-log__pre"
+        aria-live="off"
+        // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
+        tabIndex={0}
+        role="region"
+        aria-label={`Log of ${name}`}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= NEAR_BOTTOM_PX;
+        }}
+      >
+        {text}
       </pre>
     </details>
   );

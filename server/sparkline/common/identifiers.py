@@ -24,6 +24,7 @@ PLACEHOLDER_ADDRESSES = {
     "172.17.0.2/32": "first container on Docker's default bridge, the same on every Docker host",
     "100.100.100.100/32": "Tailscale's MagicDNS resolver, the same on every tailnet",
     "169.254.169.254/32": "cloud metadata service, an endpoint the agent must refuse",
+    "fd00:ec2::254/128": "AWS IPv6 cloud metadata service, an endpoint the console and agent must refuse",
     "8.8.8.8/32": "Google public DNS, the example public address",
     "1.1.1.1/32": "Cloudflare public DNS, the example public address",
     "2001:4860::1/128": "in Google's IPv6 prefix, the example public IPv6 address",

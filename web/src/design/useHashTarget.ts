@@ -37,15 +37,24 @@ export function bringIntoView(el: HTMLElement, block: 'start' | 'nearest'): () =
   return release;
 }
 
-/** Arriving with `#<id>` in the address (a link from the getting-started guide): bring that section into view and
- *  move focus to its title, once. The section is a Panel with the same `id`. */
+/** Arriving with `#<id>` in the address (a link from the getting-started guide), or navigating to `#<id>` via
+ *  hashchange on the same page: bring that section into view and move focus to its title. */
 export function useHashTarget(id: string): void {
   useEffect(() => {
-    if (window.location.hash !== `#${id}`) return;
-    const section = document.getElementById(id);
-    if (!section) return;
-    const release = bringIntoView(section, 'start');
-    section.querySelector<HTMLElement>('.panel__title')?.focus({ preventScroll: true });
-    return release;
+    let release: (() => void) | undefined;
+    const focusIfMatched = () => {
+      if (window.location.hash !== `#${id}`) return;
+      const section = document.getElementById(id);
+      if (!section) return;
+      release?.();
+      release = bringIntoView(section, 'start');
+      section.querySelector<HTMLElement>('.panel__title')?.focus({ preventScroll: true });
+    };
+    focusIfMatched();
+    window.addEventListener('hashchange', focusIfMatched);
+    return () => {
+      window.removeEventListener('hashchange', focusIfMatched);
+      release?.();
+    };
   }, [id]);
 }

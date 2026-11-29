@@ -20,6 +20,12 @@ CONSOLE = ("--bind", "127.0.0.1", "--port", "9828")
 OTHER_NODES = "n1=http://192.0.2.11:9750,node-two=http://192.0.2.12:9750"
 
 _BIN = Path(sys.executable).parent
+_CAPTURE_INLINE = "import sys; from sparkline.agent.capture_entry import main; sys.exit(main())"
+_CAPTURE_CMD = (
+    f'exec "{_BIN / "sparkline-capture"}" "$@"'
+    if (_BIN / "sparkline-capture").is_file()
+    else f'exec "{sys.executable}" -c "{_CAPTURE_INLINE}" "$@"'
+)
 FAKE_UV = f"""#!/bin/sh
 # `uv venv ... DIR` makes DIR/bin/python run the interpreter of this test run. `uv pip ...` installs nothing.
 [ "$1" = venv ] || exit 0
@@ -28,7 +34,8 @@ mkdir -p "$venv/bin" "$venv/lib"
 printf '#!/bin/sh\\nexec "{sys.executable}" "$@"\\n' > "$venv/bin/python"
 printf '#!/bin/sh\\nexec "{_BIN / "sparkline"}" "$@"\\n' > "$venv/bin/sparkline"
 printf '#!/bin/sh\\nexec "{_BIN / "sparkline-agent"}" "$@"\\n' > "$venv/bin/sparkline-agent"
-chmod +x "$venv/bin/python" "$venv/bin/sparkline" "$venv/bin/sparkline-agent"
+printf '#!/bin/sh\\n{_CAPTURE_CMD}\\n' > "$venv/bin/sparkline-capture"
+chmod +x "$venv/bin/python" "$venv/bin/sparkline" "$venv/bin/sparkline-agent" "$venv/bin/sparkline-capture"
 """
 
 

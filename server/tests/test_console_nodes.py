@@ -296,6 +296,7 @@ async def test_a_console_with_the_wrong_token_never_spends_the_agents_last_wrong
     agent = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agent")
     start = now = 1000.0
     monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(time, "monotonic", lambda: now)
     answers: list[int] = []
     right_token: list[int] = []
     late: list[float] = []

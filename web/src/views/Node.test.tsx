@@ -27,7 +27,11 @@ const setNode = (n: Partial<NodeState>) => { useCluster.setState({ clockOffset: 
 const setConn = (status: 'live' | 'reconnecting') => { useConnection.setState({ status, everLive: true }); };
 
 describe('NodeNotice', () => {
-  beforeEach(() => { setConn('live'); });
+  beforeEach(() => {
+    setConn('live');
+    vi.spyOn(Date, 'now').mockReturnValue(now * 1000);
+  });
+  afterEach(() => { vi.restoreAllMocks(); });
 
   it('renders nothing while the node is online', () => {
     setNode({});
@@ -68,6 +72,19 @@ describe('NodeNotice', () => {
     expect(fetchSpy).toHaveBeenCalledWith('/api/v1/nodes/spark2/retry', expect.objectContaining({ method: 'POST' }));
     fetchSpy.mockRestore();
   });
+
+  it('surfaces retryNode errors instead of swallowing them', async () => {
+    setNode({
+      status: 'offline',
+      error: { message: 'Agent unreachable on spark2', cause: 'Connection refused', fix: 'Check agent' },
+      next_retry_ts: now + 4,
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('network down'));
+    render(<NodeNotice id="spark2" />);
+    await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Retry failed: network down/);
+    fetchSpy.mockRestore();
+  });
 });
 
 describe('Node page', () => {
@@ -98,6 +115,11 @@ describe('Node page', () => {
     expect(screen.getByText('There is no node called “nope”')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'spark1' })).toHaveAttribute('href', '/node/spark1');
     expect(screen.getByRole('link', { name: 'Go to Overview' })).toBeInTheDocument();
+  });
+
+  it('survives malformed percent-encoding in the node id route parameter without throwing URIError', () => {
+    renderAt('/node/%E0%A4%A');
+    expect(screen.getByText(/There is no node called/)).toBeInTheDocument();
   });
 
   it('says why a tab is not reported when its collector could not start, and leaves the other tabs and Thermals alone', async () => {

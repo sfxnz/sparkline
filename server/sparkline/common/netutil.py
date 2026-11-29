@@ -29,8 +29,26 @@ _PRIVATE_NETS = [
 ]
 
 
+_METADATA_IPS = frozenset(
+    {
+        ipaddress.ip_address("169.254.169.254"),  # AWS/GCP/Azure/OpenStack IMDS
+        ipaddress.ip_address("fd00:ec2::254"),  # AWS IPv6 IMDS
+    }
+)
+
+
+def is_cloud_metadata(ip: str | ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Whether ``ip`` is a well-known cloud instance metadata endpoint (including IPv4-mapped IPv6)."""
+    addr = ipaddress.ip_address(ip) if isinstance(ip, str) else ip
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr in _METADATA_IPS
+
+
 def is_private(ip: str) -> bool:
     addr = ipaddress.ip_address(ip)
+    if is_cloud_metadata(addr):
+        return False
     return any(addr.version == n.version and addr in n for n in _PRIVATE_NETS)
 
 

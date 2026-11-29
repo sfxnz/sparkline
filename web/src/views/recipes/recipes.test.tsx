@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useConnection } from '../../store/connection';
 import { dispatch } from '../../store/session';
 import { useServes } from '../../store/serve';
 import Recipes from '../Recipes';
@@ -42,6 +43,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   useServes.setState({ serves: {} });
+  useConnection.setState({ status: 'connecting', everLive: false });
 });
 
 describe('the recipe list', () => {
@@ -314,9 +316,34 @@ describe('a serve', () => {
 
 describe('commandText', () => {
   it('quotes what a shell would split and keeps plain arguments as they are', () => {
+    expect(commandText([])).toBe('');
     expect(commandText(['docker', 'pull', 'a/b@sha256:0f'])).toBe('docker pull a/b@sha256:0f');
     expect(commandText(['docker', 'run', '--env', "A=it's here"])).toBe("docker run \\\n  --env 'A=it'\\''s here'");
   });
+});
+
+it('does not fetch serves when the connection drops, and reconciles when back live', async () => {
+  useConnection.setState({ status: 'live', everLive: true });
+  const calls = consoleWith(LIST);
+  render(<Recipes />);
+  await card('Lumen 7B NVFP4');
+  expect(calls.filter((c) => c.key === 'GET /api/v1/serves')).toHaveLength(1);
+
+  act(() => { useConnection.setState({ status: 'offline' }); });
+  expect(calls.filter((c) => c.key === 'GET /api/v1/serves')).toHaveLength(1);
+
+  act(() => { useConnection.setState({ status: 'live' }); });
+  await waitFor(() => { expect(calls.filter((c) => c.key === 'GET /api/v1/serves')).toHaveLength(2); });
+});
+
+it('disables Cancel while starting a serve so a late start cannot race with a new dialog', async () => {
+  consoleWith({ ...LIST, [PREFLIGHT]: { body: preflight() }, 'POST /api/v1/serves': PENDING });
+  render(<Recipes />);
+  const dialog = await openDialog();
+  await within(dialog).findByText(SHA.slice(0, 7));
+  fireEvent.click(startButton(dialog));
+  expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeDisabled();
+  expect(within(dialog).getByRole('button', { name: 'Starting…' })).toBeDisabled();
 });
 
 it('keeps a pending list request from blocking the serves', async () => {

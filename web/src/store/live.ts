@@ -16,6 +16,8 @@ type Listener = () => void;
 export class NodeBuffer {
   readonly ts: Float64Array;
   readonly values = new Map<string, Float64Array>();
+  /** Last timestamp at which each key had a non-NaN value, for evicting stale ephemeral keys at keyCap. */
+  private readonly keyLastSeen = new Map<string, number>();
   /** Index of the oldest element. */
   start = 0;
   length = 0;
@@ -33,22 +35,59 @@ export class NodeBuffer {
     this.ts = new Float64Array(capacity);
   }
 
-  /** Append one tick. Keys missing from `flat` get NaN; new keys are back-filled with NaN. */
-  push(ts: number, flat: ReadonlyMap<string, number>): void {
-    if (this.length > 0 && ts <= this.lastTs()) return; // out-of-order or duplicate tick
+  /** Append one tick. Returns false if rejected as out-of-order or duplicate. */
+  push(ts: number, flat: ReadonlyMap<string, number>): boolean {
+    if (this.length > 0 && ts <= this.lastTs()) return false; // out-of-order or duplicate tick
     const i = (this.start + this.length) % this.capacity;
     if (this.length < this.capacity) this.length++;
     else this.start = (this.start + 1) % this.capacity;
     this.ts[i] = ts;
     this.largestTick = Math.max(this.largestTick, flat.size);
     const keyCap = Math.max(KEY_CAP_FLOOR, 2 * this.largestTick);
-    for (const [key, ring] of this.values) ring[i] = flat.get(key) ?? NaN;
+    for (const [key, ring] of this.values) {
+      const v = flat.get(key);
+      if (v === undefined) {
+        ring[i] = NaN;
+      } else {
+        ring[i] = v;
+        this.keyLastSeen.set(key, ts);
+      }
+    }
+    const oldestTs = this.ts[this.start] ?? -Infinity;
     for (const [key, v] of flat) {
-      if (this.values.has(key) || this.values.size >= keyCap) continue;
-      const ring = new Float64Array(this.capacity).fill(NaN);
+      if (this.values.has(key)) continue;
+      let ring: Float64Array;
+      if (this.values.size >= keyCap) {
+        const victim = this.findDeadKey(oldestTs, flat);
+        const reused = victim ? this.values.get(victim) : undefined;
+        if (!victim || !reused) continue;
+        this.values.delete(victim);
+        this.keyLastSeen.delete(victim);
+        reused.fill(NaN);
+        ring = reused;
+      } else {
+        ring = new Float64Array(this.capacity).fill(NaN);
+      }
       ring[i] = v;
       this.values.set(key, ring);
+      this.keyLastSeen.set(key, ts);
     }
+    return true;
+  }
+
+  /** Find the oldest key whose values have all rolled out of the ring (strictly older than `oldestTs`). */
+  private findDeadKey(oldestTs: number, incoming: ReadonlyMap<string, number>): string | null {
+    let victim: string | null = null;
+    let victimTs = Infinity;
+    for (const key of this.values.keys()) {
+      if (incoming.has(key)) continue;
+      const seen = this.keyLastSeen.get(key) ?? -Infinity;
+      if (seen < oldestTs && seen < victimTs) {
+        victim = key;
+        victimTs = seen;
+      }
+    }
+    return victim;
   }
 
   lastTs(): number {
@@ -118,7 +157,8 @@ export class LiveStore {
   pushSample(sample: Sample): void {
     const b = this.ensure(sample.node_id);
     const flat = flatten(sample);
-    b.push(sample.ts, flat);
+    // Reject out-of-order or duplicate ticks before mutating latest / gpuSeen / revision.
+    if (!b.push(sample.ts, flat)) return;
     // procs is null on ticks between process refreshes: keep the last known list.
     b.latest = sample.procs == null && b.latest?.procs ? { ...sample, procs: b.latest.procs } : sample;
     for (const i of answeredIndexes(sample)) b.gpuSeen.set(i, sample.ts);
@@ -172,7 +212,10 @@ export class LiveStore {
   }
 
   removeNode(node: string): void {
+    const prev = this.nodes.get(node);
+    if (!prev) return;
     this.nodes.delete(node);
+    this.markDirty(node, prev.values.keys());
   }
 
   latest(node: string): Sample | null {
@@ -189,11 +232,16 @@ export class LiveStore {
   gpuSilentFor(node: string, index: number, gapS = Infinity, atMost = gapS): number | null {
     const b = this.nodes.get(node);
     if (!b?.latest || b.runEnded) return null;
-    const prefix = `gpu${String(index)}.`;
-    const held = HELD_READINGS.map((f) => gpuKey(index, f));
-    const rings = [...b.values].filter(([k]) => k.startsWith(prefix) && !held.includes(k)).map(([, ring]) => ring);
     const seen = b.gpuSeen.get(index) ?? -Infinity;
     const end = b.latest.ts;
+    // O(1) fast path: GPU answered on (or after) the latest tick.
+    if (seen >= end) return 0;
+    const prefix = `gpu${String(index)}.`;
+    const held = new Set(HELD_READINGS.map((f) => gpuKey(index, f)));
+    const rings: Float64Array[] = [];
+    for (const [k, ring] of b.values) {
+      if (k.startsWith(prefix) && !held.has(k)) rings.push(ring);
+    }
     for (let n = b.length - 1; n >= 0; n--) {
       const i = b.index(n);
       const t = b.ts[i] ?? 0;
@@ -319,18 +367,20 @@ export function useLatest<T>(
   isEqual: (a: T, b: T) => boolean = Object.is,
   store: LiveStore = liveStore,
 ): T {
-  const cache = useRef<{ revision: number; selector: (s: Sample | null) => T; value: T } | null>(null);
+  const cache = useRef<{ store: LiveStore; node: string; revision: number; selector: (s: Sample | null) => T; value: T } | null>(null);
   const subscribe = useCallback((cb: Listener) => store.subscribeSample(node, cb), [store, node]);
   const getSnapshot = () => {
     const revision = store.revision(node);
     const prev = cache.current;
-    if (prev && prev.revision === revision && prev.selector === selector) return prev.value;
-    const next = selector(store.latest(node));
-    if (prev && isEqual(prev.value, next)) {
-      cache.current = { revision, selector, value: prev.value };
+    if (prev && prev.store === store && prev.node === node && prev.revision === revision && prev.selector === selector) {
       return prev.value;
     }
-    cache.current = { revision, selector, value: next };
+    const next = selector(store.latest(node));
+    if (prev && prev.store === store && prev.node === node && isEqual(prev.value, next)) {
+      cache.current = { store, node, revision, selector, value: prev.value };
+      return prev.value;
+    }
+    cache.current = { store, node, revision, selector, value: next };
     return next;
   };
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);

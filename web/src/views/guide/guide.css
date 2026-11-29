@@ -1,6 +1,5 @@
-.guide-ring { flex: none; transform: rotate(-90deg); }
-.guide-ring__track { stroke: color-mix(in srgb, var(--text-3) 38%, transparent); }
-.guide-ring__value { stroke: var(--accent); transition: stroke-dashoffset var(--dur-slow) var(--ease-out); }
+.guide-ring { display: inline-flex; flex: none; }
+.guide-ring .ring__track { stroke: color-mix(in srgb, var(--text-3) 38%, transparent); }
 
 .guide { container-type: inline-size; scroll-margin-top: calc(var(--toolbar-offset, var(--toolbar-height)) + var(--space-4)); scroll-margin-bottom: var(--space-4); }
 /* Panels drop their blur over the page background (Panel.css); this one keeps a faint accent wash at its corner. */

@@ -17,6 +17,7 @@ import ctypes.util
 import hashlib
 import multiprocessing as mp
 import os
+import queue
 import random
 import time
 import zlib
@@ -41,17 +42,32 @@ def keep_heap() -> bool:
 
 def _work(core: int, seconds: float, go, q) -> None:
     on_sigterm()
-    os.sched_setaffinity(0, {core})
-    go.wait()
-    n, t0 = 0, time.perf_counter()
-    deadline = t0 + seconds
-    while True:
-        hashlib.sha256(BUF).digest()
-        zlib.compress(BUF, 1)
-        n += 1
-        if n % 4 == 0 and time.perf_counter() >= deadline:
-            break
-    q.put((core, n * len(BUF) / (time.perf_counter() - t0) / 1e6))
+    try:
+        os.sched_setaffinity(0, {core})
+        go.wait()
+        n, t0 = 0, time.perf_counter()
+        deadline = t0 + seconds
+        while True:
+            hashlib.sha256(BUF).digest()
+            zlib.compress(BUF, 1)
+            n += 1
+            if n % 4 == 0 and time.perf_counter() >= deadline:
+                break
+        q.put((core, n * len(BUF) / (time.perf_counter() - t0) / 1e6, None))
+    except Exception as e:
+        q.put((core, None, f"{type(e).__name__}: {e}"))
+
+
+def _stop_procs(procs: list) -> None:
+    for p in procs:
+        if p.is_alive():
+            p.terminate()
+    for p in procs:
+        p.join(2)
+    for p in procs:
+        if p.is_alive():
+            p.kill()
+            p.join(1)
 
 
 def run_set(cores: list[int], seconds: float) -> dict[int, float]:
@@ -59,13 +75,28 @@ def run_set(cores: list[int], seconds: float) -> dict[int, float]:
     ctx = mp.get_context("fork")
     go, q = ctx.Event(), ctx.Queue()
     procs = [ctx.Process(target=_work, args=(c, seconds, go, q), daemon=True) for c in cores]
-    for p in procs:
-        p.start()
-    time.sleep(0.05)  # let every worker pin itself before the start signal
-    go.set()
-    out = dict(q.get(timeout=seconds + 30) for _ in procs)
-    for p in procs:
-        p.join()
+    out: dict[int, float] = {}
+    try:
+        for p in procs:
+            p.start()
+        time.sleep(0.05)  # let every worker pin itself before the start signal
+        go.set()
+        for _ in procs:
+            try:
+                core, val, err = q.get(timeout=seconds + 30)
+            except queue.Empty:
+                raise RuntimeError("a CPU throughput worker exited without reporting") from None
+            if err is not None:
+                raise RuntimeError(f"core {core}: {err}")
+            out[core] = val
+        for p in procs:
+            p.join(5)
+    except BaseException:
+        go.set()
+        _stop_procs(procs)
+        raise
+    finally:
+        _stop_procs(procs)
     return out
 
 

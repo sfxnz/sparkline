@@ -4,7 +4,7 @@ import { gpuKey } from '../../../lib/metrics';
 import { useCluster } from '../../../store/cluster';
 import { useTotalFrom } from '../../shared/totalGap';
 import type { LiveStore } from '../../../store/live';
-import { useLiveDerived } from '../partsC/hooks';
+import { useLiveDerived } from '../../shared/live';
 import { tempHeadroom } from './gpu';
 
 /** Headroom to the GPU's slowdown/shutdown points; coloured only when close or over, and always said in words.

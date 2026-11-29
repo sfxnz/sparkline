@@ -63,9 +63,16 @@ describe('LiveStore ring buffers', () => {
     expect(store.latestValue('spark1', 'gpu0.util')).toBe(30);
   });
 
-  it('filters by time and drops out-of-order ticks', () => {
+  it('filters by time and drops out-of-order ticks without regressing latest', () => {
     const { store } = manual(8);
-    [1, 2, 3, 2.5, 3, 4].forEach((t) => { store.pushSample(mk(t)); });
+    store.pushSample(mk(1, 10));
+    store.pushSample(mk(2, 20));
+    store.pushSample(mk(3, 30));
+    store.pushSample(mk(2.5, 99));
+    store.pushSample(mk(3, 88));
+    expect(store.latest('spark1')?.ts).toBe(3);
+    expect(gpuAt(store.latest('spark1')?.gpu, 0)?.util).toBe(30);
+    store.pushSample(mk(4, 40));
     expect(store.window('spark1', ['gpu0.util']).ts).toEqual([1, 2, 3, 4]);
     expect(store.window('spark1', ['gpu0.util'], 2.5).ts).toEqual([3, 4]);
   });

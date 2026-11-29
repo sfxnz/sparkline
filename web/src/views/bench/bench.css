@@ -129,7 +129,7 @@
 .bench-node__load, .bench-node__why { justify-self: end; text-align: right; font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--text-2); }
 .bench-node__why .bench-tip { max-width: 18rem; }
 .bench-pair { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-3); }
-.bench-pair .ops-select { width: 100%; }
+.bench-pair .ds-select { width: 100%; }
 .bench-gpu { justify-items: stretch; }
 .bench-gpu__held { display: grid; grid-template-columns: auto 1fr; gap: 6px; margin: 0; }
 .bench-gpu__held svg { width: 14px; height: 14px; margin-top: 2px; color: var(--warn); }
@@ -325,7 +325,7 @@
 .bench-cmp__cell > * { display: block; }
 .bench-cmp__cell .bench-delta { justify-content: flex-start; margin-top: 2px; }
 .bench-cmp__value { font-weight: 600; }
-.bench-compare > .ops-banner { margin: 0; }
+.bench-compare > .ds-banner { margin: 0; }
 
 /* -------------------------------------------------------------- share card */
 .bench-share__preview { width: 100%; border-radius: var(--radius-lg); overflow: hidden; background: var(--fill-1); }

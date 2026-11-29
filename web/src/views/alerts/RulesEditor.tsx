@@ -1,16 +1,17 @@
 import { CircleCheck, RotateCcw } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Banner, ProblemBanner } from '../../design/components/Banner';
 import { Button } from '../../design/components/Button';
+import { NumberField } from '../../design/components/NumberField';
 import { Panel } from '../../design/components/Panel';
 import { ProblemState } from '../../design/components/ProblemState';
+import { Select } from '../../design/components/Select';
 import { Skeleton } from '../../design/components/Skeleton';
-import type { AlertRule, Problem, Severity } from '../../lib/types';
+import { Switch } from '../../design/components/Switch';
 import '../../design/components/Table.css';
 import { api, problemOf } from '../../lib/api';
-import { Banner, ProblemBanner } from './parts/Banner';
-import { NumberField } from './parts/NumberField';
-import { Select } from './parts/Select';
-import { Switch } from './parts/Switch';
+import type { AlertRule, Problem, Severity } from '../../lib/types';
+import { useQuery } from '../../lib/useQuery';
 import {
   draftChanged,
   fromDraft,
@@ -20,6 +21,7 @@ import {
   metricMeta,
   RULE_METRICS,
   ruleIdInError,
+  toDisplay,
   toDraft,
   toggleBit,
   unitFor,
@@ -30,38 +32,64 @@ import {
 } from './rules';
 
 type Patch = Partial<Omit<RuleDraft, 'rule'>> & { rule?: Partial<AlertRule> };
-type Load = { status: 'loading' } | { status: 'error'; problem: Problem } | { status: 'ready'; saved: AlertRule[]; reset: boolean };
+
+function sameDraft(a: RuleDraft | undefined, b: RuleDraft | undefined): boolean {
+  if (!a || !b) return false;
+  return (
+    a.thresholdText === b.thresholdText &&
+    a.forText === b.forText &&
+    a.rule.id === b.rule.id &&
+    a.rule.name === b.rule.name &&
+    a.rule.enabled === b.rule.enabled &&
+    a.rule.kind === b.rule.kind &&
+    a.rule.metric === b.rule.metric &&
+    a.rule.op === b.rule.op &&
+    a.rule.threshold === b.rule.threshold &&
+    a.rule.for_s === b.rule.for_s &&
+    a.rule.severity === b.rule.severity
+  );
+}
 
 export function RulesEditor() {
-  const [load, setLoad] = useState<Load>({ status: 'loading' });
-  const [drafts, setDrafts] = useState<RuleDraft[]>([]);
+  const { load: query, reload } = useQuery('alert-rules', async () => {
+    const [rules, { reset }] = await Promise.all([api.rules(), api.rulesStatus().catch(() => ({ reset: false }))]);
+    return { saved: rules, reset };
+  });
+
+  const [savedOverride, setSavedOverride] = useState<{ forQuery: typeof query; saved: AlertRule[]; reset: boolean } | null>(null);
+  const [draftState, setDraftState] = useState<{ forSaved: readonly AlertRule[]; drafts: RuleDraft[] } | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<{ problem: Problem; ruleId: string | null } | null>(null);
   const [savedAt, setSavedAt] = useState<number | null>(null);
-  const [attempt, setAttempt] = useState(0);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    let cancelled = false;
-    Promise.all([api.rules(), api.rulesStatus().catch(() => ({ reset: false }))])
-      .then(([rules, { reset }]) => {
-        if (cancelled) return;
-        setLoad({ status: 'ready', saved: rules, reset });
-        setDrafts(rules.map(toDraft));
-      })
-      .catch((e: unknown) => {
-        if (!cancelled) setLoad({ status: 'error', problem: problemOf(e, 'load the alert rules') });
-      });
-    return () => { cancelled = true; };
-  }, [attempt]);
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
-  const saved = useMemo(() => (load.status === 'ready' ? load.saved : []), [load]);
+  const readyData = useMemo(() => {
+    if (savedOverride && savedOverride.forQuery === query) return savedOverride;
+    return query.state === 'ready' || query.state === 'refresh-failed' ? query.data : null;
+  }, [savedOverride, query]);
+  const saved = useMemo(() => (readyData ? readyData.saved : []), [readyData]);
+  const reset = readyData?.reset ?? false;
+  const drafts = useMemo(
+    () => (draftState && draftState.forSaved === saved ? draftState.drafts : saved.map(toDraft)),
+    [draftState, saved],
+  );
+  const draftsRef = useRef<RuleDraft[]>(drafts);
+  useEffect(() => {
+    draftsRef.current = drafts;
+  }, [drafts]);
+
   const savedById = useMemo(() => new Map(saved.map((r) => [r.id, r])), [saved]);
   const errors = useMemo(() => drafts.map(validateDraft), [drafts]);
-  const changed = drafts.map((d) => draftChanged(d, savedById.get(d.rule.id)));
+  const changed = useMemo(() => drafts.map((d) => draftChanged(d, savedById.get(d.rule.id))), [drafts, savedById]);
   const dirty = changed.some(Boolean) || drafts.length !== saved.length;
   const invalid = errors.some(hasErrors);
   // After a reset, saving the rules unedited is how the user keeps them.
-  const savable = dirty || (load.status === 'ready' && load.reset);
+  const savable = dirty || reset;
 
   // Leaving the page with unsaved edits asks first (browser close / reload).
   useEffect(() => {
@@ -79,62 +107,120 @@ export function RulesEditor() {
 
   const update = useCallback((i: number, patch: Patch) => {
     setSavedAt(null);
-    setDrafts((ds) => ds.map((d, j) => (j === i ? { ...d, ...patch, rule: { ...d.rule, ...patch.rule } } : d)));
-  }, []);
+    setDraftState((prev) => {
+      const ds = prev && prev.forSaved === saved ? prev.drafts : saved.map(toDraft);
+      const next = ds.map((d, j) => {
+        if (j !== i) return d;
+        const nextRule: AlertRule = { ...d.rule, ...patch.rule };
+        let nextThresholdText = patch.thresholdText ?? d.thresholdText;
+        // Switching a threshold rule across incompatible units resets/restores thresholdText cleanly.
+        if (
+          d.rule.kind === 'threshold' &&
+          patch.rule &&
+          'metric' in patch.rule &&
+          patch.rule.metric !== d.rule.metric
+        ) {
+          const oldUnit = unitFor(d.rule.metric);
+          const newUnit = unitFor(nextRule.metric);
+          if (oldUnit !== newUnit) {
+            const orig = savedById.get(d.rule.id);
+            if (orig && unitFor(orig.metric) === newUnit) {
+              nextRule.threshold = orig.threshold;
+              nextThresholdText = toDisplay(orig.threshold, newUnit);
+            } else {
+              nextRule.threshold = null;
+              nextThresholdText = '';
+            }
+          }
+        }
+        return {
+          ...d,
+          ...patch,
+          thresholdText: nextThresholdText,
+          rule: nextRule,
+        };
+      });
+      draftsRef.current = next;
+      return { forSaved: saved, drafts: next };
+    });
+  }, [saved, savedById]);
 
   const revert = () => {
-    setDrafts(saved.map(toDraft));
+    const next = saved.map(toDraft);
+    draftsRef.current = next;
+    setDraftState({ forSaved: saved, drafts: next });
     setSaveError(null);
   };
 
   const save = async () => {
-    if (invalid || !savable) return;
+    if (saving || invalid || !savable) return;
+    const sentDrafts = draftsRef.current;
+    const sentById = new Map(sentDrafts.map((d) => [d.rule.id, d]));
     setSaving(true);
     setSaveError(null);
     try {
-      const result = await api.putRules(drafts.map(fromDraft));
-      setLoad({ status: 'ready', saved: result, reset: false });
-      setDrafts(result.map(toDraft));
-      setSavedAt(Date.now());
+      const result = await api.putRules(sentDrafts.map(fromDraft));
+      if (!mountedRef.current) return;
+      setSavedOverride({ forQuery: query, saved: result, reset: false });
+      const curById = new Map(draftsRef.current.map((d) => [d.rule.id, d]));
+      let editedInFlight = false;
+      const reconciled: RuleDraft[] = [];
+      for (const r of result) {
+        const cur = curById.get(r.id);
+        const sent = sentById.get(r.id);
+        if (cur && sent && !sameDraft(cur, sent)) {
+          editedInFlight = true;
+          reconciled.push(cur);
+        } else {
+          reconciled.push(toDraft(r));
+        }
+      }
+      draftsRef.current = reconciled;
+      setDraftState({ forSaved: result, drafts: reconciled });
+      if (!editedInFlight) setSavedAt(Date.now());
     } catch (e) {
+      if (!mountedRef.current) return;
       const problem = problemOf(e, 'save the alert rules');
       setSaveError({ problem, ruleId: ruleIdInError(`${problem.message} ${problem.cause}`) });
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   };
 
   const changedCount = changed.filter(Boolean).length;
-  const actions =
-    load.status === 'ready' ? (
-      <div className="rules-actions">
-        <span className="rules-actions__state t-footnote" role="status">
-          {savedAt ? (
-            <span className="rules-saved">
-              <CircleCheck aria-hidden="true" /> Saved
-            </span>
-          ) : dirty ? (
-            invalid ? 'Fix the highlighted fields to save' : `${changedCount} unsaved ${changedCount === 1 ? 'change' : 'changes'}`
-          ) : null}
-        </span>
-        <Button size="sm" variant="ghost" icon={<RotateCcw />} disabled={!dirty || saving} onClick={revert}>
-          Revert
-        </Button>
-        <Button size="sm" variant="primary" disabled={!savable || invalid || saving} onClick={() => { void save(); }}>
-          {saving ? 'Saving…' : 'Save changes'}
-        </Button>
-      </div>
-    ) : undefined;
+  const actions = readyData ? (
+    <div className="rules-actions">
+      <span className="rules-actions__state t-footnote" role="status">
+        {savedAt ? (
+          <span className="rules-saved">
+            <CircleCheck aria-hidden="true" /> Saved
+          </span>
+        ) : invalid && savable ? (
+          'Fix the highlighted fields to save'
+        ) : dirty ? (
+          `${changedCount} unsaved ${changedCount === 1 ? 'change' : 'changes'}`
+        ) : null}
+      </span>
+      <Button size="sm" variant="ghost" icon={<RotateCcw />} disabled={!dirty || saving} onClick={revert}>
+        Revert
+      </Button>
+      <Button size="sm" variant="primary" disabled={!savable || invalid || saving} onClick={() => { void save(); }}>
+        {saving ? 'Saving…' : 'Save changes'}
+      </Button>
+    </div>
+  ) : undefined;
+
+  const loadProblem = query.state === 'error' ? problemOf(query.error, 'load the alert rules') : null;
 
   return (
-    <Panel className="alerts-rules" title="Rules" subtitle="Thresholds that raise alerts. Changes apply to every node as soon as they are saved." flush={load.status === 'ready'} busy={load.status === 'loading'}>
-      {load.status === 'loading' ? (
+    <Panel className="alerts-rules" title="Rules" subtitle="Thresholds that raise alerts. Changes apply to every node as soon as they are saved." flush={readyData !== null} busy={query.state === 'loading'}>
+      {query.state === 'loading' ? (
         <RulesSkeleton />
-      ) : load.status === 'error' ? (
-        <ProblemState compact message={load.problem.message} cause={load.problem.cause} fix={load.problem.fix} onRetry={() => { setLoad({ status: 'loading' }); setAttempt((n) => n + 1); }} />
+      ) : loadProblem ? (
+        <ProblemState compact message={loadProblem.message} cause={loadProblem.cause} fix={loadProblem.fix} onRetry={reload} />
       ) : (
         <>
-          {load.reset ? (
+          {reset ? (
             <div className="rules-note">
               <Banner
                 tone="warn"
@@ -145,7 +231,10 @@ export function RulesEditor() {
           ) : null}
           {saveError ? (
             <div className="rules-error">
-              <ProblemBanner problem={saveError.problem} />
+              <ProblemBanner
+                problem={saveError.problem}
+                action={<Button size="sm" variant="ghost" onClick={() => { setSaveError(null); }}>Dismiss</Button>}
+              />
             </div>
           ) : null}
           <div className="table-wrap">
@@ -196,11 +285,15 @@ interface RowProps {
 function RuleRow({ d, errors, changed, rejected, onChange }: RowProps) {
   const { rule } = d;
   const name = rule.name.trim() || rule.id;
-  const showErrors = changed;
+  // Always highlight errors on any invalid row that blocks Save, even if it arrived invalid from the server.
+  const showErrors = changed || hasErrors(errors);
   const meta = metricMeta(rule.metric);
   const { suffix } = UNITS[unitFor(rule.metric)];
   const knownMetric = RULE_METRICS.some((m) => m.key === rule.metric);
   const reasonsId = `rule-${rule.id}-reasons`;
+  const nameErrId = `rule-${rule.id}-name-err`;
+  const rejErrId = `rule-${rule.id}-rej-err`;
+  const nameDescribedBy = [showErrors && errors.name ? nameErrId : null, rejected ? rejErrId : null].filter(Boolean).join(' ') || undefined;
 
   return (
     <tr className={`rules-row${rule.enabled ? '' : ' is-disabled'}${changed ? ' is-changed' : ''}${rejected ? ' is-rejected' : ''}`}>
@@ -214,12 +307,13 @@ function RuleRow({ d, errors, changed, rejected, onChange }: RowProps) {
             value={rule.name}
             aria-label={`Rule name (${rule.id})`}
             aria-invalid={showErrors && errors.name ? true : undefined}
+            aria-describedby={nameDescribedBy}
             onChange={(e) => { onChange({ rule: { name: e.target.value } }); }}
           />
           {changed ? <span className="rules-dot" title="Edited, not saved yet"><span className="visually-hidden">Edited, not saved yet</span></span> : null}
         </div>
-        {showErrors && errors.name ? <span className="ops-error">{errors.name}</span> : null}
-        {rejected ? <span className="ops-error">The console rejected this rule. See the message above.</span> : null}
+        {showErrors && errors.name ? <span id={nameErrId} className="ds-error">{errors.name}</span> : null}
+        {rejected ? <span id={rejErrId} className="ds-error">The console rejected this rule. See the message above.</span> : null}
       </td>
       <td className="rules-col-cond">
         {rule.kind === 'threshold' ? (
@@ -257,7 +351,7 @@ function RuleRow({ d, errors, changed, rejected, onChange }: RowProps) {
                 </label>
               ))}
             </div>
-            {showErrors && errors.mask ? <span id={`${reasonsId}-err`} className="ops-error">{errors.mask}</span> : null}
+            {showErrors && errors.mask ? <span id={`${reasonsId}-err`} className="ds-error">{errors.mask}</span> : null}
           </fieldset>
         ) : (
           <p className="rules-cond__text">{KIND_CONDITION[rule.kind]}</p>

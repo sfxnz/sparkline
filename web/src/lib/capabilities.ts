@@ -21,9 +21,26 @@ const ACTIONABLE: readonly UnsupportedKind[] = ['access', 'dependency', 'agent',
 
 const isKind = (k: unknown): k is UnsupportedKind => (UNSUPPORTED_KINDS as readonly unknown[]).includes(k);
 
-function covers(metric: string, key: string): boolean {
+interface CompiledUnsupported {
+  entry: Unsupported;
+  re: RegExp;
+}
+
+const compiledByList = new WeakMap<readonly Unsupported[], CompiledUnsupported[]>();
+
+function compileMetric(metric: string): RegExp {
   const pattern = metric.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '\\d+');
-  return new RegExp(`^${pattern}(?:\\.|$)`).test(key);
+  return new RegExp(`^${pattern}(?:\\.|$)`);
+}
+
+function compiledUnsupported(info: NodeInfo | null | undefined): readonly CompiledUnsupported[] {
+  const list = info?.unsupported;
+  if (!list?.length) return [];
+  const cached = compiledByList.get(list);
+  if (cached && cached.length === list.length) return cached;
+  const compiled = list.map((entry) => ({ entry, re: compileMetric(entry.metric) }));
+  compiledByList.set(list, compiled);
+  return compiled;
 }
 
 /** An exact key or literal prefix beats a `gpu*` wildcard; otherwise the longer entry names the key more closely. */
@@ -40,7 +57,9 @@ export function lostGpu(info: NodeInfo | null | undefined, index: number): NotRe
 
 export function notReported(info: NodeInfo | null | undefined, key: string): NotReported | null {
   let best: Unsupported | undefined;
-  for (const u of info?.unsupported ?? []) if (covers(u.metric, key) && (!best || moreSpecific(u, best))) best = u;
+  for (const { entry, re } of compiledUnsupported(info)) {
+    if (re.test(key) && (!best || moreSpecific(entry, best))) best = entry;
+  }
   if (!best) return null;
   const total = /^gpu\.(\w+)$/.exec(key)?.[1];
   if (total && isNodeTotal(total) && info && info.gpus.length > 1 && info.gpus.some((g) => GPU_TOTALS[total].parts.some((p) => !notReported(info, `gpu${g.index}.${p}`)))) {

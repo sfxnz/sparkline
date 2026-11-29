@@ -759,3 +759,90 @@ def test_smoke_results_never_compare_with_measurements():
     assert apply_baseline([smoke], [_res("bf16_tflops", 95.0)], 5.0) == [] and smoke.baseline is None
     real = _res("bf16_tflops", 95.0)
     assert apply_baseline([real], [smoke], 5.0) == [] and real.baseline is None
+
+
+def test_stale_poll_cannot_regress_progress_or_ready_flag(tmp_path):
+    mgr, _ = _manager(tmp_path)
+    run = _run("r-mono", canonical({}), 0.0, status="running")
+    run.results = []
+    mgr.active[run.id] = _Active(run=run, name="RDMA")
+    live = NodeBenchState(
+        run_id="r-mono",
+        bench_id="rdma-bw-lat",
+        node_id="spark1",
+        status="running",
+        progress=0.75,
+        ready=True,
+        phase="Transferring",
+    )
+    mgr.on_node_state("spark1", live)
+    stale = NodeBenchState(
+        run_id="r-mono",
+        bench_id="rdma-bw-lat",
+        node_id="spark1",
+        status="running",
+        progress=0.25,
+        ready=False,
+        phase="Warmup",
+    )
+    mgr.on_node_state("spark1", stale, from_poll=True)
+    kept = mgr.active["r-mono"].run.node_states["spark1"]
+    assert kept.progress == 0.75 and kept.ready is True and kept.phase == "Transferring"
+
+
+async def test_supervise_crash_cancels_live_nodes_before_failing(tmp_path):
+    class FakeBackend:
+        def __init__(self) -> None:
+            self.cancelled: list[tuple[str, str]] = []
+
+        async def cancel(self, node: str, run_id: str) -> None:
+            self.cancelled.append((node, run_id))
+
+    mgr, _ = _manager(tmp_path)
+    fb = FakeBackend()
+    mgr.backend = fb  # type: ignore[assignment]
+    run = _run("r-crash", canonical({}), 0.0, status="running")
+    run.results = []
+    act = _Active(run=run, name="GPU matmul")
+    act.ever_dispatched.add("spark1")
+    mgr.active[run.id] = act
+    mgr.on_node_state(
+        "spark1",
+        NodeBenchState(run_id="r-crash", bench_id="gpu-matmul", node_id="spark1", status="running"),
+    )
+
+    async def boom(_act: _Active) -> None:
+        raise RuntimeError("unexpected supervisor boom")
+
+    mgr._supervise_body = boom  # type: ignore[method-assign]
+    await mgr._supervise(act)
+    # Give the queued cancel task a tick to fire.
+    await asyncio.sleep(0.05)
+    assert ("spark1", "r-crash") in fb.cancelled
+    saved = mgr.get("r-crash")
+    assert saved is not None and saved.status == "failed"
+
+
+def test_bench_store_indexes_left_join_baselines_and_get_summary(tmp_path):
+    import sqlite3
+
+    db = sqlite3.connect(tmp_path / "bench.db")
+    db.row_factory = sqlite3.Row
+    store = BenchStore(db)
+    idxs = {r[0] for r in store.db.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
+    assert {"bench_runs_status", "bench_runs_bench_status"} <= idxs
+    r = _run("r-sum", canonical({}), 100.0)
+    r.series = {"telemetry.spark1.gpu0.temp": [70.0, 71.0], "spark1.tflops": [95.0]}
+    r.node_states = {
+        "spark1": NodeBenchState(run_id="r-sum", bench_id="gpu-matmul", node_id="spark1", status="succeeded")
+    }
+    store.save(r)
+    store.set_baseline(r.bench_id, r.params_key, "r-sum")
+    listed = store.run_list(None, None, None, 10)
+    assert len(listed) == 1 and listed[0].baseline_for is True
+    summary = store.get_summary("r-sum")
+    assert summary is not None
+    assert summary.id == "r-sum" and summary.baseline_for is True
+    assert summary.series == {"spark1.tflops": [95.0]} and summary.node_states == {}
+    assert len(summary.results) == len(r.results)
+    db.close()

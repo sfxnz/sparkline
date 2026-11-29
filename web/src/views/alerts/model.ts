@@ -4,7 +4,7 @@ import type { Event, Severity } from '../../lib/types';
 
 const RANK: Record<Severity, number> = { info: 0, warning: 1, critical: 2 };
 
-export const isOpenAlert = (e: Event) => e.kind === 'alert' && e.resolved_ts == null;
+export const isOpenAlert = (e: Event) => e.kind === 'alert' && e.resolved_ts == null && e.severity !== 'info';
 
 /** Firing alerts, worst first, then newest first. */
 export function openAlerts(events: readonly Event[]): Event[] {
@@ -99,5 +99,4 @@ export function linkRecoveries(events: readonly Event[]): Links {
   return { recoveryOf, alertOf };
 }
 
-export const SEVERITY_LABEL: Record<Severity, string> = { critical: 'Critical', warning: 'Warning', info: 'Info' };
 export const KIND_LABEL: Record<Event['kind'], string> = { alert: 'Alert', recovered: 'Recovered', node: 'Node', bench: 'Benchmark', system: 'System' };

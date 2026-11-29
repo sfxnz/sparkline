@@ -90,6 +90,7 @@ class Collectors:
 
     def __init__(self, cfg: AgentConfig, src: Sources) -> None:
         self.fs = src.fs
+        self._closed = False
         self.platform: Platform = "darwin" if src.platform == "darwin" else "linux"
         self.failed: list[Unsupported] = []
         self.gpu = self._start("gpu", list(GpuCollector.prefixes), lambda: GpuCollector(src))
@@ -129,10 +130,16 @@ class Collectors:
             self.llm.start()
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         if self.gpu:
             self.gpu.close()
         if self.llm:
             self.llm.close()
+        if self.net:
+            self.net.close()
+        self.fs.close()
 
     def ordered(self) -> list[Collector]:
         built = [self.gpu, self.memory, self.cpu, self.net, self.storage, self.thermal, self.procs, self.llm]
@@ -147,10 +154,10 @@ class Collectors:
     def node_info(self, cfg: AgentConfig) -> NodeInfo:
         return NodeInfo(
             node_id=cfg.node_id,
-            hostname=self.fs.read("/proc/sys/kernel/hostname").strip(),
+            hostname=(self.fs.read_once("/proc/sys/kernel/hostname") or "").strip(),
             agent_version=AGENT_VERSION,
             os=os_name(self.fs),
-            kernel=self.fs.read("/proc/sys/kernel/osrelease").strip(),
+            kernel=(self.fs.read_once("/proc/sys/kernel/osrelease") or "").strip(),
             platform=self.platform,
             versions=self.gpu.versions if self.gpu else {},
             driver=self.gpu.driver if self.gpu else None,

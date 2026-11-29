@@ -17,24 +17,37 @@ import argparse
 import contextlib
 import http.client
 import json
-import socket
 import statistics
 import threading
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from benchlib import detail, fail, live, log, on_sigterm, progress, result
+
+if TYPE_CHECKING:
+    from sparkline.bench.payloads.llm_common import (
+        LOCK,
+        STOP,
+        connect,
+        endpoint_model,
+        shutdown_open_sockets,
+    )
+else:
+    try:
+        from llm_common import LOCK, STOP, connect, endpoint_model, shutdown_open_sockets
+    except ImportError:
+        from sparkline.bench.payloads.llm_common import (
+            LOCK,
+            STOP,
+            connect,
+            endpoint_model,
+            shutdown_open_sockets,
+        )
 from llm_inference import (
-    GENERIC_OWNERS,
     HIST_MAX,
     LIVE_EVERY_S,
-    LOCK,
-    OPEN,
     RATE_MIN_S,
-    STOP,
     Slot,
-    connect,
-    get_json,
     ms,
     one_request,
     pct,
@@ -89,22 +102,7 @@ def label(prompt: str) -> str:
 def endpoint(base: str, wanted: str) -> tuple[str, str]:
     """The model to stream from (the first served one when none is given) and the engine, as llm_inference
     reports them."""
-    try:
-        models, headers = get_json(base, "/v1/models")
-    except (OSError, ValueError, http.client.HTTPException) as e:
-        fail(
-            "LLM endpoint unreachable",
-            f"{base}/v1/models: {e}",
-            "Check that the server is running and serves the OpenAI API at that address",
-        )
-    entries = models.get("data") or []
-    model = wanted or (entries[0]["id"] if entries else "")
-    if not model:
-        fail("No model to test", "/v1/models listed no models and none was given", "Set the model parameter")
-    owner = next((m.get("owned_by", "") for m in entries if m.get("id") == model), "")
-    engine = owner if owner.lower() not in GENERIC_OWNERS else headers.get("server", "")
-    log(f"model {model}, engine {engine} (owned_by={owner!r}, server={headers.get('server')!r})")
-    return model, engine.split("/")[0] or "unknown engine"
+    return endpoint_model(base, wanted)
 
 
 def generation_tokens(base: str) -> float | None:
@@ -157,9 +155,15 @@ class ServerRate:
             done.wait(METRICS_EVERY_S)
 
 
-def clip(have: str, more: str, cap: int) -> tuple[str, bool]:
-    s = have + more
-    return s[:cap], len(s) > cap
+def _append_capped(buf: list[str], have_len: int, more: str, cap: int) -> tuple[int, bool]:
+    if have_len >= cap:
+        return have_len, bool(more)
+    room = cap - have_len
+    if len(more) > room:
+        buf.append(more[:room])
+        return cap, True
+    buf.append(more)
+    return have_len + len(more), False
 
 
 class Stream(Slot):
@@ -170,19 +174,32 @@ class Stream(Slot):
         super().__init__(show, index)
         self.prompt, self.label = prompt, label
         self.last: float | None = None
-        self.answer = self.reasoning = ""
+        self._answer_buf: list[str] = []
+        self._reasoning_buf: list[str] = []
+        self._answer_len = 0
+        self._reasoning_len = 0
         self.cut = False
 
+    @property
+    def answer(self) -> str:
+        return "".join(self._answer_buf)
+
+    @property
+    def reasoning(self) -> str:
+        return "".join(self._reasoning_buf)
+
     def chunk(self, out: dict, answer: str, thought: str, used: Any) -> None:
-        super().chunk(out, answer, thought, used)
         cap = self.level.a.max_tokens * TEXT_PER_TOKEN
         with LOCK:
+            self._apply_chunk(out, answer, thought, used)
             self.last = out["last"]
             if answer:
-                self.answer, cut = clip(self.answer, answer, cap)
+                self._answer_len, cut = _append_capped(self._answer_buf, self._answer_len, answer, cap)
                 self.cut |= cut
             if thought:
-                self.reasoning, cut = clip(self.reasoning, thought, cap)
+                self._reasoning_len, cut = _append_capped(
+                    self._reasoning_buf, self._reasoning_len, thought, cap
+                )
                 self.cut |= cut
 
 
@@ -234,12 +251,7 @@ class Showcase:
                 self.report(now)
                 due = now + LIVE_EVERY_S
         except BaseException:
-            STOP.set()
-            with LOCK:
-                socks = list(OPEN)
-            for sock in socks:
-                with contextlib.suppress(OSError):
-                    sock.shutdown(socket.SHUT_RDWR)
+            shutdown_open_sockets()
             with contextlib.suppress(Exception):
                 live(self.snapshot(time.perf_counter(), regular=False))
                 detail(showcase=self.detail())

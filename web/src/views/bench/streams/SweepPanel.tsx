@@ -114,10 +114,13 @@ function LevelChart({ title, levels, series, format, axis, label, peak, hover, o
         aria-label={summary}
         // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
         tabIndex={0}
-        onPointerMove={(e) => { onHover(nearest(e.clientX, e.currentTarget)); }}
-        onPointerLeave={() => { onHover(null); }}
+        onPointerMove={(e) => {
+          const next = nearest(e.clientX, e.currentTarget);
+          if (next !== hover) onHover(next);
+        }}
+        onPointerLeave={() => { if (hover !== null) onHover(null); }}
         onFocus={() => { onHover(peak ?? levels[0] ?? null); }}
-        onBlur={() => { onHover(null); }}
+        onBlur={() => { if (hover !== null) onHover(null); }}
         onKeyDown={onKey}
       >
         {width > 0 ? (
@@ -164,8 +167,52 @@ interface Props {
   actions?: ReactNode;
 }
 
-export function SweepPanel({ levels: rows, planned, status, actions }: Props) {
+/** Hover state is isolated to the chart grid so pointer movement never re-renders the sweep Table below. */
+function SweepCharts({
+  levels,
+  out,
+  decode,
+  ttft,
+  peak,
+}: {
+  levels: readonly number[];
+  out: readonly (number | null)[];
+  decode: readonly (number | null)[];
+  ttft: readonly [readonly (number | null)[], readonly (number | null)[]];
+  peak: number | null;
+}) {
   const [hover, setHover] = useState<number | null>(null);
+  const has = (values: readonly (number | null)[]) => values.some((v) => v != null);
+  return (
+    <div className="strm-multiples">
+      {has(out) ? <LevelChart title="Output tokens/s" levels={levels} series={[{ label: 'Output', values: out }]} format={tokS} axis={formatValue} label={formatTokS} peak={peak} hover={hover} onHover={setHover} /> : null}
+      {has(decode) ? <LevelChart title="Decode tokens/s per request" levels={levels} series={[{ label: 'Median', values: decode }]} format={tokS} axis={formatValue} label={formatTokS} peak={peak} hover={hover} onHover={setHover} /> : null}
+      {has(ttft[0]) || has(ttft[1]) ? (
+        <LevelChart
+          title="Time to first token"
+          levels={levels}
+          series={[{ label: 'p50', values: ttft[0] }, { label: 'p95', values: ttft[1] }]}
+          format={formatMs}
+          axis={msAxis}
+          peak={peak}
+          hover={hover}
+          onHover={setHover}
+          legend={
+            <span className="strm-legend" aria-hidden="true">
+              <span><span className="strm-legend__bar" />p50</span>
+              <span>
+                <svg className="strm-legend__whisker" viewBox="0 0 10 10"><path d="M5,2V10M1,2H9" /></svg>
+                p95
+              </span>
+            </span>
+          }
+        />
+      ) : null}
+    </div>
+  );
+}
+
+export function SweepPanel({ levels: rows, planned, status, actions }: Props) {
   const levels = rows.map((r) => r.level);
   const peak = peakLevel(rows);
   const peakRow = rows.find((r) => r.level === peak);
@@ -238,31 +285,7 @@ export function SweepPanel({ levels: rows, planned, status, actions }: Props) {
   return (
     <Panel title="Concurrency sweep" subtitle={subtitle} actions={actions} className="strm-sweep">
       <div className="strm-sweep__body">
-        {charts ? (
-          <div className="strm-multiples">
-            {has(out) ? <LevelChart title="Output tokens/s" levels={levels} series={[{ label: 'Output', values: out }]} format={tokS} axis={formatValue} label={formatTokS} peak={peak} hover={hover} onHover={setHover} /> : null}
-            {has(decode) ? <LevelChart title="Decode tokens/s per request" levels={levels} series={[{ label: 'Median', values: decode }]} format={tokS} axis={formatValue} label={formatTokS} peak={peak} hover={hover} onHover={setHover} /> : null}
-            {has(ttft[0]) || has(ttft[1]) ? <LevelChart
-              title="Time to first token"
-              levels={levels}
-              series={[{ label: 'p50', values: ttft[0] }, { label: 'p95', values: ttft[1] }]}
-              format={formatMs}
-              axis={msAxis}
-              peak={peak}
-              hover={hover}
-              onHover={setHover}
-              legend={
-                <span className="strm-legend" aria-hidden="true">
-                  <span><span className="strm-legend__bar" />p50</span>
-                  <span>
-                    <svg className="strm-legend__whisker" viewBox="0 0 10 10"><path d="M5,2V10M1,2H9" /></svg>
-                    p95
-                  </span>
-                </span>
-              }
-            /> : null}
-          </div>
-        ) : null}
+        {charts ? <SweepCharts levels={levels} out={out} decode={decode} ttft={ttft} peak={peak} /> : null}
         {charts ? <p className="strm-sweep__axis">Concurrent streams, each step doubling{peak !== null ? ' · the peak-output level is highlighted' : ''}</p> : null}
         {rows.length > 1 && !charts ? <p className="strm-note">No request at any level produced a token, so there are no speeds or times to chart.</p> : null}
         <div className="strm-sweep__table">

@@ -17,10 +17,10 @@ export function Tooltip({ content, children, placement = 'top', delay = 350 }: P
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bubble = useRef<HTMLSpanElement>(null);
 
-  // Keep the bubble inside the viewport: an anchor near the right/left edge shifts it sideways. Checked on mount
-  // (a hidden bubble still counts toward page width), on open and on resize; written only when it changes.
-  // An open bubble also stays inside every ancestor that clips it, such as the shell's content column.
+  // Measure and clamp inside the viewport / clipping ancestors lazily ONLY while open (avoids O(N) layout thrashing
+  // and per-tooltip window resize listeners for closed tooltips on mount).
   useLayoutEffect(() => {
+    if (!open) return;
     const el = bubble.current;
     if (!el) return;
     const fit = () => {
@@ -29,7 +29,7 @@ export function Tooltip({ content, children, placement = 'top', delay = 350 }: P
       const margin = 8;
       let lo = margin;
       let hi = document.documentElement.clientWidth - margin;
-      for (let p = open ? el.parentElement : null; p; p = p.parentElement) {
+      for (let p = el.parentElement; p; p = p.parentElement) {
         if (getComputedStyle(p).overflowX === 'visible') continue;
         const b = p.getBoundingClientRect();
         lo = Math.max(lo, b.left + margin);
@@ -62,7 +62,10 @@ export function Tooltip({ content, children, placement = 'top', delay = 350 }: P
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setOpen(false);
+      }
     };
     document.addEventListener('keydown', onKey);
     return () => { document.removeEventListener('keydown', onKey); };

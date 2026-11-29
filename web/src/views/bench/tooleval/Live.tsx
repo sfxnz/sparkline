@@ -4,12 +4,12 @@
 // the first snapshot the same layout shimmers while the payload checks the endpoint.
 import { LoaderCircle } from 'lucide-react';
 import { useEffect, useMemo, useRef } from 'react';
+import { Banner } from '../../../design/components/Banner';
 import { announce } from '../../../design/components/LiveAnnouncer';
 import { Skeleton } from '../../../design/components/Skeleton';
 import { useNow } from '../../../design/useNow';
 import type { BenchRun } from '../../../lib/types';
 import { useCluster } from '../../../store/cluster';
-import { Banner } from '../../alerts/parts/Banner';
 import { stopwatch } from '../model';
 import { Board, BoardSkeleton } from './Board';
 import {
@@ -76,7 +76,7 @@ export function ScoreBlock({ score, caption, lines, tone }: { score: number | nu
       <ScoreRing score={score} size={104} tone={tone} label={score === null ? `${caption}: nothing graded yet` : `${caption}: ${score}%`} />
       <div className="te-score__text">
         <p className="te-score__caption">{caption}</p>
-        {lines.map((l) => <p key={l} className="te-score__line num">{l}</p>)}
+        {lines.map((l, i) => <p key={`${i}:${l}`} className="te-score__line num">{l}</p>)}
       </div>
     </div>
   );
@@ -102,9 +102,9 @@ function LiveNotes({ live }: { live: Live }) {
   if (!warnings.length && !n) return null;
   return (
     <div className="te-notes">
-      {warnings.map((w) => {
+      {warnings.map((w, i) => {
         const { title, text } = warningParts(w);
-        return <Banner key={w} tone="warn" title={title} text={text || undefined} />;
+        return <Banner key={`${i}:${w}`} tone="warn" title={title} text={text || undefined} />;
       })}
       {n ? (
         <Banner
@@ -156,7 +156,7 @@ function NowRunning({ live }: { live: Live }) {
 }
 
 function RunningTimer({ since }: { since: number | null }) {
-  const now = useNow(1000) / 1000 + useCluster.getState().clockOffset;
+  const now = useNow(1000, since !== null) / 1000 + useCluster.getState().clockOffset;
   if (since === null) return null;
   return (
     <span className="te-now__timer num">

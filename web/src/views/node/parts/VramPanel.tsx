@@ -8,9 +8,9 @@ import { gpuKey } from '../../../lib/metrics';
 import type { GpuInfo } from '../../../lib/types';
 import { useCluster } from '../../../store/cluster';
 import { useLatest } from '../../../store/live';
-import { lastKnownValue } from '../../shared/live';
-import { useRerenderOnBufferWrite, useFreshness } from './hooks';
-import { StaleAge } from './MemoryHero';
+import { lastKnownValue, useNodeFreshness } from '../../shared/live';
+import { UpdatedAgo } from '../../shared/UpdatedAgo';
+import { useRerenderOnBufferWrite } from './hooks';
 import { gpuSelector } from './selectors';
 import { useGpuGap } from './useGpuGap';
 
@@ -18,14 +18,14 @@ const pct = (n: number) => formatPercent(n, n > 0 && n < 10 ? 1 : 0);
 
 /** One bar per GPU with memory of its own: how full each card's VRAM is. */
 export function VramPanel({ nodeId, gpus }: { nodeId: string; gpus: readonly GpuInfo[] }) {
-  const { stale, waiting } = useFreshness(nodeId);
+  const { stale, waiting } = useNodeFreshness(nodeId);
   const info = useCluster((s) => s.nodes[nodeId]?.info);
   const answering = gpus.filter((g) => !lostGpu(info, g.index));
   const names = new Set(answering.map((g) => g.name));
   const [shared] = names.size === 1 ? names : [];
   const whose = shared ? `${answering.length === 1 ? 'The' : 'Each'} ${shared}’s` : 'Each GPU’s';
   return (
-    <Panel title="GPU memory" subtitle={`${whose} own memory (VRAM), apart from system memory`} actions={stale ? <StaleAge nodeId={nodeId} /> : null} busy={waiting || undefined}>
+    <Panel title="GPU memory" subtitle={`${whose} own memory (VRAM), apart from system memory`} actions={stale ? <UpdatedAgo node={nodeId} variant="plain" /> : null} busy={waiting || undefined}>
       <ul className={`nvram${stale ? ' nvram--stale' : ''}`} aria-label="VRAM by GPU">
         {gpus.map((g) => (
           <VramBar key={g.index} nodeId={nodeId} gpu={g} model={shared ? null : g.name} />
@@ -39,7 +39,7 @@ function VramBar({ nodeId, gpu, model }: { nodeId: string; gpu: GpuInfo; model: 
   const { index } = gpu;
   const key = gpuKey(index, 'vram_used');
   const live = useLatest(nodeId, gpuSelector(index, 'vram_used'));
-  const { stale, waiting } = useFreshness(nodeId);
+  const { stale, waiting } = useNodeFreshness(nodeId);
   const gap = useGpuGap(nodeId, index)(key);
   const fallback = live === null && stale;
   useRerenderOnBufferWrite(nodeId, fallback);

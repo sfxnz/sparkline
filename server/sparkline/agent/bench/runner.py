@@ -21,13 +21,12 @@ import logging
 import os
 import re
 import shutil
-import signal
 import sys
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import ValidationError
 
@@ -41,6 +40,14 @@ from ...common.schema import (
     Problem,
     Sample,
 )
+from ..exec import (
+    ThrottledPublisher,
+    read_chunked_lines,
+    run_command_lines,
+    shielded_cleanup,
+    terminate_process_group,
+)
+from ..workload import WorkloadCoordinator
 from . import metadata, probes
 from .parsers import parse_json_line
 from .specs import REGISTRY, Bench, Params, validation_message
@@ -51,11 +58,15 @@ RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 LOG_TAIL = 50
 HISTORY = 20
 PUBLISH_MIN_S = 0.5
+DOCKER_CMD_TIMEOUT_S = 30.0
+MAX_JSON_LINE_BYTES = 2 * 1024 * 1024
 WORK_MARKER = ".sparkline-bench-run"  # marks a run's work dir, so the sweep only ever deletes those
 CPU_SMOKE_BENCHES = ("gpu-matmul", "mem-bandwidth", "thermal-soak")  # the payloads that honour --device cpu
 LIVE_MAX_BYTES = 256 * 1024  # compact JSON of one {"live": ...} snapshot; it is re-sent with every publish
 DETAIL_MAX_BYTES = 1024 * 1024  # compact JSON of a run's whole detail
 JSON_MAX_DEPTH = 64  # live/detail nesting; pydantic can't serialize > 255 levels or load stored runs > ~197
+
+JobLifecycle = Literal["starting", "running", "cancelling", "timing_out", "cleaning_up", "done"]
 
 
 class BenchError(Exception):
@@ -119,8 +130,10 @@ class Job:
         self._log: deque[str] = deque(maxlen=LOG_TAIL)
         self._logged_once: set[str] = set()
         self.task: asyncio.Task | None = None
+        self.lifecycle: JobLifecycle = "starting"
         self.begun = False  # the task has started executing (cancelling before that never reaches it)
         self.cancel_requested = False
+        self._detail_cache: tuple[dict[str, Any], str] | None = None
         self.state = NodeBenchState(
             run_id=req.run_id,
             bench_id=bench.id,
@@ -206,10 +219,12 @@ class Job:
                 self.changed()
         if "detail" in msg and self._usable_object("detail", msg["detail"]):
             detail = {**self.state.detail, **msg["detail"]}  # top-level keys replace
-            if len(json.dumps(detail, separators=(",", ":"))) > DETAIL_MAX_BYTES:
+            encoded = json.dumps(detail, separators=(",", ":"))
+            if len(encoded) > DETAIL_MAX_BYTES:
                 self._log_once("detail too large, dropped")
             else:
                 self.state.detail = detail
+                self._detail_cache = (detail, encoded)
                 self.changed()
         if "log" in msg:
             self.log(str(msg["log"]))
@@ -270,7 +285,7 @@ class Job:
 
         Returns (exit code, all output lines). Cancellation terminates the whole process group.
         """
-        self.make_dir()
+        await asyncio.to_thread(self.make_dir)
         if argv[:2] == ["docker", "run"]:
             self.containers.add(self.container_name())
         env = {**os.environ, "PYTHONUNBUFFERED": "1"}
@@ -283,7 +298,6 @@ class Job:
                 start_new_session=True,
                 cwd=self.dir,
                 env=env,
-                limit=2**20,
             )
         except FileNotFoundError as e:
             raise BenchError(
@@ -298,15 +312,17 @@ class Job:
         assert proc.stdout is not None
         stdout = proc.stdout
 
+        def on_raw(raw: bytes) -> None:
+            line = raw.decode(errors="replace")
+            lines.append(line)
+            msg = parse_json_line(line)
+            if msg is not None:
+                self.handle(msg)
+            elif line.strip():
+                self.log(line)
+
         async def read() -> None:
-            while raw := await stdout.readline():
-                line = raw.decode(errors="replace").rstrip("\n")
-                lines.append(line)
-                msg = parse_json_line(line)
-                if msg is not None:
-                    self.handle(msg)
-                elif line.strip():
-                    self.log(line)
+            await read_chunked_lines(stdout, on_raw, max_line_bytes=MAX_JSON_LINE_BYTES)
 
         try:
             await read()
@@ -314,6 +330,8 @@ class Job:
         finally:
             if watcher:
                 watcher.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await watcher
             if await self.runner._terminate(proc) and argv[:2] == ["docker", "run"]:
                 self.docker_killed = True
             # Cancelled or timed out: keep what the payload printed while exiting (its last live snapshot, a
@@ -403,6 +421,7 @@ class BenchRunner:
         payload_device: str = "cuda",
         docker: str = "docker",
         late_container_s: float = 3.0,
+        coordinator: WorkloadCoordinator | None = None,
     ) -> None:
         if jobs is None:
             from .jobs import JOBS
@@ -423,15 +442,29 @@ class BenchRunner:
         self.payload_device = payload_device  # "cpu" only for code-path smoke tests of GPU payloads
         self.docker = docker  # the CLI used for housekeeping (ps / rm); tests swap in a fake
         self.late_container_s = late_container_s
+        self._coordinator = coordinator or WorkloadCoordinator(node_id)
         self._start_lock = asyncio.Lock()
         self._probe = probe or (
             lambda: probes.probe(self.info(), self.image, self.work_dir, self.docker_sock)
         )
         self._env: tuple[float, probes.Env] | None = None
         self.current: Job | None = None
+        self._starting_run_id: str | None = None
+        self._starting_bench_id: str | None = None
+        self._cancelled_pending: deque[str] = deque(maxlen=HISTORY * 2)
         self.finished: deque[NodeBenchState] = deque(maxlen=HISTORY)
-        self._last_pub = 0.0
-        self._pending: asyncio.TimerHandle | None = None
+        self._pub = ThrottledPublisher[Job](
+            self._publish_job, min_interval_s=PUBLISH_MIN_S, label="bench state"
+        )
+
+    def bind_coordinator(self, coordinator: WorkloadCoordinator) -> None:
+        self._coordinator = coordinator
+        if self.current is not None:
+            st = self.current.state
+            self._coordinator.bench_phase = "running"
+            from ..workload import BenchSlot
+
+            self._coordinator.bench_slot = BenchSlot(bench_id=st.bench_id, run_id=st.run_id, status=st.status)
 
     # -- catalog ---------------------------------------------------------------------------------------
     async def env(self, fresh: bool = False) -> probes.Env:
@@ -527,59 +560,92 @@ class BenchRunner:
         uses_gpu = bench.uses_gpu(params)
         if req.gpu_index is not None and not uses_gpu:
             raise Rejected(422, probes.unused_gpu(bench.name, bench.gpu, req.gpu_index))
-        if self.current is not None:
-            cur = self.current.state
-            raise self._reject(
-                409,
-                f"A benchmark is already running on {self.node_id}",
-                f"{cur.bench_id} (run {cur.run_id}) is {cur.status}",
-                "Wait for it to finish or cancel it",
-            )
         if any(s.run_id == req.run_id for s in self.finished):
             raise self._reject(409, "Run id already used", req.run_id, "Use a new run id")
-        left = await self.sweep()
-        if left:
-            raise self._reject(
-                409,
-                f"A benchmark container from an earlier run is still on {self.node_id}",
-                f"docker could not remove {', '.join(left)}",
-                f"Run `docker rm -f {' '.join(left)}` on {self.node_id}, then run again",
-            )
-        env = await self.env(fresh=True)
-        problem, _ = probes.availability(bench.id, env)
-        if problem is not None:
-            raise Rejected(422, problem)
-        gpu = probes.resolve_gpu(self.node_id, self.info(), req.gpu_index) if uses_gpu else None
-        if isinstance(gpu, Problem):
-            raise Rejected(422, gpu)
-        await asyncio.to_thread(metadata.suite_hashes)  # cached; the first call runs git
-        if self.current is not None:  # re-check after the awaits
-            raise self._reject(409, f"A benchmark is already running on {self.node_id}", "", "Wait or cancel")
-        job = Job(self, req, bench, params, env, gpu)
-        docker = "docker" in bench.requires
-        est = job.estimate
-        job.state.metadata = {
-            **metadata.static(
-                job.info, self.image if docker else None, env.image_id if docker else None, gpu
-            ),
-            "params": params.model_dump(),
-            "role": req.role,
-            "rank": req.rank,
-            "world_size": req.world_size,
-            "peer_node": req.peer_node,
-            "peer_ip": req.peer_ip,
-            "timeout_s": job.timeout_s,
-            "est_duration_s": round(est.seconds, 1) if est.grounded else None,
-            "start": metadata.telemetry(self.latest(), gpu),
-            "started_ts": job.state.started_ts,
-        }
-        self.current = job
-        job.task = asyncio.create_task(self._execute(job, self.jobs[bench.id]))
-        job.changed(immediate=True)
-        return job.state.model_copy(deep=True)
+        if (busy := await self._coordinator.reserve_bench_start(bench.id, req.run_id)) is not None:
+            raise Rejected(409, busy)
+        self._starting_run_id = req.run_id
+        self._starting_bench_id = bench.id
+        committed = False
+        try:
+            if self.current is not None:
+                cur = self.current.state
+                raise self._reject(
+                    409,
+                    f"A benchmark is already running on {self.node_id}",
+                    f"{cur.bench_id} (run {cur.run_id}) is {cur.status}",
+                    "Wait for it to finish or cancel it",
+                )
+            left = await self.sweep()
+            if left:
+                raise self._reject(
+                    409,
+                    f"A benchmark container from an earlier run is still on {self.node_id}",
+                    f"docker could not remove {', '.join(left)}",
+                    f"Run `docker rm -f {' '.join(left)}` on {self.node_id}, then run again",
+                )
+            env = await self.env(fresh=True)
+            problem, _ = probes.availability(bench.id, env)
+            if problem is not None:
+                raise Rejected(422, problem)
+            gpu = probes.resolve_gpu(self.node_id, self.info(), req.gpu_index) if uses_gpu else None
+            if isinstance(gpu, Problem):
+                raise Rejected(422, gpu)
+            await asyncio.to_thread(metadata.suite_hashes)  # cached; the first call runs git
+            if self.current is not None:  # re-check after the awaits
+                raise self._reject(
+                    409, f"A benchmark is already running on {self.node_id}", "", "Wait or cancel"
+                )
+            if req.run_id in self._cancelled_pending:
+                # A cancel arrived while start was in flight (e.g. slow probe/sweep or console timeout):
+                # record cancelled immediately without launching the payload.
+                now = time.time()
+                cancelled = NodeBenchState(
+                    run_id=req.run_id,
+                    bench_id=bench.id,
+                    node_id=self.node_id,
+                    role=req.role,
+                    status="cancelled",
+                    phase="Cancelled",
+                    started_ts=now,
+                    finished_ts=now,
+                )
+                self.finished.appendleft(cancelled)
+                self._publish_state(cancelled)
+                return cancelled.model_copy(deep=True)
+            job = Job(self, req, bench, params, env, gpu)
+            docker = "docker" in bench.requires
+            est = job.estimate
+            job.state.metadata = {
+                **metadata.static(
+                    job.info, self.image if docker else None, env.image_id if docker else None, gpu
+                ),
+                "params": params.model_dump(),
+                "role": req.role,
+                "rank": req.rank,
+                "world_size": req.world_size,
+                "peer_node": req.peer_node,
+                "peer_ip": req.peer_ip,
+                "timeout_s": job.timeout_s,
+                "est_duration_s": round(est.seconds, 1) if est.grounded else None,
+                "start": metadata.telemetry(self.latest(), gpu),
+                "started_ts": job.state.started_ts,
+            }
+            self.current = job
+            await self._coordinator.mark_bench_running(bench.id, req.run_id)
+            committed = True
+            job.task = asyncio.create_task(self._execute(job, self.jobs[bench.id]))
+            job.changed(immediate=True)
+            return job.state.model_copy(deep=True)
+        finally:
+            self._starting_run_id = None
+            self._starting_bench_id = None
+            if not committed:
+                self._coordinator.mark_bench_idle(req.run_id)
 
     async def _execute(self, job: Job, fn: JobFn) -> None:
         job.begun = True
+        job.lifecycle = "cancelling" if job.cancel_requested else "running"
         status, error = "succeeded", None
         try:
             if job.cancel_requested:
@@ -607,15 +673,24 @@ class BenchRunner:
                     )
                 )
         except TimeoutError:
-            status = "failed"
-            est = job.estimate
-            error = Problem(
-                message=f"{job.bench.name} timed out on {job.node_id}",
-                cause=f"Still running after {job.timeout_s:.0f} s"
-                + (f" (estimate {est.seconds:.0f} s)" if est.grounded else ""),
-                fix="Check the log tail; another workload may be competing for the GPU or link. "
-                "Run again when the node is idle.",
-            )
+            if job.cancel_requested:
+                # Cancel always dominates timeout: a cancel that landed during the grace wait must not
+                # misclassify a user-cancelled run as a timeout failure.
+                status = "cancelled"
+                task = asyncio.current_task()
+                if task is not None:
+                    task.uncancel()
+            else:
+                job.lifecycle = "timing_out"
+                status = "failed"
+                est = job.estimate
+                error = Problem(
+                    message=f"{job.bench.name} timed out on {job.node_id}",
+                    cause=f"Still running after {job.timeout_s:.0f} s"
+                    + (f" (estimate {est.seconds:.0f} s)" if est.grounded else ""),
+                    fix="Check the log tail; another workload may be competing for the GPU or link. "
+                    "Run again when the node is idle.",
+                )
         except asyncio.CancelledError:
             status = "cancelled"
             task = asyncio.current_task()
@@ -632,7 +707,11 @@ class BenchRunner:
                 fix="This is a bug in the agent's benchmark code; the log tail has details",
             )
         finally:
+            job.lifecycle = "cleaning_up"
             await self._cleanup(job)
+        if job.cancel_requested and status == "failed" and error is not None and "timed out" in error.message:
+            status, error = "cancelled", None
+        job.lifecycle = "done"
         st = job.state
         st.status = status  # type: ignore[assignment]
         st.error = error
@@ -646,25 +725,13 @@ class BenchRunner:
         st.metadata["finished_ts"] = st.finished_ts
         self.finished.appendleft(st)
         self.current = None
+        self._coordinator.mark_bench_idle(job.req.run_id)
         self._changed(job, immediate=True)
 
     async def _cleanup(self, job: Job) -> None:
         """Run job.cleanup() to the end even if this task is cancelled again meanwhile: the bookkeeping after
         it must always happen, or the node stays 'busy' for good."""
-        t = asyncio.ensure_future(job.cleanup())
-        while True:
-            try:
-                await asyncio.shield(t)
-                return
-            except asyncio.CancelledError:
-                cur = asyncio.current_task()
-                if cur is not None:
-                    cur.uncancel()
-                if t.done():
-                    return
-            except Exception:
-                log.exception("benchmark cleanup failed for %s", job.req.run_id)
-                return
+        await shielded_cleanup(job.cleanup(), f"benchmark cleanup for {job.req.run_id}")
 
     async def sweep(self) -> list[str]:
         """Remove bench containers and work directories left by an earlier agent process (e.g. one that was
@@ -679,11 +746,15 @@ class BenchRunner:
             await self._docker_rm(cid)
         left = await self._labelled_containers() if ids else []
         work = Path(self.work_dir)
-        with contextlib.suppress(OSError):
-            for d in work.iterdir():
-                if d.is_dir() and not d.is_symlink() and (d / WORK_MARKER).is_file():
-                    log.warning("removing leftover benchmark work directory %s", d)
-                    await asyncio.to_thread(shutil.rmtree, d, True)
+
+        def _sweep_dirs() -> None:
+            with contextlib.suppress(OSError):
+                for d in work.iterdir():
+                    if d.is_dir() and not d.is_symlink() and (d / WORK_MARKER).is_file():
+                        log.warning("removing leftover benchmark work directory %s", d)
+                        shutil.rmtree(d, ignore_errors=True)
+
+        await asyncio.to_thread(_sweep_dirs)
         return left
 
     async def _labelled_containers(self, run_id: str | None = None) -> list[str]:
@@ -691,18 +762,19 @@ class BenchRunner:
         label = f"sparkline.bench={run_id}" if run_id else "sparkline.bench"
         argv = [self.docker, "ps", "-aq", "--filter", f"label={label}"]
         argv += ["--filter", f"label=sparkline.node={self.node_id}"]
+        out: list[str] = []
         try:
-            p = await asyncio.create_subprocess_exec(
-                *argv,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
+            rc, timed_out, _ = await run_command_lines(
+                argv,
+                on_line=lambda raw: out.extend(raw.decode(errors="replace").split()),
+                timeout=DOCKER_CMD_TIMEOUT_S,
+                kill_grace_s=min(self.kill_grace_s, 2.0),
+                stderr_devnull=True,
             )
-            out, _ = await asyncio.wait_for(p.communicate(), 30)
-        except (OSError, TimeoutError) as e:
+        except OSError as e:
             log.debug("docker ps failed: %s", e)
             return []
-        return out.decode(errors="replace").split() if p.returncode == 0 else []
+        return out if not timed_out and rc == 0 else []
 
     async def _remove_late(self, run_id: str) -> None:
         """After a killed `docker run`, remove the run's container if dockerd creates it within the window."""
@@ -724,71 +796,73 @@ class BenchRunner:
         if job is not None and job.state.run_id == run_id:
             if job.task is not None and not job.task.done() and not job.cancel_requested:
                 # Once only: a second CancelledError would land in the SIGTERM grace wait or the cleanup.
+                job.lifecycle = "cancelling"
                 job.state.phase = "Cancelling"
                 job.cancel_requested = True
                 if job.begun:
                     job.task.cancel()
                 job.changed(immediate=True)
             return job.state.model_copy(deep=True)
+        if run_id not in self._cancelled_pending:
+            self._cancelled_pending.append(run_id)
+        if self._starting_run_id == run_id:
+            return NodeBenchState(
+                run_id=run_id,
+                bench_id=self._starting_bench_id or "",
+                node_id=self.node_id,
+                status="running",
+                phase="Cancelling",
+            )
         return self.get(run_id)
 
     async def shutdown(self) -> None:
         job = self.current
         if job is not None and job.task is not None:
             self.cancel(job.state.run_id)
-            await asyncio.wait({job.task}, timeout=self.kill_grace_s + 15)
-        if self._pending:
-            self._pending.cancel()
+            await asyncio.wait({job.task}, timeout=self.kill_grace_s + DOCKER_CMD_TIMEOUT_S + 5.0)
+        self._pub.cancel()
 
     # -- processes -------------------------------------------------------------------------------------
     async def _terminate(self, proc: asyncio.subprocess.Process) -> bool:
-        """SIGTERM the process group, SIGKILL it after the grace period; also reaps stragglers.
-
-        Returns True if the process was still running (it was signalled rather than exiting on its own)."""
-        killed = proc.returncode is None
-        try:
-            if killed:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGTERM)
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(asyncio.shield(proc.wait()), self.kill_grace_s)
-        finally:  # even if cancelled during the grace wait: never leave a payload that ignores SIGTERM
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(proc.pid, signal.SIGKILL)  # children left in the group (leader may be gone already)
-            if proc.returncode is None:
-                await proc.wait()
-        return killed
+        return await terminate_process_group(proc, self.kill_grace_s)
 
     async def _docker_rm(self, name: str) -> None:
         try:
-            p = await asyncio.create_subprocess_exec(
-                self.docker,
-                "rm",
-                "-f",
-                name,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
+            rc, timed_out, _ = await run_command_lines(
+                [self.docker, "rm", "-f", name],
+                timeout=DOCKER_CMD_TIMEOUT_S,
+                kill_grace_s=min(self.kill_grace_s, 2.0),
             )
-            await asyncio.wait_for(p.wait(), 30)
-        except (OSError, TimeoutError) as e:
+            if timed_out:
+                log.warning("docker rm -f %s timed out after %.0f s", name, DOCKER_CMD_TIMEOUT_S)
+            elif rc != 0:
+                log.debug("docker rm -f %s exited %d", name, rc)
+        except OSError as e:
             log.warning("docker rm -f %s failed: %s", name, e)
 
     # -- publishing ------------------------------------------------------------------------------------
     def _changed(self, job: Job, immediate: bool = False) -> None:
-        now = time.monotonic()
-        if immediate or now - self._last_pub >= PUBLISH_MIN_S:
-            self._publish_now(job)
-        elif self._pending is None:
-            delay = PUBLISH_MIN_S - (now - self._last_pub)
-            self._pending = asyncio.get_running_loop().call_later(delay, self._publish_now, job)
+        self._pub.schedule(job, immediate=immediate)
 
-    def _publish_now(self, job: Job) -> None:
-        if self._pending is not None:
-            self._pending.cancel()
-            self._pending = None
-        self._last_pub = time.monotonic()
-        msg = f'{{"type":"bench","node_id":{json.dumps(self.node_id)},"run":{job.state.model_dump_json()}}}'
+    def _serialize_job(self, job: Job) -> str:
+        st = job.state
+        if not st.detail:
+            return st.model_dump_json()
+        cache = job._detail_cache
+        if cache is None or cache[0] is not st.detail:
+            encoded = json.dumps(st.detail, separators=(",", ":"))
+            job._detail_cache = (st.detail, encoded)
+        else:
+            encoded = cache[1]
+        base = st.model_dump_json(exclude={"detail"})
+        return f'{base[:-1]},"detail":{encoded}}}'
+
+    def _publish_job(self, job: Job) -> None:
+        msg = f'{{"type":"bench","node_id":{json.dumps(self.node_id)},"run":{self._serialize_job(job)}}}'
+        self.publish(msg)
+
+    def _publish_state(self, st: NodeBenchState) -> None:
+        msg = f'{{"type":"bench","node_id":{json.dumps(self.node_id)},"run":{st.model_dump_json()}}}'
         try:
             self.publish(msg)
         except Exception:

@@ -635,3 +635,61 @@ def test_after_a_restart_the_console_follows_adopts_or_fails_what_the_agents_rep
             console.stop()
         http.close()
         agent.stop()
+
+
+def test_stop_timeout_bounds_unreachable_node_and_releases_healthy_peer(env, monkeypatch):
+    http, mgr = env["http"], env["console"].state.serve
+    monkeypatch.setattr(serve_mod, "STOP_TIMEOUT_S", 0.4)
+    serve = start(env, TWO).json()
+    until(http, serve["id"], "serving", 15)
+    reach = mgr.backend.stop
+
+    async def stop(node: str, serve_id: str):
+        if node == "n1":
+            raise serve_mod.ServeError(
+                503, serve_mod.Problem(message="n1 is unreachable", cause="down", fix="wait")
+            )
+        return await reach(node, serve_id)
+
+    monkeypatch.setattr(mgr.backend, "stop", stop)
+    assert http.post(f"/api/v1/serves/{serve['id']}/stop").status_code == 202
+    # Healthy peer n2 is stopped and released from ClusterWorkload while n1 is retrying,
+    # and once STOP_TIMEOUT_S elapses the serve transitions to failed instead of spinning forever.
+    failed = until(http, serve["id"], "failed", 10)
+    assert failed["nodes"]["n2"]["status"] == "stopped"
+    assert failed["nodes"]["n1"]["status"] == "failed"
+    assert mgr.workload.bench_conflict("n2") is None
+
+
+def test_ask_never_overwrites_terminal_serve_row_and_stops_stray_container(env):
+    http, mgr = env["http"], env["console"].state.serve
+    serve = start(env, ONE).json()
+    until(http, serve["id"], "serving")
+    assert http.post(f"/api/v1/serves/{serve['id']}/stop").status_code == 202
+    until(http, serve["id"], "stopped")
+    # Simulate a stray container reporting the already-stopped serve_id when the agent reconnects.
+    env["apps"]["n1"].state.serve_current = {
+        "serve_id": serve["id"],
+        "owner": OWNER,
+        "repo": ONE,
+        "sha": serve["sha"],
+        "node_id": "n1",
+        "rank": 0,
+        "status": "serving",
+        "phase": "Serving",
+        "port": 8000,
+        "url": "http://10.0.0.1:8000",
+    }
+    before_stops = len(stops(env, "n1"))
+    # Bump connected_at so _watch() runs _ask("n1") on the console event loop.
+    src = mgr.cluster.sources["n1"]
+    src.connected_at = (src.connected_at or 0.0) + 1.0
+    wait_for(lambda: len(stops(env, "n1")) > before_stops, 5, "stray container stop")
+    # Stored serve remains stopped and was never re-adopted into active.
+    assert serve["id"] not in mgr.active
+    assert mgr.store.get(serve["id"]).status == "stopped"
+    # Verify serves_status index exists on ServeStore.
+    idxs = {
+        r[0] for r in mgr.store.db.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+    }
+    assert "serves_status" in idxs

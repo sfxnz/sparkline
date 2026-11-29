@@ -35,10 +35,9 @@ export function ToolEvalSection({ run, spec }: { run: BenchRun; spec: BenchSpec 
   const [openId, setOpenId] = useState<string | null>(null);
   const active = isActive(run.status);
 
-  // The count-up and the spoken result play only for a run seen running here, not for one opened afterwards. Set
-  // during render, so the result view mounts already knowing it.
-  const [sawRunning, setSawRunning] = useState(active);
-  if (active && !sawRunning) setSawRunning(true);
+  // The count-up and the spoken result play only for a run seen running here, not for one opened afterwards.
+  // Runs move monotonically queued -> running -> terminal, so active on mount is exact without effects.
+  const [sawRunning] = useState(active);
 
   const ev = evals.find((e) => e.node === node) ?? evals[0];
   if (!ev) {
@@ -92,6 +91,7 @@ export function ToolEvalSection({ run, spec }: { run: BenchRun; spec: BenchSpec 
         </Panel>
         <CategoryPanel summary={ev.summary} />
         <ScenariosPanel
+          key={ev.node}
           records={ev.records}
           total={ev.records.length}
           trials={ev.summary.trials}
@@ -108,7 +108,7 @@ export function ToolEvalSection({ run, spec }: { run: BenchRun; spec: BenchSpec 
       <Panel title={TITLE} subtitle={sub} actions={picker}>
         <StoppedView run={run} ev={ev} onOpen={setOpenId} />
       </Panel>
-      {ev.records.length ? <ScenariosPanel records={ev.records} total={Math.max(ev.live?.total ?? 0, ev.records.length)} trials={ev.live?.trials} incomplete onOpen={setOpenId} /> : null}
+      {ev.records.length ? <ScenariosPanel key={ev.node} records={ev.records} total={Math.max(ev.live?.total ?? 0, ev.records.length)} trials={ev.live?.trials} incomplete onOpen={setOpenId} /> : null}
     </>
   );
 }

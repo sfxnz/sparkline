@@ -17,7 +17,10 @@ function decode(s: string): string {
 export default function Benchmarks() {
   const [isRun, params] = useRoute<{ id: string }>('/benchmarks/runs/:id');
   const [isCompare] = useRoute('/benchmarks/compare');
-  if (isRun) return <RunView id={decode(params.id)} />;
+  if (isRun) {
+    const id = decode(params.id);
+    return <RunView key={id} id={id} />;
+  }
   if (isCompare) return <Compare />;
   return <Home />;
 }
