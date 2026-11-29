@@ -13,7 +13,7 @@ import { serverNow, useCluster } from '../../store/cluster';
 import { useEvents } from '../../store/events';
 import { RowsSkeleton } from '../placeholders';
 import { openAlerts } from './model';
-import { SeverityBadge } from './parts/SeverityBadge';
+import { SeverityBadge } from './SeverityBadge';
 import type { useAck } from './useAck';
 
 /** "for 3 min"; "just now" for an alert that has only just fired (never "for 0 s"). */

@@ -1,12 +1,12 @@
 // Run status, elapsed/ETA math, result formatting, baseline deltas, modelled notes and history filtering.
 import type { Status } from '../../../design/components/StatusPill';
-import { andList, DASH } from '../../../lib/format';
+import { DASH } from '../../../lib/format';
 import type { BenchResult, BenchRun, BenchSpec, RunStatus } from '../../../lib/types';
+import { listNodes } from '../../shared/live';
 import { nodeMeta } from './meta';
 import { estimateDuration, unestimated, type ParamValues } from './params';
 
-/** "spark1", "spark1 and spark2", "spark1, spark2 and spark3", "4 nodes". */
-export const listNodes = (ids: readonly string[]): string => (ids.length > 3 ? `${ids.length} nodes` : andList(ids));
+export { listNodes };
 
 const RATE_UNITS = ['B/s', 'kB/s', 'MB/s', 'GB/s', 'TB/s'] as const;
 /** Bytes per second, SI (like drive datasheets), 3 significant figures: "412 MB/s", "2.05 GB/s". */

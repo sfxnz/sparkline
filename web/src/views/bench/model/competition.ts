@@ -3,7 +3,7 @@ import { formatBytes } from '../../../lib/format';
 import { gpuAt } from '../../../lib/gpu';
 import { nicModel, nicNoun } from '../../../lib/interconnect';
 import type { BenchSpec, NetIfInfo, NodeStatus, ProcSample, Sample } from '../../../lib/types';
-import { gpuProcesses, isServing, topGpuProcess, workloadName } from '../../overview/model';
+import { gpuProcesses, isServing, topGpuProcess, workloadName } from '../../shared/workloads';
 import { listNodes } from './format';
 import type { GpuIndex } from './params';
 

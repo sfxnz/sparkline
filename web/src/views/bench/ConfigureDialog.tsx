@@ -16,7 +16,7 @@ import type { BenchSpec, NetIfInfo, NodeState, NodeStatus } from '../../lib/type
 import { useCluster } from '../../store/cluster';
 import { useConnection } from '../../store/connection';
 import { liveStore } from '../../store/live';
-import { isServing, topGpuProcess, workloadName } from '../overview/model';
+import { isServing, topGpuProcess, workloadName } from '../shared/workloads';
 import {
   aboutDuration,
   competition,

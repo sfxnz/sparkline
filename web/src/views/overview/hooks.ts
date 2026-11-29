@@ -18,7 +18,6 @@ import {
   loadSpan,
   shallowEqual,
   useAcross,
-  useHasData,
   useLiveValue,
   useNodeFreshness,
   type Freshness,
@@ -28,7 +27,6 @@ import { breathLevel, clusterHealth, clusterTotals, openAlertCounts, welcomeSent
 export {
   shallowEqual,
   useAcross,
-  useHasData,
   useLiveValue,
   useNodeFreshness as useFreshness,
   type Freshness,

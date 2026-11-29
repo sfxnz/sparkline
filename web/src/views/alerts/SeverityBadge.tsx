@@ -1,7 +1,7 @@
 import { CircleCheck, Info, OctagonAlert, TriangleAlert, type LucideIcon } from 'lucide-react';
-import type { Event, Severity } from '../../../lib/types';
-import '../../../design/components/StatusPill.css';
-import './parts.css';
+import '../../design/components/StatusPill.css';
+import type { Event, Severity } from '../../lib/types';
+import './alerts.css';
 
 type Look = 'critical' | 'warning' | 'info' | 'recovered';
 const META: Record<Look, { label: string; icon: LucideIcon; tone: 'ok' | 'warn' | 'crit' | 'stale' }> = {

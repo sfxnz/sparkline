@@ -8,11 +8,9 @@
 // page, and it is ticked on arrival where the cluster already has the thing. The one exception is marked `stateOnly`.
 import { Bell, BookOpen, ChartLine, Gauge, Layers, Lightbulb, Scale, Server, type LucideIcon } from 'lucide-react';
 import { paths } from '../../app/routes';
-import { andList } from '../../lib/format';
 import { isNewNode, needsSetup } from '../../lib/onboarding';
 import type { NodeState } from '../../lib/types';
-
-const listNodes = (ids: readonly string[]): string => (ids.length > 3 ? `${String(ids.length)} nodes` : andList(ids));
+import { listNodes } from '../shared/live';
 
 /** What the rows are derived from. Every field is something the console or a node reported: nothing here is stored
  *  by the guide except `seen` (Onboarding.seen on the console). */

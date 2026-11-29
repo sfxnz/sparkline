@@ -17,7 +17,7 @@ import { useCluster } from '../../store/cluster';
 import { useEvents } from '../../store/events';
 import { RowsSkeleton } from '../placeholders';
 import { filterEvents, groupByDay, isFiltered, KIND_LABEL, linkRecoveries, NO_FILTERS, type Filters, type KindFilter, type Links, type SeverityFilter } from './model';
-import { SeverityIcon, lookOf } from './parts/SeverityBadge';
+import { SeverityIcon, lookOf } from './SeverityBadge';
 import type { LoadState } from './useEventHistory';
 
 const PAGE = 25;

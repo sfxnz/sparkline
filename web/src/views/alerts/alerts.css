@@ -105,6 +105,7 @@
 .tl-list > .tl-row:first-child .tl-row__rail::before { top: 10px; }
 .tl-list > .tl-row:last-child .tl-row__rail::before { bottom: calc(100% - 10px); }
 .tl-list > .tl-row:only-child .tl-row__rail::before { display: none; }
+.ops-sev-icon { width: 16px; height: 16px; flex: none; color: var(--tone); }
 .tl-row__rail .ops-sev-icon {
   position: relative;
   box-sizing: content-box;
