@@ -17,6 +17,13 @@ agent_token = ""
 # Set false on a site with no internet access: the model facts are then typed by hand.
 # hf_lookup = true
 
+# Recipes: the console lists the public model-serving recipes of one GitHub account and can start one on
+# nodes installed with `install.sh agent --enable-serving`. For that it asks api.github.com,
+# raw.githubusercontent.com and huggingface.co, with no credentials. false turns the page and those requests
+# off, for a console with no internet access. Reference: README.md, "Recipes".
+# recipes = true
+# recipe_owner = "sfxnz"      # the GitHub account whose recipes are listed
+
 # [settings]                  # also editable in the app (Settings)
 # energy_rate_per_kwh = 0.28
 # currency = "£"

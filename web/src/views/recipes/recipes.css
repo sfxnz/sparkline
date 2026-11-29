@@ -1,0 +1,100 @@
+/* Recipes (lazy chunk). Design tokens only; status colours only through .tone-* classes. */
+
+.recipes-intro__text { max-width: 46rem; font-size: var(--fs-body); line-height: var(--lh-body); color: var(--text-2); text-wrap: pretty; }
+
+/* -------------------------------------------------------------- list */
+.recipes-list { display: grid; gap: var(--space-3); min-width: 0; }
+.recipes-list__head { display: flex; align-items: end; justify-content: space-between; gap: var(--space-3); padding-left: 2px; }
+.recipes-list__when { font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--text-2); }
+.recipes-cards { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-5); grid-template-columns: repeat(auto-fill, minmax(min(100%, 21rem), 1fr)); }
+.recipes-cards > li { display: flex; min-width: 0; }
+
+.recipe-card {
+  flex: 1; min-width: 0; display: flex; flex-direction: column; gap: var(--space-3);
+  padding: var(--space-5); border-radius: var(--radius-lg);
+  backdrop-filter: none; -webkit-backdrop-filter: none; /* content surface: see Panel.css */
+}
+.recipe-card--skeleton { min-height: 12rem; }
+.recipe-card__titles { display: grid; gap: 2px; min-width: 0; }
+.recipe-card__name { font-size: var(--fs-title3); line-height: var(--lh-title3); font-weight: var(--fw-title3); letter-spacing: var(--ls-title3); overflow-wrap: anywhere; }
+.recipe-card__needs { font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--text-2); }
+.recipe-card__desc { font-size: var(--fs-callout); line-height: var(--lh-callout); color: var(--text-2); text-wrap: pretty; }
+.recipe-card__models { margin: 0; display: grid; gap: 2px; font-size: var(--fs-footnote); line-height: var(--lh-footnote); }
+.recipe-card__models dt { color: var(--text-3); font-size: var(--fs-caption); line-height: var(--lh-caption); font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
+.recipe-card__models dd { margin: 0; color: var(--text-1); font-family: var(--font-mono); overflow-wrap: anywhere; }
+.recipe-card__blocked {
+  display: grid; gap: 4px; padding: var(--space-3) var(--space-4); border-radius: var(--radius-md);
+  background: var(--fill-1); border: var(--hairline) solid var(--separator);
+  font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--text-1);
+}
+.recipe-card__blocked-title { display: flex; align-items: center; gap: 6px; font-weight: 600; color: var(--text-2); }
+.recipe-card__blocked-title svg { width: 14px; height: 14px; }
+.recipe-card__blocked-detail, .recipe-card__k { color: var(--text-2); }
+.recipe-card__foot {
+  margin-top: auto; padding-top: var(--space-3); border-top: var(--hairline) solid var(--separator);
+  display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); min-height: 2.75rem;
+}
+.recipe-card__repo { display: inline-flex; align-items: center; gap: 4px; min-width: 0; font-size: var(--fs-footnote); line-height: var(--lh-footnote); overflow-wrap: anywhere; }
+.recipe-card__repo svg { flex: none; width: 12px; height: 12px; }
+
+/* -------------------------------------------------------------- a serve */
+.serve .panel__actions { gap: var(--space-3); }
+.serve__body { display: grid; gap: var(--space-4); min-width: 0; }
+.serve__body .state { margin: 0; max-width: none; align-items: flex-start; text-align: left; padding: 0; }
+.serve__phase { font-size: var(--fs-callout); line-height: var(--lh-callout); color: var(--text-1); }
+.serve__address {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-3) var(--space-2) var(--space-4); border-radius: var(--radius-md);
+  background: var(--fill-1); border: var(--hairline) solid var(--separator);
+}
+.serve__address-k { font-size: var(--fs-footnote); color: var(--text-2); }
+.serve__address code { min-width: 0; font-family: var(--font-mono); font-size: var(--fs-callout); overflow-wrap: anywhere; }
+.serve__nodes { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.serve__node { display: flex; flex-wrap: wrap; align-items: center; gap: 2px var(--space-3); min-height: 1.5rem; font-size: var(--fs-footnote); line-height: var(--lh-footnote); }
+.serve__node-id { min-width: 4.5rem; font-weight: 560; color: var(--text-1); }
+.serve__node-rank, .serve__node-phase { color: var(--text-2); }
+
+.serve-log summary, .serve-cmds summary { cursor: pointer; width: fit-content; font-size: var(--fs-callout); font-weight: 560; color: var(--accent-text); border-radius: var(--radius-xs); }
+.serve-log summary { display: inline-flex; align-items: center; gap: 6px; list-style: none; }
+.serve-log summary::-webkit-details-marker { display: none; }
+.serve-log summary svg { width: 15px; height: 15px; }
+.serve-log__count { font-weight: 400; color: var(--text-2); font-size: var(--fs-footnote); }
+.serve-log__pre, .serve-cmds__pre {
+  margin: 0; padding: var(--space-3) var(--space-4); border-radius: var(--radius-sm);
+  background: var(--fill-1); border: var(--hairline) solid var(--separator);
+  font-family: var(--font-mono); font-size: var(--fs-footnote); line-height: 1.55; color: var(--text-1); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.serve-log__pre { margin-top: var(--space-3); max-height: 18rem; overflow: auto; }
+
+/* -------------------------------------------------------------- the serve dialog */
+.serve-dialog .dialog__footer { align-items: center; }
+.serve-dialog__why { margin-right: auto; flex: 1 1 14rem; font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--text-1); }
+.serve-dialog__body { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-5); }
+.serve-sec { display: grid; gap: var(--space-2); min-width: 0; }
+.serve-sec__h { font-size: var(--fs-caption); line-height: var(--lh-caption); font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-3); }
+.serve-sec__note { margin-left: var(--space-2); font-weight: 400; letter-spacing: 0; text-transform: none; color: var(--text-2); }
+.serve-sec__text { font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--text-2); }
+.serve-facts { margin: 0; display: grid; gap: 6px; font-size: var(--fs-callout); line-height: var(--lh-callout); }
+.serve-facts > div { display: grid; grid-template-columns: 4.5rem minmax(0, 1fr); gap: var(--space-3); }
+.serve-facts dt { color: var(--text-2); }
+.serve-facts dd { margin: 0; color: var(--text-1); overflow-wrap: anywhere; }
+.serve-facts__when { color: var(--text-2); }
+.serve-ranks { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; font-size: var(--fs-callout); line-height: var(--lh-callout); }
+.serve-ranks li { display: grid; grid-template-columns: 4.5rem minmax(0, 1fr); gap: var(--space-3); color: var(--text-2); }
+.serve-ranks__node { font-weight: 560; color: var(--text-1); overflow-wrap: anywhere; }
+.serve-checks { list-style: none; margin: 0; padding: 0; display: grid; }
+.serve-check { display: grid; grid-template-columns: 9.5rem minmax(0, 1fr); align-items: start; gap: var(--space-3); padding: var(--space-2) 0; border-top: var(--hairline) solid var(--separator); font-size: var(--fs-footnote); line-height: var(--lh-footnote); }
+.serve-check:first-child { border-top: 0; }
+.serve-check__body { display: grid; gap: 2px; min-width: 0; }
+.serve-check__name { color: var(--text-1); font-weight: 560; }
+.serve-check__node { font-weight: 400; color: var(--text-2); }
+.serve-check__message { color: var(--text-1); }
+.serve-check__detail, .serve-check__k { color: var(--text-2); }
+.serve-cmds { min-width: 0; }
+.serve-cmds__steps { list-style: none; margin: var(--space-2) 0 var(--space-3); padding: 0; display: grid; gap: var(--space-3); }
+.serve-cmds__step { display: grid; gap: 4px; min-width: 0; }
+.serve-cmds__head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); min-height: 1.75rem; }
+.serve-cmds__label { font-size: var(--fs-footnote); line-height: var(--lh-footnote); font-weight: 560; color: var(--text-1); }
+@media (max-width: 40rem) {
+  .serve-check { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+}

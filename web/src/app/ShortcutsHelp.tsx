@@ -12,6 +12,7 @@ export const SHORTCUT_GROUPS: { title: string; items: { keys: string[][]; label:
       { keys: [['G'], ['O']], label: 'Go to Overview' },
       { keys: [['G'], ['A']], label: 'Go to Alerts' },
       { keys: [['G'], ['B']], label: 'Go to Benchmarks' },
+      { keys: [['G'], ['R']], label: 'Go to Recipes' },
       { keys: [['G'], ['S']], label: 'Go to Settings' },
       { keys: [['1'], ['9']], label: 'Jump to node 1–9' },
     ],

@@ -296,6 +296,28 @@ export interface NodeState {
   error: Problem | null;
   info: NodeInfo | null;
   next_retry_ts: number | null;
+  /** When this console first received a sample from the node. null: it has never answered (a new node). Absent
+   *  from consoles before 0.3.0, whose nodes all count as seen. */
+  first_seen?: number | null;
+}
+
+/** First-run state, one per console (kv row "onboarding"). */
+export interface Onboarding {
+  /** First successful sign-in on this console. null: nobody has signed in. */
+  started: number | null;
+  /** The getting-started guide was completed or dismissed. Set: it never opens by itself again. */
+  finished: number | null;
+  /** Brought back after it was finished: it stays, however many rows are done, until the person dismisses it. */
+  reopened: boolean;
+  /** Ids of the guide items the person opened. Sorted, unique. Ids this build does not know are ignored. */
+  seen: string[];
+}
+
+/** PUT /api/v1/onboarding. Merge semantics: `seen` adds ids, `finished` true stamps it once and clears `reopened`,
+ *  false clears it and sets `reopened`. */
+export interface OnboardingPatch {
+  seen?: string[];
+  finished?: boolean;
 }
 
 export interface ConsoleSettings {
@@ -312,6 +334,8 @@ export interface ClusterState {
   demo: boolean;
   version: string;
   server_time: number;
+  /** Absent from consoles before 0.3.0: such an install was set up long ago, so its guide counts as finished. */
+  onboarding?: Onboarding;
 }
 
 export type Severity = 'info' | 'warning' | 'critical';
@@ -522,6 +546,186 @@ export interface BenchCompare {
   metrics: BenchCompareMetric[];
 }
 
+// --- Recommendations (GET /api/v1/recommendations) ----------------------------------------------
+
+export type RecGoal = 'cooler' | 'quieter' | 'roomier' | 'faster';
+export type RecState = 'applied' | 'not-applied' | 'not-applicable' | 'unknown';
+
+export interface RecSource {
+  title: string;
+  url: string;
+}
+export interface RecMetric {
+  label: string;
+  before: number;
+  after: number;
+  unit: string;
+}
+export interface RecMeasurement {
+  date: string;
+  machine: string;
+  method: string;
+  results: RecMetric[];
+  /** The evidence file, docs/recommendations/<id>.md. */
+  doc: string;
+}
+/** One community-recommended setting. Static: it ships in the release. */
+export interface Recommendation {
+  id: string;
+  title: string;
+  summary: string;
+  goal: RecGoal;
+  benefit: string;
+  cost: string;
+  sources: RecSource[];
+  /** null: a community claim that Sparkline has not measured. */
+  measurement: RecMeasurement | null;
+  /** The exact commands a person would type. */
+  apply: string[];
+  undo: string[];
+  /** false: a firmware change or a reboot, and `apply` are the manual steps. */
+  one_click: boolean;
+  persists: 'until-reboot' | 'persistent';
+  /** next-boot: nothing changes until the node is restarted. */
+  takes_effect: 'now' | 'next-boot';
+  risks: string[];
+  /** Derived by the console: true only with a measurement. */
+  verified: boolean;
+}
+/** What the root helper did last for one recommendation on one node. */
+export interface TuneResult {
+  /** "apply", "undo" or "reapply" (at boot). */
+  action: string;
+  ts: number;
+  ok: boolean;
+  message: string;
+}
+/** One node, one recommendation, as that node's agent reads it. */
+export interface NodeRecState {
+  id: string;
+  state: RecState;
+  /** What the check read, e.g. "Capped at 2200 MHz by nvidia-lock-clocks.service". */
+  detail: string;
+  /** Applied by Sparkline's helper, so Undo works. false: applied by other means. */
+  managed: boolean;
+  last: TuneResult | null;
+}
+export interface NodeRecommendations {
+  /** null: this node accepts clicks. Else why not, with the fix. */
+  one_click: Problem | null;
+  items: NodeRecState[];
+}
+export interface RecommendationsView {
+  catalog: Recommendation[];
+  /** null: the node is unreachable or its agent is too old; `problems` says why. */
+  nodes: Record<string, NodeRecommendations | null>;
+  problems: Record<string, Problem>;
+}
+
+// --- Serving recipes (common/schema.py "Serving recipes"; the console <-> agent types never reach the browser) ---
+
+export type ServeStatus = 'starting' | 'serving' | 'stopping' | 'stopped' | 'failed';
+
+/** One node's part of a serve (nested in Serve.nodes). */
+export interface NodeServeState {
+  serve_id: string;
+  owner: string;
+  repo: string;
+  sha: string;
+  node_id: string;
+  /** 0 is the head. */
+  rank: number;
+  port: number;
+  status: ServeStatus;
+  phase: string;
+  started_ts: number | null;
+  finished_ts: number | null;
+  error: Problem | null;
+  log_tail: string[];
+}
+
+/** One per repository that looks like a recipe. */
+export interface Recipe {
+  owner: string;
+  repo: string;
+  description: string;
+  url: string;
+  pushed_ts: number | null;
+  default_branch: string;
+  nodes: number | null;
+  /** null: it can be served. Otherwise why not, with the fix. */
+  servable: Problem | null;
+  name: string | null;
+  port: number | null;
+  min_available_gib: number | null;
+  models: string[];
+  image: string | null;
+}
+
+/** GET /api/v1/recipes */
+export interface RecipesView {
+  owner: string;
+  fetched_ts: number | null;
+  recipes: Recipe[];
+  /** Why the list could not be fetched; `recipes` is then the last list the console had. */
+  problem: Problem | null;
+}
+
+export interface Check {
+  id: string;
+  node: string | null;
+  ok: boolean;
+  /** A failed check that is not blocking is a warning. */
+  blocking: boolean;
+  problem: Problem | null;
+}
+
+export interface PlannedStep {
+  kind: string;
+  /** The exact command; empty for "ready". */
+  argv: string[];
+}
+
+/** GET /api/v1/recipes/{repo}/preflight: what a start of the recipe's head commit would do, and whether it may. */
+export interface Preflight {
+  recipe: Recipe;
+  sha: string;
+  commit_message: string;
+  commit_ts: number;
+  /** Node id -> rank. */
+  assignments: Record<string, number>;
+  /** Node id -> its steps. */
+  steps: Record<string, PlannedStep[]>;
+  checks: Check[];
+  /** No blocking check failed. */
+  ok: boolean;
+}
+
+/** Browser -> console: POST /api/v1/serves. `sha` is the commit the dialog showed. */
+export interface ServeCreate {
+  repo: string;
+  sha: string;
+  assignments: Record<string, number>;
+  confirm: true;
+}
+
+export interface Serve {
+  id: string;
+  owner: string;
+  repo: string;
+  sha: string;
+  name: string;
+  port: number;
+  /** Node id of rank 0. */
+  head: string;
+  status: ServeStatus;
+  phase: string;
+  created_ts: number;
+  finished_ts: number | null;
+  nodes: Record<string, NodeServeState>;
+  error: Problem | null;
+}
+
 // --- WebSocket messages (console -> browser) ---------------------------------------------------
 
 export interface HelloMessage {
@@ -545,10 +749,19 @@ export interface BenchMessage {
   type: 'bench';
   run: BenchRun;
 }
+export interface ServeMessage {
+  type: 'serve';
+  serve: Serve;
+}
 /** Console settings changed (PUT /api/v1/settings), so every open tab picks them up. */
 export interface SettingsMessage {
   type: 'settings';
   settings: ConsoleSettings;
+}
+/** The first-run state changed (PUT /api/v1/onboarding), so two tabs agree. */
+export interface OnboardingMessage {
+  type: 'onboarding';
+  onboarding: Onboarding;
 }
 export interface PingMessage {
   type: 'ping';
@@ -561,7 +774,9 @@ export type WsMessage =
   | NodeStatusMessage
   | EventMessage
   | BenchMessage
+  | ServeMessage
   | SettingsMessage
+  | OnboardingMessage
   | PingMessage;
 
 // --- Will it fit (server/sparkline/console/fit.py) --------------------------------------------

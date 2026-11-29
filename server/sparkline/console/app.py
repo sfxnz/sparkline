@@ -35,6 +35,8 @@ from ..common.schema import (
     HistoryResponse,
     NodeState,
     NotifyChannelStatus,
+    Onboarding,
+    OnboardingPatch,
     Problem,
 )
 from ..common.schema import Severity as SeverityT
@@ -44,9 +46,10 @@ from .bench_routes import bench_router
 from .bench_store import BenchStore
 from .cluster import VERSION, Cluster
 from .config import ConsoleConfig
-from .demo import DemoSource, demo_history
+from .demo import FIRST_RUN_CALM_S, DemoSource, demo_history, first_run_script
 from .demo_bench import DemoBench, seed_history
 from .demo_fleets import FLEETS
+from .demo_serve import DemoCatalog, DemoServe
 from .fit import (
     REPO_ID_FORM,
     FitRequest,
@@ -61,7 +64,13 @@ from .fit import (
 from .hub import Hub
 from .nodes import AgentClient, AuthRejected, NodeSource, classify
 from .notify import Notifier, NotifierStopped
+from .onboarding import OnboardingStore
 from .prometheus import render
+from .recipes import GitHubCatalog, Origins, ServeError
+from .recommend import AgentRecs, DemoRecs, RecBackend, recommend_router
+from .serve import AgentServeBackend, ServeManager
+from .serve_routes import serve_router
+from .serve_store import ServeStore
 from .store import SESSION_TTL_S, Store
 
 log = logging.getLogger("sparkline.console.app")
@@ -164,24 +173,46 @@ def create_app(
     demo_speed: float = 1.0,
     demo_empty_bench: bool = False,
     fleet: str = "dgx",
+    demo_first_run: bool = False,
+    origins: Origins | None = None,  # where GitHub and Hugging Face answer; tests pass their fakes
 ) -> FastAPI:
     data_dir.mkdir(parents=True, exist_ok=True)
     store = Store(data_dir / "console.sqlite")
+    auth_enabled = bool(cfg.token) or not demo
+    t0 = time.time()
+    if demo:
+        onboarding = OnboardingStore.demo(store, FLEETS[fleet], t0, demo_first_run, sign_in=auth_enabled)
+        if demo_first_run:  # a new install has no past: no events here, no benchmark runs below
+            store.clear_events()
+    else:  # before bind_sessions_to_token: until then, only a store an earlier start used has the token row
+        onboarding = OnboardingStore.open(store, [n.id for n in cfg.nodes], t0)
     if store.bind_sessions_to_token(cfg.token):
         log.warning("The console token changed: signed out every existing session")
     hub = Hub()
     notifier = Notifier(cfg.notify)
-    cluster = Cluster(store, hub, cfg.settings, demo=demo, notify=notifier.publish, adopt=notifier.adopt)
+    cluster = Cluster(
+        store,
+        hub,
+        cfg.settings,
+        demo=demo,
+        notify=notifier.publish,
+        adopt=notifier.adopt,
+        onboarding=onboarding,
+    )
     if demo:
-        t0 = time.time()
-        for make in FLEETS[fleet].values():
-            cluster.add_source(DemoSource(make(t0, demo_speed), cluster))
+        makes = list(FLEETS[fleet].values())
+        for i, make in enumerate(makes):
+            src = DemoSource(make(t0, demo_speed), cluster)
+            if demo_first_run:
+                src.hello_at, src.refused = first_run_script(i, len(makes), t0, demo_speed)
+                src.model.calm_s = FIRST_RUN_CALM_S
+            cluster.add_source(src)
     else:
         for n in cfg.nodes:
             cluster.add_source(AgentClient(n.id, n.url, cluster, cfg.agent_token))
     bench_store = BenchStore(store.db)
     if demo:
-        if demo_empty_bench:  # demo DB only: show the empty benchmark state
+        if demo_empty_bench or demo_first_run:  # demo DB only: show the empty benchmark state
             bench_store.clear()
         else:
             models = {nid: cast(DemoSource, src).model for nid, src in cluster.sources.items()}
@@ -189,7 +220,13 @@ def create_app(
         bench = BenchManager(cluster, bench_store, DemoBench(cluster))
     else:
         bench = BenchManager(cluster, bench_store, AgentBackend(cluster, cfg.agent_token))
-    auth_enabled = bool(cfg.token) or not demo
+    serve: ServeManager | None = None
+    if cfg.recipes and demo:
+        invented = DemoCatalog()
+        serve = ServeManager(cluster, ServeStore(store.db), DemoServe(cluster, invented), invented, bench)
+    elif cfg.recipes:
+        agents, github = AgentServeBackend(cluster, cfg.agent_token), GitHubCatalog(cfg.recipe_owner, origins)
+        serve = ServeManager(cluster, ServeStore(store.db), agents, github, bench)
     token = cfg.token.encode()
     metrics_token = cfg.metrics_token.encode()
     login_attempts: dict[str, deque[float]] = {}
@@ -201,9 +238,13 @@ def create_app(
         notifier.start()
         await cluster.start()
         await bench.start()
+        if serve:
+            await serve.open()
         try:
             yield
         finally:
+            if serve:
+                await serve.close()
             await bench.stop()
             await cluster.stop()
             await notifier.stop()
@@ -224,6 +265,7 @@ def create_app(
     app.state.hub = hub
     app.state.store = store
     app.state.bench = bench
+    app.state.serve = serve
 
     # -- errors as {"problem": {...}} ----------------------------------------------------------------
     @app.exception_handler(ProblemError)
@@ -231,7 +273,8 @@ def create_app(
         return problem_response(exc.status, exc.problem)
 
     @app.exception_handler(BenchError)
-    async def _bench(_req: Request, exc: BenchError) -> JSONResponse:
+    @app.exception_handler(ServeError)
+    async def _refused(_req: Request, exc: BenchError | ServeError) -> JSONResponse:
         return problem_response(exc.status, exc.problem)
 
     @app.exception_handler(RequestValidationError)
@@ -331,7 +374,7 @@ def create_app(
             raise ProblemError(
                 401,
                 "Wrong token",
-                "The token does not match this console's token",
+                "The token does not match this console’s token",
                 "Copy `token` from /etc/sparkline/console.toml on the console host",
             )
         response.set_cookie(
@@ -343,6 +386,7 @@ def create_app(
             path="/",
             secure=request.url.scheme == "https",
         )
+        onboarding.signed_in(time.time())
         return {"ok": True, "auth_required": True}
 
     @app.post("/api/v1/auth/logout", dependencies=Auth)
@@ -362,7 +406,12 @@ def create_app(
         status, _ = authenticate(request)
         if status == 429:
             raise too_many()
-        return {"authenticated": status == 200, "auth_required": auth_enabled, "demo": demo}
+        return {
+            "authenticated": status == 200,
+            "auth_required": auth_enabled,
+            "demo": demo,
+            "first_run": auth_enabled and onboarding.row.started is None,  # nobody has signed in here yet
+        }
 
     # -- cluster / nodes ----------------------------------------------------------------------------
     def source(node: str) -> NodeSource:
@@ -546,6 +595,10 @@ def create_app(
         cluster.update_settings(s)
         return s
 
+    @app.put("/api/v1/onboarding", dependencies=Auth)
+    async def put_onboarding(patch: OnboardingPatch) -> Onboarding:
+        return cluster.update_onboarding(patch)
+
     # -- notifications --------------------------------------------------------------------------------
     @app.get("/api/v1/notify/channels", dependencies=Auth)
     async def notify_channels() -> list[NotifyChannelStatus]:
@@ -633,6 +686,9 @@ def create_app(
         return FitResponse(estimate=est, nodes=fits)
 
     app.include_router(bench_router(bench, Auth))
+    recs: RecBackend = DemoRecs(cluster) if demo else AgentRecs(cluster, cfg.agent_token, lambda: http["c"])
+    app.include_router(recommend_router(cluster, recs, Auth))
+    app.include_router(serve_router(serve, Auth))
 
     @app.get("/metrics", dependencies=[Depends(require_scrape_auth)])
     async def metrics() -> Response:

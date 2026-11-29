@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Sparkline installer. One command per node:
 #
-#   sudo ./deploy/install.sh agent [--enable-benchmarks]                 # every DGX Spark
+#   sudo ./deploy/install.sh agent [--enable-benchmarks] [--enable-tune] [--enable-serving]   # every DGX Spark
+#   sudo ./deploy/install.sh console                                                          # shows the agent on this host, or:
 #   sudo ./deploy/install.sh console --nodes spark1=http://192.168.1.11:9750,spark2=http://192.168.1.12:9750
 #   sudo ./deploy/install.sh uninstall [--purge]
 #
@@ -22,17 +23,27 @@ Modes:
 
 Options:
   --nodes LIST          console: id=url pairs, e.g. spark1=http://192.168.1.11:9750,spark2=http://192.168.1.12:9750
+                        (default: the agent installed on this host).
   --agent-token TOKEN   Use this agent token instead of generating one (or set SPARKLINE_AGENT_TOKEN, which keeps
                         it out of the process list). Every agent and the console must share one agent token.
+  --read-token TOKEN    agent: set a read-only bearer token in a new config (or set SPARKLINE_READ_TOKEN,
+                        which keeps it out of the process list). Opens GET info/snapshot/history and WS stream.
+  --generate-read-token agent: generate a read-only bearer token and write it to a new config.
   --peers LIST          agent: far ends of the ConnectX-7 rails as id=ip pairs, one per rail, so the UI can
                         name the links, e.g. spark2=10.0.8.2,spark2=10.0.9.2
   --enable-benchmarks   agent: allow benchmarks. Adds the agent to the docker group (root-equivalent) and lifts
                         the agent's CPU/memory caps for benchmark payloads. Without it the agent is monitor-only.
+  --enable-tune         agent: allow one-click settings from the console's Recommendations tab. Installs a root
+                        helper that applies and undoes three fixed settings when the agent asks: the GPU clock
+                        cap, the CPU cap and the boot target. Without it the tab only shows the commands.
+  --enable-serving      agent: allow the console to serve recipes on this node. Adds the agent to the docker
+                        group (root-equivalent). Without it the agent refuses every serve request.
   --bind ADDR           Address written to a new config (default "auto": the private LAN IP of the default route).
   --port N              Port written to a new config (default 9750 agent, 9700 console).
   --prefix DIR          Install location for code and venv (default /opt/sparkline).
   --destdir DIR         Stage everything under DIR (for testing or packaging). Skips users, ownership, systemd.
   --dry-run             Print every action, change nothing.
+  --no-next-steps       agent: end without the next steps. install-cluster.sh passes it: it runs them itself.
   --purge               uninstall: also delete /etc/sparkline, the data directories and the sparkline user.
   -y, --yes             Don't ask for confirmation.
   -h, --help            Show this help.
@@ -43,13 +54,18 @@ EOF
 MODE=agent
 NODES=""
 AGENT_TOKEN=${SPARKLINE_AGENT_TOKEN:-}
+READ_TOKEN=${SPARKLINE_READ_TOKEN:-}
+GEN_READ_TOKEN=0
 ENABLE_BENCH=0
+ENABLE_TUNE=0
+ENABLE_SERVE=0
 PEERS=""
 BIND=""
 PORT=""
 PREFIX=/opt/sparkline
 DESTDIR=""
 DRY_RUN=0
+NEXT_STEPS=1
 PURGE=0
 YES=0
 
@@ -67,13 +83,18 @@ while [[ $# -gt 0 ]]; do
 	case $1 in
 	--nodes) need_arg "$@"; NODES=$2; shift ;;
 	--agent-token) need_arg "$@"; AGENT_TOKEN=$2; shift ;;
+	--read-token) need_arg "$@"; READ_TOKEN=$2; shift ;;
+	--generate-read-token) GEN_READ_TOKEN=1 ;;
 	--peers) need_arg "$@"; PEERS=$2; shift ;;
 	--enable-benchmarks) ENABLE_BENCH=1 ;;
+	--enable-tune) ENABLE_TUNE=1 ;;
+	--enable-serving) ENABLE_SERVE=1 ;;
 	--bind) need_arg "$@"; BIND=$2; shift ;;
 	--port) need_arg "$@"; PORT=$2; shift ;;
 	--prefix) need_arg "$@"; PREFIX=$2; shift ;;
 	--destdir) need_arg "$@"; DESTDIR=$2; shift ;;
 	--dry-run) DRY_RUN=1 ;;
+	--no-next-steps) NEXT_STEPS=0 ;;
 	--purge) PURGE=1 ;;
 	-y | --yes) YES=1 ;;
 	-h | --help) usage; exit 0 ;;
@@ -92,9 +113,18 @@ fi
 [[ -z $BIND || $BIND =~ ^[A-Za-z0-9.:_-]+$ ]] || die "--bind must be an IP address, a hostname or \"auto\""
 [[ -z $AGENT_TOKEN || $AGENT_TOKEN =~ ^[A-Za-z0-9_-]{16,256}$ ]] ||
 	die "agent token must be 16-256 characters of A-Z a-z 0-9 _ -"
+[[ -z $READ_TOKEN || $READ_TOKEN =~ ^[A-Za-z0-9_-]{16,256}$ ]] ||
+	die "read token must be 16-256 characters of A-Z a-z 0-9 _ -"
+[[ -z $READ_TOKEN || $GEN_READ_TOKEN == 0 ]] ||
+	die "--read-token (or SPARKLINE_READ_TOKEN) and --generate-read-token cannot be used together"
+[[ $MODE == agent || (-z $READ_TOKEN && $GEN_READ_TOKEN == 0) ]] ||
+	die "--read-token and --generate-read-token only apply to agent"
 [[ $MODE == console || -z $NODES ]] || die "--nodes only applies to console"
 [[ $MODE == agent || $ENABLE_BENCH == 0 ]] || die "--enable-benchmarks only applies to agent"
+[[ $MODE == agent || $ENABLE_TUNE == 0 ]] || die "--enable-tune only applies to agent"
+[[ $MODE == agent || $ENABLE_SERVE == 0 ]] || die "--enable-serving only applies to agent"
 [[ $MODE == agent || -z $PEERS ]] || die "--peers only applies to agent"
+[[ $MODE == agent || $NEXT_STEPS == 1 ]] || die "--no-next-steps only applies to agent"
 PEER_RE='[A-Za-z0-9_-]+=([0-9]{1,3}[.]){3}[0-9]{1,3}'
 [[ -z $PEERS || $PEERS =~ ^$PEER_RE(,$PEER_RE)*$ ]] || die "--peers must look like spark2=10.0.8.2,spark2=10.0.9.2"
 [[ $MODE == uninstall || $PURGE == 0 ]] || die "--purge only applies to uninstall"
@@ -109,6 +139,10 @@ CONSOLE_DATA=/var/lib/sparkline
 VENV=$PREFIX/venv
 DROPIN_DIR=$UNIT_DIR/sparkline-agent.service.d
 DROPIN=$DROPIN_DIR/10-benchmarks.conf
+TUNE_UNITS=(sparkline-tune.path sparkline-tune.service sparkline-tune-boot.service)
+TUNE_REQUESTS=$AGENT_DATA/tune-requests
+TUNE_STATE=/var/lib/sparkline-tune
+SERVE_DROPIN=$DROPIN_DIR/20-serving.conf
 BIN_DIR=/usr/local/bin
 COMMANDS=(sparkline sparkline-agent sparkline-capture)
 PY=${PYTHON:-python3}
@@ -175,17 +209,42 @@ print(v if isinstance(v, (str, int)) else "")
 PYEOF
 }
 
-# A token for the final summary: shown on an interactive terminal only, so it never lands in a `| tee` log or a
-# CI transcript; otherwise where to read it.
+# The token is shown on an interactive terminal only, so it never lands in a `| tee` log or a CI transcript.
 TTY_OUT=0
-[[ -t 1 ]] && TTY_OUT=1 # tested here: show_secret runs inside $(...), where stdout is a pipe
-show_secret() {
-	local value=$1 file=$2 key=$3
+[[ -t 1 ]] && TTY_OUT=1
+token_line() {
+	local label=$1 file=$2 key=$3
 	if [[ $TTY_OUT == 1 ]]; then
-		printf '%s' "$value"
+		info "$label$(toml_get "$file" "$key")"
 	else
-		printf '(not printed: stdout is not a terminal) sudo grep ^%s %s' "$key" "$file"
+		info "${label}not printed, because this output is not a terminal. To read it:"
+		info "$(printf '%*s' "${#label}" '')sudo grep ^$key $file"
 	fi
+}
+
+# The console URL that signs in: the console token rides in the fragment, which a browser never sends to a
+# server. Read from the config here, so the token is never on a command line.
+signin_link() {
+	[[ $TTY_OUT == 1 ]] || return 0
+	"$PY" - "$1" "$2" <<'PYEOF'
+import sys, tomllib
+from urllib.parse import quote
+with open(sys.argv[2], "rb") as f:
+    print(f"{sys.argv[1]}/login#token={quote(tomllib.load(f)['token'], safe='')}")
+PYEOF
+}
+
+self_cmd() {
+	local cmd="$0 $*"
+	[[ $PREFIX == /opt/sparkline ]] || cmd+=" --prefix $PREFIX"
+	if [[ -n $DESTDIR ]]; then cmd+=" --destdir $DESTDIR"; else cmd="sudo $cmd"; fi
+	printf '%s' "$cmd"
+}
+
+dry_run_next() { info "To apply it, run the same command without --dry-run."; }
+
+staged_note() {
+	[[ $SYSTEM == 1 ]] || info "Staged with --destdir: nothing was started (see DEV.md, \"Deployment files\")."
 }
 
 # Write a file from stdin with mode/owner. Owner root:sparkline only when making system changes.
@@ -193,8 +252,8 @@ write_file() {
 	local dst=$1 mode=$2 tmp
 	if [[ $DRY_RUN == 1 ]]; then
 		printf '    + write %s (mode %s%s):\n' "$dst" "$mode" "$([[ $SYSTEM == 1 ]] && echo ", root:$SVC_USER")"
-		# A token passed in (--agent-token, SPARKLINE_AGENT_TOKEN, an existing agent.toml) is never printed.
-		sed -E 's/^((agent_)?token = ")[^<"][^"]*"/\1<hidden>"/; s/^/        | /'
+		# A token passed in (--agent-token, --read-token, env, an existing config) is never printed.
+		sed -E 's/^((agent_|read_)?token = ")[^<"][^"]*"/\1<hidden>"/; s/^/        | /'
 		return
 	fi
 	tmp=$(mktemp "$(dirname "$dst")/.install.XXXXXX")
@@ -390,7 +449,7 @@ config_dir() {
 }
 
 write_agent_config() {
-	local file token
+	local file token read_token="" read_token_line
 	file=$(p "$ETC/agent.toml")
 	say "Agent config $file"
 	if [[ -f $file ]]; then
@@ -398,9 +457,21 @@ write_agent_config() {
 		CONFIG_KEPT=1
 		[[ -z $BIND && -z $PORT ]] || warn "--bind/--port ignored: edit $ETC/agent.toml instead"
 		[[ -z $AGENT_TOKEN ]] || warn "--agent-token ignored: $ETC/agent.toml already has a token"
+		[[ -z $READ_TOKEN && $GEN_READ_TOKEN == 0 ]] ||
+			warn "--read-token/--generate-read-token ignored: edit $ETC/agent.toml instead"
 		return
 	fi
 	if [[ -n $AGENT_TOKEN ]]; then token=$AGENT_TOKEN; elif [[ $DRY_RUN == 1 ]]; then token="<generated>"; else token=$(new_token); fi
+	if [[ -n $READ_TOKEN ]]; then
+		read_token=$READ_TOKEN
+	elif [[ $GEN_READ_TOKEN == 1 ]]; then
+		if [[ $DRY_RUN == 1 ]]; then read_token="<generated>"; else read_token=$(new_token); fi
+	fi
+	if [[ -n $read_token ]]; then
+		read_token_line="read_token = \"$read_token\""
+	else
+		read_token_line='# read_token = ""'
+	fi
 	local peers_line='# peers = { spark2 = ["10.0.8.2", "10.0.9.2"] }'
 	[[ -z $PEERS ]] || peers_line="peers = $(peers_toml "$PEERS")"
 	write_file "$file" 0640 <<EOF
@@ -413,6 +484,8 @@ bind = "${BIND:-auto}"
 port = ${PORT:-9750}
 # Shared agent token: the console's agent_token must match it on every node.
 token = "$token"
+# Optional read-only bearer token (GET /api/v1/info, /snapshot, /history and WS /api/v1/stream only):
+$read_token_line
 data_dir = "$AGENT_DATA"
 
 # interval_ms = 1000          # 250..5000
@@ -459,9 +532,17 @@ write_console_config() {
 		[[ -z $BIND && -z $PORT && -z $NODES ]] || warn "--bind/--port/--nodes ignored: edit $ETC/console.toml instead"
 		return
 	fi
-	[[ -n $NODES ]] || die "--nodes is required for a new console, e.g. --nodes spark1=http://192.168.1.11:9750,spark2=http://192.168.1.12:9750"
-	nodes=$(nodes_toml)
 	local_agent=$(p "$ETC/agent.toml")
+	if [[ -z $NODES ]]; then # install_console has checked that this host has an agent config
+		NODES=$(local_node)
+		if [[ $NODES == *'<'* ]]; then
+			[[ -x $(p "$VENV")/bin/python ]] ||
+				die "a dry run can't tell where the agent on this host listens before the code is in $(p "$PREFIX"). To preview, pass --nodes ${NODES%%=*}=http://ADDRESS:PORT"
+			die "can't tell where the agent on this host listens (see bind in $local_agent). Pass --nodes ${NODES%%=*}=http://ADDRESS:PORT"
+		fi
+		info "no --nodes: showing the agent on this host, ${NODES%%=*} at ${NODES#*=}"
+	fi
+	nodes=$(nodes_toml)
 	if [[ -n $AGENT_TOKEN ]]; then
 		agent_token=$AGENT_TOKEN
 	elif [[ -f $local_agent ]] && agent_token=$(toml_get "$local_agent" token) && [[ -n $agent_token ]]; then
@@ -535,6 +616,54 @@ install_units() {
 	else
 		info "monitor-only (no --enable-benchmarks)"
 	fi
+	# The root helper behind the Recommendations tab: the agent leaves a request in TUNE_REQUESTS, the path
+	# unit starts the service, and the boot unit applies again what a reboot forgets.
+	if [[ $ENABLE_TUNE == 1 ]]; then
+		info "one-click settings enabled: root helper ${TUNE_UNITS[*]}"
+		for helper in "${TUNE_UNITS[@]}"; do
+			install_unit "$REPO/deploy/systemd/$helper" "$units/$helper"
+		done
+		if [[ $SYSTEM == 1 ]]; then
+			run install -d -m 0700 -o "$SVC_USER" -g "$SVC_USER" "$(p "$TUNE_REQUESTS")"
+		else
+			run install -d -m 0700 "$(p "$TUNE_REQUESTS")"
+		fi
+	elif [[ -e $units/sparkline-tune.path ]]; then
+		info "one-click settings not requested: undoing what Sparkline applied and removing its root helper"
+		if [[ $SYSTEM == 1 ]]; then
+			# A unit already disabled or half removed must not stop the install: the files go below.
+			run systemctl disable --quiet --now sparkline-tune.path sparkline-tune-boot.service || true
+		fi
+		undo_tune
+		for helper in "${TUNE_UNITS[@]}"; do
+			run rm -f "$units/$helper"
+		done
+		run rm -rf "$(p "$TUNE_REQUESTS")"
+	else
+		info "no one-click settings (no --enable-tune)"
+	fi
+	# This drop-in is the opt-in: it sets SPARKLINE_SERVE=1 for the agent. Nothing is written to agent.toml.
+	dropin=$(p "$SERVE_DROPIN")
+	if [[ $ENABLE_SERVE == 1 ]]; then
+		info "serving enabled: docker group via $SERVE_DROPIN"
+		run mkdir -p "$(p "$DROPIN_DIR")"
+		install_unit "$REPO/deploy/systemd/sparkline-agent-serving.conf" "$dropin"
+	elif [[ -e $dropin ]]; then
+		info "serving not requested: removing $SERVE_DROPIN (the agent refuses serve requests)"
+		run rm -f "$dropin"
+		run rmdir --ignore-fail-on-non-empty "$(p "$DROPIN_DIR")"
+	fi
+}
+
+# Undo the settings applied from the Recommendations tab while the helper that can undo them is still
+# installed. With the boot unit gone, a reboot would drop the two caps without a word.
+undo_tune() {
+	if [[ $SYSTEM == 0 ]]; then
+		skip "$(why_no_system)" "$VENV/bin/sparkline tune undo-all"
+		return
+	fi
+	run "$VENV/bin/sparkline" tune undo-all ||
+		warn "a setting Sparkline applied could not be undone (see above): undo it with the commands on the Recommendations tab"
 }
 
 start_unit() {
@@ -562,6 +691,19 @@ except ValueError:
     print("<bind address>")' "$bind" 2>/dev/null || echo "<bind address>")
 	[[ $host == *:* ]] && host="[$host]"
 	printf 'http://%s:%s' "$host" "${port:-$default_port}"
+}
+
+local_node() {
+	local file id
+	file=$(p "$ETC/agent.toml")
+	id=$(toml_get "$file" node_id)
+	printf '%s=%s' "${id:-$(hostname -s)}" "$(service_url "$file" 9750)"
+}
+
+node_entry() {
+	info "    [[nodes]]"
+	info "    id = \"${1%%=*}\""
+	info "    url = \"${1#*=}\""
 }
 
 wait_healthy() {
@@ -603,8 +745,43 @@ EOF
 	confirm "Give sparkline-agent the docker group and enable benchmarks?"
 }
 
+tune_warning() {
+	[[ $ENABLE_TUNE == 1 ]] || return 0
+	cat >&2 <<'EOF'
+
+  --enable-tune installs a helper that runs as root on this machine. When someone signed in to the console
+  presses Apply or Undo on the Recommendations tab, the agent leaves a request and the helper carries it
+  out. It can do three things and nothing else: cap the GPU clock (nvidia-smi -lgc 0,2200), cap the
+  performance cores at 3000 MHz, and make the machine boot without the desktop. A request carries no
+  command and no value. Anyone who can sign in to the console, or who controls the agent process, can
+  apply and undo those three settings. The two caps are applied again at every boot until they are undone.
+
+EOF
+	confirm "Install the root helper and allow one-click settings?"
+}
+
+serving_warning() {
+	[[ $ENABLE_SERVE == 1 ]] || return 0
+	cat >&2 <<'EOF'
+
+  --enable-serving gives the sparkline service user access to the Docker socket (the docker group).
+  Docker group membership is equivalent to root on this machine: whoever controls the agent process could
+  start a privileged container. The agent itself only starts the containers a recipe declares in its
+  sparkline.toml, in a fixed shape (never privileged, no host path of the recipe's choosing), for the
+  GitHub accounts in serve_owners, and its API needs the agent token. A recipe's image runs as root
+  inside its container, with host networking and a writable model cache.
+
+EOF
+	if ! getent group docker >/dev/null; then
+		die "--enable-serving needs Docker (no docker group on this machine). Install Docker and the NVIDIA Container Toolkit first."
+	fi
+	confirm "Give sparkline-agent the docker group and let the console serve recipes on this node?"
+}
+
 install_agent() {
 	benchmark_warning
+	tune_warning
+	serving_warning
 	check_platform
 	ensure_user
 	install_code
@@ -615,31 +792,77 @@ install_agent() {
 	install_units sparkline-agent.service
 	start_unit sparkline-agent.service
 	start_unit sparkline-update.path
+	if [[ $ENABLE_TUNE == 1 ]]; then
+		start_unit sparkline-tune.path
+		start_unit sparkline-tune-boot.service # also applies now what is recorded, as it does at boot
+	fi
 
-	local file url token
+	local file url node
 	file=$(p "$ETC/agent.toml")
 	echo
 	say "sparkline-agent $([[ $CONFIG_KEPT == 1 ]] && echo updated || echo installed)$([[ $DRY_RUN == 1 ]] && echo " (dry run: nothing was changed)")"
-	[[ $DRY_RUN == 1 ]] && return 0
+	if [[ $DRY_RUN == 1 ]]; then
+		[[ $NEXT_STEPS == 0 ]] || dry_run_next
+		return 0
+	fi
 	url=$(service_url "$file" 9750)
 	wait_healthy sparkline-agent.service "$url"
-	info "Agent URL:    $url"
-	if [[ $CONFIG_KEPT == 0 ]]; then
-		token=$(toml_get "$file" token)
-		info "Agent token:  $(show_secret "$token" "$file" token)"
-		info "Put this URL in the console's --nodes list, and the same token in the console's agent_token."
-		info "On every other node, pass the token through the environment (never on the command line, which sudo logs):"
-		info "  read -rs SPARKLINE_AGENT_TOKEN && export SPARKLINE_AGENT_TOKEN"
-		info "  sudo --preserve-env=SPARKLINE_AGENT_TOKEN $0 agent"
+	info "Listening on:  $url"
+	if [[ $CONFIG_KEPT == 0 && -n $(toml_get "$file" read_token) ]]; then
+		token_line "Read token:   " "$file" read_token
 	fi
 	if [[ $ENABLE_BENCH == 1 ]]; then
-		info "Benchmarks:   enabled (docker group, caps lifted)"
+		info "Benchmarks:    enabled (docker group, caps lifted)"
 	else
-		info "Benchmarks:   off (monitor-only). Re-run with --enable-benchmarks to allow them."
+		info "Benchmarks:    off (monitor-only). Re-run with the same flags plus --enable-benchmarks to allow them."
+	fi
+	if [[ $ENABLE_TUNE == 1 ]]; then
+		info "Settings:     one-click enabled (root helper sparkline-tune)"
+	else
+		info "Settings:     commands only. Re-run with the same flags plus --enable-tune to apply recommendations from the console."
+	fi
+	if [[ $ENABLE_SERVE == 1 ]]; then
+		info "Serving:      enabled (docker group)"
+	else
+		info "Serving:      off. Re-run with --enable-serving to let the console serve recipes here."
+	fi
+	[[ $CONFIG_KEPT == 0 && $NEXT_STEPS == 1 ]] || return 0
+	staged_note
+	node=$(local_node)
+	echo
+	if [[ -f $(p "$ETC/console.toml") ]]; then
+		info "Next: make sure the console on this host knows this node. In $(p "$ETC/console.toml"),"
+		info "agent_token must equal token in $file, and the nodes must include:"
+		node_entry "$node"
+		info "If you change it, restart the console: sudo systemctl restart sparkline"
+	elif [[ -n $AGENT_TOKEN ]]; then
+		# The token was passed in, so this is one more node of a cluster, not the first.
+		info "Next: add this node to the console."
+		info "  Console not installed yet? Put this pair in its --nodes list:"
+		info "    $node"
+		info "  Console already running? Add this to $ETC/console.toml on its host, then restart it"
+		info "  there (sudo systemctl restart sparkline):"
+		node_entry "$node"
+	else
+		info "Next: install the console on this host. It finds this agent by itself."
+		info "  $(self_cmd console)"
+		echo
+		info "More than one Spark? Install the agent on the others before the console, with this"
+		info "node's agent token. Pass it through the environment, because sudo logs command lines:"
+		token_line "  Agent token:  " "$file" token
+		info "  read -rs SPARKLINE_AGENT_TOKEN && export SPARKLINE_AGENT_TOKEN    # paste it, press Enter"
+		info "  sudo --preserve-env=SPARKLINE_AGENT_TOKEN ./install.sh agent"
+		info "Each one ends with its id=URL pair. Then install the console here with every pair:"
+		info "  $(self_cmd console) --nodes $node,<id>=<URL>"
 	fi
 }
 
 install_console() {
+	if [[ -z $NODES && ! -f $(p "$ETC/console.toml") && ! -f $(p "$ETC/agent.toml") ]]; then
+		die "a new console needs nodes to show, and there is no agent on this host (no $(p "$ETC/agent.toml")).
+  Install the agent here first:   $(self_cmd agent)
+  Or name the agents elsewhere:   $(self_cmd console) --nodes spark1=http://192.168.1.11:9750,spark2=http://192.168.1.12:9750"
+	fi
 	check_platform
 	build_web
 	ensure_user
@@ -652,22 +875,55 @@ install_console() {
 	install_units sparkline.service
 	start_unit sparkline.service
 
-	local file url
+	local file url pair pairs id width=0 label="Nodes:" seen cmd
 	file=$(p "$ETC/console.toml")
 	echo
 	say "Sparkline console $([[ $CONFIG_KEPT == 1 ]] && echo updated || echo installed)$([[ $DRY_RUN == 1 ]] && echo " (dry run: nothing was changed)")"
-	[[ $DRY_RUN == 1 ]] && return 0
+	if [[ $DRY_RUN == 1 ]]; then
+		dry_run_next
+		return 0
+	fi
 	url=$(service_url "$file" 9700)
 	wait_healthy sparkline.service "$url"
-	info "Open:           $url"
-	[[ $CONFIG_KEPT == 1 ]] && return 0
-	info "Console token:  $(show_secret "$(toml_get "$file" token)" "$file" token)   (type this on the sign-in screen)"
-	info "Agent token:    $(show_secret "$(toml_get "$file" agent_token)" "$file" agent_token)"
-	if [[ $GENERATED_AGENT_TOKEN == 1 ]]; then
-		warn "a new agent token was generated: set it as token in /etc/sparkline/agent.toml on every node and restart"
-		warn "sparkline-agent there, or delete $ETC/console.toml and re-run this with the agents' token in the environment:"
-		warn "  read -rs SPARKLINE_AGENT_TOKEN && export SPARKLINE_AGENT_TOKEN && sudo --preserve-env=SPARKLINE_AGENT_TOKEN $0 console ..."
+	if [[ $CONFIG_KEPT == 1 ]]; then
+		info "Console:        $url"
+		info "Sign in:        with the console token, which is unchanged. To read it:"
+		info "                sudo grep ^token $file"
+		return 0
 	fi
+	IFS=',' read -r -a pairs <<<"$NODES"
+	for pair in "${pairs[@]}"; do
+		id=${pair%%=*}
+		[[ ${#id} -le $width ]] || width=${#id}
+	done
+	for pair in "${pairs[@]}"; do
+		info "$(printf '%-15s %-*s  %s' "$label" "$width" "${pair%%=*}" "${pair#*=}")"
+		label=""
+	done
+	info "Console:        $url"
+	token_line "Console token:  " "$file" token
+	staged_note
+	if [[ $GENERATED_AGENT_TOKEN == 1 ]]; then
+		cmd=$(self_cmd console)
+		echo
+		info "Before you sign in: the agents refuse this console until they share its agent token."
+		info "A new one was generated, because none was passed in or found on this host:"
+		token_line "  Agent token:  " "$file" agent_token
+		info "On every node, set it as token in $ETC/agent.toml and restart sparkline-agent. Or, if the"
+		info "agents already share a token, delete $file and re-run this with theirs:"
+		info "  read -rs SPARKLINE_AGENT_TOKEN && export SPARKLINE_AGENT_TOKEN    # paste it, press Enter"
+		info "  ${cmd/#sudo /sudo --preserve-env=SPARKLINE_AGENT_TOKEN } --nodes $NODES"
+	fi
+	echo
+	if [[ ${#pairs[@]} == 1 ]]; then seen=${pairs[0]%%=*}; else seen="your ${#pairs[@]} nodes"; fi
+	if [[ $TTY_OUT == 1 ]]; then
+		info "Next: open this link to sign in. It carries the console token, so keep it private."
+		info "  $(signin_link "$url" "$file")"
+		info "On another device, open the console address above and type the console token."
+	else
+		info "Next: open $url and sign in with the console token."
+	fi
+	info "You should see $seen, live."
 }
 
 uninstall() {
@@ -675,8 +931,11 @@ uninstall() {
 	if [[ $PURGE == 1 ]]; then
 		confirm "Delete $ETC (tokens), $AGENT_DATA and $CONSOLE_DATA (all history and benchmark results)?"
 	fi
+	if [[ $DRY_RUN == 1 || -e $(p "$UNIT_DIR/sparkline-tune.path") ]]; then
+		undo_tune
+	fi
 	local unit
-	for unit in sparkline-update.path sparkline-update.service sparkline-agent.service sparkline.service; do
+	for unit in "${TUNE_UNITS[@]}" sparkline-update.path sparkline-update.service sparkline-agent.service sparkline.service; do
 		if [[ $SYSTEM == 0 ]]; then
 			skip "$(why_no_system)" "systemctl disable --now $unit"
 		elif [[ $DRY_RUN == 1 ]] || systemctl cat "$unit" >/dev/null 2>&1; then
@@ -686,6 +945,7 @@ uninstall() {
 	done
 	# Kept data must not hold a pending request: a later install would start an update at once.
 	run rm -f "$(p "$AGENT_DATA/update-request")"
+	run rm -rf "$(p "$TUNE_REQUESTS")"
 	run rm -rf "$(p "$DROPIN_DIR")"
 	[[ $SYSTEM == 1 ]] && run systemctl daemon-reload
 	local name link
@@ -700,7 +960,7 @@ uninstall() {
 		info "kept $ETC, $AGENT_DATA, $CONSOLE_DATA and the $SVC_USER user (use --purge to delete them)"
 		return
 	fi
-	run rm -rf "$(p "$ETC")" "$(p "$AGENT_DATA")" "$(p "$CONSOLE_DATA")"
+	run rm -rf "$(p "$ETC")" "$(p "$AGENT_DATA")" "$(p "$CONSOLE_DATA")" "$(p "$TUNE_STATE")"
 	if [[ $SYSTEM == 0 ]]; then
 		skip "$(why_no_system)" "userdel $SVC_USER"
 	elif [[ $DRY_RUN == 1 ]] || getent passwd "$SVC_USER" >/dev/null; then

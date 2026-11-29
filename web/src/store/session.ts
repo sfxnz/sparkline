@@ -1,18 +1,25 @@
 // Bootstrap: auth check -> WebSocket -> dispatch messages into the stores.
+import { create } from 'zustand';
 import { ApiError, api, streamUrl } from '../lib/api';
 import { ReconnectingSocket, type AuthResult } from '../lib/ws';
 import type { WsMessage } from '../lib/types';
 import { announce } from '../design/components/LiveAnnouncer';
 import { useBench } from './bench';
+import { receiveOnboarding } from './onboarding';
 import { useCluster } from './cluster';
 import { useConnection } from './connection';
 import { MAX_EVENTS, mergeEvents, useEvents } from './events';
 import { historyCache, seedLive } from './history';
 import { liveStore } from './live';
+import { useServes } from './serve';
+
+/** What /auth/me last said about this console. `firstRun`: nobody has signed in to it yet. */
+export const useAuthInfo = create<{ firstRun: boolean }>()(() => ({ firstRun: false }));
 
 export async function checkAuth(): Promise<AuthResult> {
   try {
     const me = await api.me();
+    useAuthInfo.setState({ firstRun: me.first_run === true });
     return me.authenticated === false ? 'unauthorized' : 'ok';
   } catch (e) {
     if (e instanceof ApiError) return e.kind === 'unauthorized' ? 'unauthorized' : e.kind === 'unreachable' ? 'unreachable' : 'server';
@@ -47,8 +54,14 @@ export function dispatch(msg: WsMessage): void {
     case 'bench':
       useBench.getState().upsert(msg.run);
       break;
+    case 'serve':
+      useServes.getState().upsert([msg.serve]);
+      break;
     case 'settings':
       useCluster.getState().setSettings(msg.settings);
+      break;
+    case 'onboarding':
+      receiveOnboarding(msg.onboarding);
       break;
     case 'ping':
       break;

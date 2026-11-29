@@ -13,11 +13,14 @@ import uvicorn
 
 from ..common import logsafe
 from ..common.netutil import resolve_bind
+from . import recommend
 from .app import create_app
 from .bench.runner import BenchRunner
+from .bench.specs import is_gb10
 from .config import load_config
 from .info import Collectors
 from .sampler import Sampler
+from .serve import ServeRunner
 from .sources import live
 from .store import Store
 
@@ -34,6 +37,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--interval-ms", type=int, help="sample interval, 250..5000")
     p.add_argument("--data-dir")
     p.add_argument("--token", help="bearer token (prefer the config file: argv is visible to other users)")
+    p.add_argument(
+        "--read-token",
+        help="read-only bearer token (prefer the config file: argv is visible to other users)",
+    )
     p.add_argument("--node-id")
     p.add_argument(
         "--allow-public", action="store_true", default=None, help="allow binding public addresses or 0.0.0.0"
@@ -55,6 +62,7 @@ def main(argv: list[str] | None = None) -> int:
                 "interval_ms": a.interval_ms,
                 "data_dir": a.data_dir,
                 "token": a.token,
+                "read_token": a.read_token,
                 "node_id": a.node_id,
                 "allow_public": a.allow_public,
             },
@@ -94,14 +102,29 @@ def main(argv: list[str] | None = None) -> int:
             cfg.bench_dir,
             payload_device=cfg.bench_payload_device,
         )
+        # Test seam: a staged root, as for sparkline update.
+        root = Path(os.environ.get("SPARKLINE_UPDATE_ROOT") or "/")
+        serve = ServeRunner(
+            cfg.node_id,
+            lambda: info,
+            sampler.publish,
+            bench,
+            enabled=cfg.serve,
+            owners=cfg.serve_owners,
+            data_dir=cfg.data_dir,
+            hf_cache=cfg.hf_cache_dir,
+            hf_token=cfg.hf_token,
+        )
         app = create_app(
             sampler,
             lambda: info,
             cfg.token,
             bench=bench,
+            serve=serve,
             close=collectors.close,
-            # Test seam: a staged root, as for sparkline update.
-            update_root=Path(os.environ.get("SPARKLINE_UPDATE_ROOT") or "/"),
+            update_root=root,
+            machine=recommend.Host(root, is_gb10(info), lambda: recommend.gpu_clock(sampler.latest)),
+            read_token=cfg.read_token,
         )
         log.info(
             "sparkline-agent %s node=%s listening on %s:%d, interval %d ms, data %s",

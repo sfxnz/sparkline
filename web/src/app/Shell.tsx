@@ -1,4 +1,4 @@
-import { Bell, Compass, Gauge, LayoutGrid, Monitor, PanelLeftClose, PanelLeftOpen, Scale, Search, Server, Settings as SettingsIcon, type LucideIcon } from 'lucide-react';
+import { Bell, BookOpen, Compass, Gauge, LayoutGrid, Lightbulb, Monitor, PanelLeftClose, PanelLeftOpen, Scale, Search, Server, Settings as SettingsIcon, type LucideIcon } from 'lucide-react';
 import { m } from 'motion/react';
 import { Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, Route, Switch, useLocation } from 'wouter';
@@ -17,12 +17,13 @@ import { useNodeDisplayStatus } from '../store/attention';
 import { openAlertCount, useEvents } from '../store/events';
 import { usePrefs } from '../store/prefs';
 import { useUi } from '../store/ui';
+import { GuideEntry } from '../views/guide/Guide';
 import Node from '../views/Node';
 import Overview from '../views/Overview';
 import { ChartPanelSkeleton } from '../views/placeholders';
 import { ConnectionIndicator } from './ConnectionIndicator';
 import { ConnectionProblem } from './ConnectionProblem';
-import { Alerts, Benchmarks, Fit, Settings, pageTitle, paths } from './routes';
+import { Alerts, Benchmarks, Fit, Recipes, Recommendations, Settings, pageTitle, paths } from './routes';
 import './Shell.css';
 
 const RANGES: readonly Segment<TimeRange>[] = [
@@ -69,7 +70,9 @@ export function Shell() {
                     <Route path="/benchmarks" component={Benchmarks} />
                     <Route path="/benchmarks/runs/:id" component={Benchmarks} />
                     <Route path="/benchmarks/compare" component={Benchmarks} />
+                    <Route path="/recommendations" component={Recommendations} />
                     <Route path="/fit" component={Fit} />
+                    <Route path="/recipes" component={Recipes} />
                     <Route path="/settings" component={Settings} />
                     <Route>
                       <EmptyState icon={Compass} title="Nothing here" action={<Link href="/" className="btn btn--secondary btn--md">Go to Overview</Link>}>
@@ -150,7 +153,8 @@ function NodeNavItem({ id, index, active, collapsed }: { id: string; index: numb
       collapsed={collapsed}
       trailing={
         <span className="nav__trailing">
-          <StatusPill status={st} variant="inline" size="sm" />
+          {/* The sidebar is narrow: the pill's "Not connected yet" loses its last word here. */}
+          <StatusPill status={st} label={st === 'setup' ? 'Not connected' : undefined} variant="inline" size="sm" />
           {index < 9 ? <span className="visually-hidden">, shortcut {index + 1}</span> : null}
         </span>
       }
@@ -211,12 +215,15 @@ function Sidebar({ collapsed, canExpand, location }: { collapsed: boolean; canEx
                 }
               />
               <NavItem href="/benchmarks" icon={Gauge} label="Benchmarks" active={location.startsWith('/benchmarks')} collapsed={collapsed} />
+              <NavItem href="/recommendations" icon={Lightbulb} label="Recommendations" active={location.startsWith('/recommendations')} collapsed={collapsed} />
               <NavItem href="/fit" icon={Scale} label="Will it fit?" active={location.startsWith('/fit')} collapsed={collapsed} />
+              <NavItem href="/recipes" icon={BookOpen} label="Recipes" active={location.startsWith('/recipes')} collapsed={collapsed} />
               <NavItem href="/settings" icon={SettingsIcon} label="Settings" active={location.startsWith('/settings')} collapsed={collapsed} />
             </ul>
           </div>
         </nav>
 
+        <GuideEntry collapsed={collapsed} />
         <div className="sidebar__foot">
           <Button variant="ghost" className="sidebar__wall" icon={<Monitor />} onClick={() => { navigate(paths.wall); }} title={collapsed ? 'Wall mode' : undefined} aria-label={collapsed ? 'Wall mode' : undefined}>
             <span className="nav__label">Wall mode</span>

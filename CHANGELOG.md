@@ -7,6 +7,146 @@ version. [docs/RELEASING.md](docs/RELEASING.md) says how to cut a release.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-29
+
+### Upgrading
+
+Run `sudo sparkline update` on the console host. It updates the console first and then every node, keeping each
+node's `--enable-benchmarks`, `--enable-tune` and `--enable-serving` choices. No config edit is required.
+
+- **One-click settings** (`--enable-tune`) and **serving recipes** (`--enable-serving`) stay off on every node
+  until you reinstall that node's agent with the flag (keeping `--enable-benchmarks` if the node runs
+  benchmarks).
+- **The Recipes page** asks GitHub (`recipe_owner`, default `sfxnz`) for its recipe list when someone opens
+  the page, and reads `sparkline.toml` and the head commit on preflight or start. Set `recipes = false` in
+  `console.toml` to turn the page and those requests off.
+- **Getting started** appears only on new installs (`onboarding.started` is unset on existing consoles).
+
+To go back to 0.2.0, remove `recipes` and `recipe_owner` from `console.toml`, and `read_token`, `serve`,
+`serve_owners`, `serve_hf_cache` and `hf_token` from `agent.toml` (0.2.0 refuses unknown config keys), and
+re-run `install.sh agent` without `--enable-tune` or `--enable-serving` before downgrading if you enabled them.
+
+### Added
+
+- **Agent read-only token.** Optional `read_token` in `agent.toml` (or `SPARKLINE_READ_TOKEN` /
+  `--read-token`, at least 16 characters) opens `GET /api/v1/info`, `GET /api/v1/snapshot`,
+  `GET /api/v1/history`, and `WS /api/v1/stream` (`Authorization: Bearer` or `?token=`), while
+  `DELETE /api/v1/history`, `POST /api/v1/update`, `/api/v1/bench/*`, `/api/v1/recommendations*`, and
+  `/api/v1/serve*` still require the full `token`. Failed attempts share the 10-per-minute per-IP limit
+  with `token`. `install.sh agent` accepts `--generate-read-token`, `--read-token`, and
+  `SPARKLINE_READ_TOKEN` (#98).
+
+- **Recipes.** The new Recipes page lists the model-serving recipes published under one GitHub account
+  (`recipe_owner`, default `sfxnz`) and serves one on your Sparks from a single button. A recipe is servable
+  when its repository has a `sparkline.toml` that declares its image, weights and container arguments
+  (`docs/serve-manifest.md`). The dialog shows the commit, the exact `docker` commands for each node, and the
+  checks: enough opted-in nodes, an interconnect for a two-node recipe, memory, a free port, model access
+  and disk. Each node's agent then pulls or builds the image, downloads the weights and starts its own rank,
+  and the page shows each phase and the log tail. **Stop** removes what was started. A served model appears
+  in the model servers panel. Sparkline runs no script from a recipe: see "Security model" in the README.
+  New: `install.sh agent --enable-serving`, the `serve_owners`, `serve_hf_cache` and `hf_token` keys in
+  `agent.toml`, the `recipes` and `recipe_owner` keys in `console.toml`, the `/api/v1/recipes` and
+  `/api/v1/serves` routes on the console, and `/api/v1/serve` on the agent.
+- **Recommendations.** A new page lists four settings that DGX Spark owners recommend (a GPU clock cap, a
+  performance-core cap, booting without the desktop, and the firmware's Display Reserved Memory), each with
+  its sources, cost, undo and risks. Every node's agent reports whether each setting is applied, through
+  `GET /api/v1/recommendations`. The three one-click settings include real DGX Spark measurements with
+  evidence files in `docs/recommendations/`; Display Reserved Memory remains an unmeasured community claim
+  because measuring it requires a firmware reboot. See [Recommendations](README.md#recommendations).
+- **One-click settings, on nodes that opt in.** `install.sh agent --enable-tune` installs a root helper that
+  can apply and undo three of those settings from a fixed list, and applies them again at boot. The agent
+  stays unprivileged. `POST /api/v1/recommendations/{id}/apply` and `/undo` on the console need
+  `confirm: true`. See [Security model](README.md#security-model).
+- **One Spark is two commands.** `sudo ./install.sh console` with no `--nodes` shows the agent installed on
+  the same host. It reads the node id, the address and the agent token from that agent's config, so there
+  is nothing to edit.
+- **A sign-in link.** The console installer prints `http://<console>:9700/login#token=…` next to the token,
+  on an interactive terminal only. Opening it signs you in, and the app takes the token out of the address
+  bar before anything else reads the address. The token is in the part of the link that a browser never
+  sends, so it is in no query string and reaches no server log. The browser may keep the link you opened in
+  its own history, so the link is as secret as the token.
+- **A first-run sign-in.** A console that nobody has signed in to says so, and shows the command that prints
+  its token with a copy button. Afterwards the same help is under "Where is the token?". After too many wrong
+  tokens the page shows the console's own explanation and fix, where it used to show raw JSON.
+- **Nodes that have not answered yet.** A node the console has never heard from reads "Not connected yet" on
+  its card, its page, the sidebar, the wall, the benchmark cards and in Settings, in a neutral tone, and
+  Settings > Data offers no "Clear history" for it. Its card shows what the console tried, the likely cause
+  and the fix a step at a time, each command once, in a box under its step with a copy button, the time to
+  the next try and **Retry**. A command box wraps at its spaces, also on a phone. When the agent
+  answered and turned the console away (a wrong token), the card says that only the fix will connect it,
+  where it would count down to the next try. While the browser cannot reach the console, the card says
+  nothing about tries and has no **Retry**: the one in the toolbar reconnects. The node's first reading
+  arrives on the card in place.
+- **Getting started.** The overview of a new install carries a short guide: connect your nodes, get told
+  when something breaks, model servers, Prometheus, benchmarks, Will it fit?, Recommendations and Recipes. Each row opens the real page and shows
+  what the cluster already has. A row is ticked once you have opened it, or when the cluster already has
+  the thing. "Connect your nodes" is ticked when every node has answered. Once you open a row the guide
+  becomes one line, and **Dismiss** puts it away for every browser, because the console remembers it and not
+  the browser. It ends by itself when every row is done. **Settings > About** and "Open getting started" in
+  Search bring it back, and a guide brought back stays, in full with its rows ticked, in every browser,
+  until you dismiss it. An install that existed before this release never sees it.
+- **Settings > Prometheus** shows the scrape address and a `scrape_configs` job with your console's address
+  filled in, each with a copy button.
+- `GET /api/v1/auth/me` has `first_run`, the cluster state has `onboarding` and each node has `first_seen`.
+  `PUT /api/v1/onboarding` records an opened guide row, a dismissal or a reopening, and every open tab
+  follows through an `onboarding` message.
+- `--demo-first-run` runs the demo as a new install: no benchmark history and no events, two nodes connect
+  within seconds and the last one refuses connections at first and is live about 45 s in. The demo's
+  scripted failures start five minutes in.
+
+### Changed
+
+- A node that has never answered raises no "node offline" alert and sends no notification. It has never been
+  online, so there is nothing to recover from. After its first reading it is an ordinary node, and going
+  offline alerts as before.
+- Each installer ends with the one next step: the agent installer with the console command for that host,
+  and the console installer with the nodes it will show and the sign-in link. Re-running the console
+  installer ends with the console's address and how to sign in. That line, and a token line where the
+  output is not a terminal, put the command that reads the token on a line of its own.
+- The console tries a node that has never answered every 5 s at most, so starting its agent shows on the
+  page within seconds. While that node's agent turns the console away (a wrong token), it is tried every
+  10 s at most. A node that has answered before is tried up to 30 s apart, as before. After an agent has
+  refused the console's token, the next automatic try is 10 s later at the earliest, for a new node and
+  for one that has answered before: a try a second later only gets the same answer.
+- An agent that has had 10 wrong tokens from one address in a minute refuses the next token unread, right
+  or wrong. The console now never sends the tenth: its own tries and **Retry** together stop at nine in
+  a minute, and the next one waits until there is room, which the card's countdown shows. So a corrected
+  token is accepted on the first try, however often **Retry** was pressed. **Retry** is one try. It
+  no longer restarts the retry schedule, and a try that is already under way is that try. The console's
+  count starts again when it restarts, and a restarted console tries at once and then every 10 s. So,
+  with nothing pressed, the console can be restarted three times in a minute on a wrong token, and the
+  restart with the right token is still accepted on its first try. Five console starts on a wrong token
+  inside one minute can still reach the limit, and so can a restart on a wrong token after **Retry** was
+  pressed many times. The right token is then refused until that minute has passed.
+- The fix for "Agent unreachable" on a refused connection says what to run: the command that starts the
+  agent, the command that shows why it did not stay up and, for a node that has never answered, the install
+  command. The fix for a rejected agent token says how to compare the two tokens and which service to
+  restart. A fix that edits `console.toml` now ends with the console restart, because the console reads its
+  config only when it starts. Every fix is now written as steps: each is a sentence, and a step with
+  something to run ends in that command after a colon. The fix for a timeout or a dropped connection names
+  the command that reads the agent's log.
+- A config example with a copy button (an empty Notifications panel, the Prometheus scrape job) wraps on a
+  phone, so every character is on screen without scrolling. Copy still takes the exact text.
+- The toolbar's connection pill reads "Connected", in a neutral tone, until a node has answered the console
+  for the first time. It read "Live" in green over a page with no readings. From the first reading on it
+  is "Live", as before.
+- On the benchmark cards, a node on its first connection attempt reads "Connecting".
+- A dialog that closes no longer pulls focus back to the control that opened it when focus has already
+  moved on, as it has after a Search command that opens a panel.
+- The web app uses one apostrophe style, the typographic one (’), in everything it says.
+- The button that asks for another try is named **Retry** everywhere. On a node's page and on the page
+  shown when the console cannot be reached it was "Retry now".
+
+### Fixed
+
+- **Small screens.** The sign-in token field no longer makes iOS Safari zoom the page: its text is 16 px on
+  a small screen. A device with only a touch screen is not shown the "Ctrl K" hint beside Search. Under a
+  cluster total on the overview, no line starts with "·". An address or a path too wide for its copy box
+  (the Prometheus scrape address on a phone) breaks before a slash or before the colon of its port, where
+  it broke inside a word or a port number.
+- **Alerts > Notifications on a phone.** With no channel configured, the card's text and its `[[notify]]`
+  example were cut off on both sides on a narrow screen. Both now wrap, and the example has a copy button.
+
 ## [0.2.0] - 2026-11-18
 
 ### Upgrading
@@ -250,7 +390,8 @@ gives the upgrade commands.
 - The web tests' copy of undici, which jsdom pulls in, moves from 8.11.2 to 8.12.3 and gets the security fixes
   of undici 8.12.2. The built web app does not include undici (#73).
 
-[Unreleased]: https://github.com/sfxnz/sparkline/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/sfxnz/sparkline/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/sfxnz/sparkline/releases/tag/v0.3.0
 [0.2.0]: https://github.com/sfxnz/sparkline/releases/tag/v0.2.0
 [0.1.2]: https://github.com/sfxnz/sparkline/releases/tag/v0.1.2
 [0.1.1]: https://github.com/sfxnz/sparkline/releases/tag/v0.1.1

@@ -20,21 +20,29 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, WebSo
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
+from ..common.recommendations import BY_ID
 from ..common.schema import (
     BenchSpec,
     BenchStartRequest,
     HistoryResponse,
     NodeBenchState,
     NodeInfo,
+    NodeRecommendations,
+    NodeServeInfo,
+    NodeServeState,
     Problem,
     Sample,
+    ServeStart,
 )
+from . import recommend
 from .bench.runner import BenchRunner, Rejected
 from .sampler import Sampler
+from .serve import ServeRunner
 
 PING_EVERY_S = 15.0
 FAIL_LIMIT = 10  # wrong bearer tokens per minute per client IP (the console's sign-in limit)
 UPDATE_PATH_UNIT = Path("etc/systemd/system/sparkline-update.path")
+SERVE_ID = re.compile(r"[0-9a-z]{1,40}")  # as ServeStart.serve_id: it is written into a docker filter
 
 
 def update_request_file(root: Path) -> Path | None:
@@ -89,6 +97,9 @@ def create_app(
     bench: BenchRunner | None = None,
     close: Callable[[], None] = lambda: None,
     update_root: Path | None = None,
+    machine: recommend.Host | None = None,
+    serve: ServeRunner | None = None,
+    read_token: str = "",
 ) -> FastAPI:
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -96,10 +107,14 @@ def create_app(
             sampler.start()
         if bench is not None:
             await bench.sweep()  # containers / work dirs a killed agent left behind
+        if serve is not None:
+            await serve.resume()  # a serve outlives the agent: it is found again, never removed
         yield
         # Here, not after uvicorn.run returns: uvicorn re-raises SIGTERM once shutdown ends, and its default
         # action ends the process before any code after run() executes.
         try:
+            if serve is not None:
+                await serve.shutdown()  # stops a start in progress; a recipe that serves stays up
             if bench is not None:
                 await bench.shutdown()  # cancels a running job: kills its processes, removes containers/files
             if manage_sampler:
@@ -118,23 +133,25 @@ def create_app(
             q.popleft()
         return q
 
-    def token_check(host: str, got: str | None) -> int:
+    def token_check(host: str, got: str | None, *, allow_read: bool = False) -> int:
         """200, 401 (wrong or missing token, counted) or 429 (too many wrong tokens from this IP)."""
         if not token:
             return 200
         q = recent_failures(host)
         if len(q) >= FAIL_LIMIT:
             return 429
-        if _token_ok(token, got):
+        if _token_ok(token, got) or (allow_read and read_token and _token_ok(read_token, got)):
             return 200
         q.append(time.time())
         return 401
 
-    def auth(request: Request) -> None:
+    def _check_auth(request: Request, *, allow_read: bool) -> None:
         if not token and not _local_only(request.headers.get("host"), request.headers.get("origin")):
             raise HTTPException(403, "This agent has no token: it only answers local, non-browser requests")
         status = token_check(
-            request.client.host if request.client else "?", _bearer(request.headers.get("authorization"))
+            request.client.host if request.client else "?",
+            _bearer(request.headers.get("authorization")),
+            allow_read=allow_read,
         )
         if status == 429:
             raise HTTPException(429, f"Too many wrong tokens: {FAIL_LIMIT} per minute allowed")
@@ -143,22 +160,28 @@ def create_app(
                 401, "Missing or invalid bearer token", headers={"WWW-Authenticate": "Bearer"}
             )
 
+    def auth(request: Request) -> None:
+        _check_auth(request, allow_read=False)
+
+    def auth_read(request: Request) -> None:
+        _check_auth(request, allow_read=True)
+
     @app.get("/healthz")
     async def healthz() -> dict:
         latest = sampler.latest
         return {"ok": True, "node_id": sampler.node_id, "last_sample_ts": latest.ts if latest else None}
 
-    @app.get("/api/v1/info", dependencies=[Depends(auth)])
+    @app.get("/api/v1/info", dependencies=[Depends(auth_read)])
     async def get_info() -> NodeInfo:
         return info()
 
-    @app.get("/api/v1/snapshot", dependencies=[Depends(auth)], response_model=None)
+    @app.get("/api/v1/snapshot", dependencies=[Depends(auth_read)], response_model=None)
     async def snapshot() -> Sample | JSONResponse:
         if sampler.latest is None:
             return JSONResponse({"detail": "No sample collected yet"}, status_code=503)
         return sampler.latest
 
-    @app.get("/api/v1/history", dependencies=[Depends(auth)])
+    @app.get("/api/v1/history", dependencies=[Depends(auth_read)])
     async def history(
         keys: str = "",
         from_: float | None = Query(None, alias="from"),
@@ -203,11 +226,88 @@ def create_app(
                     fix="Update again when it finishes, or cancel it",
                 ),
             )
+        starting = serve.current if serve is not None else None
+        if starting is not None and starting.status == "starting":
+            # The restart would end the start half-way. A recipe that already serves outlives it.
+            return problem(
+                409,
+                Problem(
+                    message=f"A recipe is starting on {sampler.node_id}",
+                    cause=f"{starting.owner}/{starting.repo} is at: {starting.phase}",
+                    fix="Update again when it serves, or stop it",
+                ),
+            )
         try:
             await asyncio.to_thread(write_request, request)
         except OSError as e:
             return problem(500, Problem(message="Cannot write the update request", cause=str(e), fix=""))
         return {"ok": True}
+
+    if machine is not None:
+
+        @app.get("/api/v1/recommendations", dependencies=[Depends(auth)])
+        async def recommendations() -> NodeRecommendations:
+            return await asyncio.to_thread(recommend.node_recommendations, machine, sampler.node_id)
+
+        async def request_tune(rec_id: str, verb: str) -> dict | JSONResponse:
+            """Ask this node's root helper to apply or undo one setting. The request is an empty file whose
+            name is a catalog id and the verb: nothing the caller sent goes into it."""
+            rec = BY_ID.get(rec_id)
+            if rec is None:
+                raise HTTPException(404, f"No recommendation {rec_id!r}")
+            if not rec.one_click:
+                return problem(
+                    409,
+                    Problem(
+                        message=f"{rec.title} is not a one-click setting",
+                        cause="It takes steps that Sparkline does not run: a firmware change or a reboot",
+                        fix=f"Type the commands shown for it on {sampler.node_id}",
+                    ),
+                )
+            requests = recommend.request_dir(machine.root)
+            if requests is None:
+                return problem(501, recommend.no_helper(sampler.node_id))
+            if bench is not None and bench.current is not None:
+                cur = bench.current.state
+                return problem(
+                    409,
+                    Problem(
+                        message=f"A benchmark is running on {sampler.node_id}",
+                        cause=f"{cur.bench_id} (run {cur.run_id}) is {cur.status}",
+                        fix="Change the setting when it finishes, or cancel it",
+                    ),
+                )
+            # The page offers Apply and Undo only where they fit. The node holds every caller to the same.
+            if verb == "apply":
+                state, detail = await asyncio.to_thread(recommend.read, machine, rec.id)
+                refusal = recommend.cannot_apply(rec, sampler.node_id, state, detail)
+            else:
+                refusal = None if machine.recorded(rec.id) else recommend.cannot_undo(rec, sampler.node_id)
+            if refusal is not None:
+                return problem(409, refusal)
+            try:
+                await asyncio.to_thread((requests / f"{rec.id}.{verb}").touch, 0o600)
+            except OSError as e:
+                return problem(500, Problem(message="Cannot write the request", cause=str(e), fix=""))
+            return {"ok": True}
+
+        @app.post(
+            "/api/v1/recommendations/{rec_id}/apply",
+            dependencies=[Depends(auth)],
+            status_code=202,
+            response_model=None,
+        )
+        async def apply_recommendation(rec_id: str) -> dict | JSONResponse:
+            return await request_tune(rec_id, "apply")
+
+        @app.post(
+            "/api/v1/recommendations/{rec_id}/undo",
+            dependencies=[Depends(auth)],
+            status_code=202,
+            response_model=None,
+        )
+        async def undo_recommendation(rec_id: str) -> dict | JSONResponse:
+            return await request_tune(rec_id, "undo")
 
     if bench is not None:
 
@@ -223,6 +323,17 @@ def create_app(
                 return JSONResponse(
                     {"problem": {"message": "Invalid benchmark request", "cause": str(e), "fix": ""}},
                     status_code=422,
+                )
+            starting = serve.current if serve is not None else None
+            if starting is not None and starting.status == "starting":
+                # The two would compete for the node's memory. A recipe that already serves can be measured.
+                return problem(
+                    409,
+                    Problem(
+                        message=f"A recipe is starting on {starting.node_id}",
+                        cause=f"{starting.repo} is at {starting.phase}",
+                        fix="Run the benchmark when it serves, or stop it on the Recipes page",
+                    ),
                 )
             try:
                 return await bench.start(req)
@@ -243,11 +354,59 @@ def create_app(
                 raise HTTPException(404, f"No benchmark run {run_id} on this node")
             return st
 
+    if serve is not None:
+
+        def serve_request(body: dict) -> ServeStart | JSONResponse:
+            try:
+                return ServeStart.model_validate(body)
+            except ValidationError as e:
+                return problem(422, Problem(message="Invalid serve request", cause=str(e), fix=""))
+
+        @app.get("/api/v1/serve", dependencies=[Depends(auth)])
+        async def serve_info(port: Annotated[int | None, Query(ge=1, le=65535)] = None) -> NodeServeInfo:
+            return await serve.info(port)
+
+        @app.post("/api/v1/serve/plan", dependencies=[Depends(auth)], response_model=None)
+        async def serve_plan(body: Annotated[dict, Body()]) -> dict | JSONResponse:
+            req = serve_request(body)
+            if isinstance(req, JSONResponse):
+                return req
+            try:
+                return {"steps": await serve.plan(req)}
+            except Rejected as e:
+                return problem(e.status, e.problem)
+
+        @app.post("/api/v1/serve", dependencies=[Depends(auth)], status_code=202, response_model=None)
+        async def serve_start(body: Annotated[dict, Body()]) -> NodeServeState | JSONResponse:
+            req = serve_request(body)
+            if isinstance(req, JSONResponse):
+                return req
+            try:
+                return await serve.start(req)
+            except Rejected as e:
+                return problem(e.status, e.problem)
+
+        @app.post(
+            "/api/v1/serve/{serve_id}/stop",
+            dependencies=[Depends(auth)],
+            status_code=202,
+            response_model=None,
+        )
+        async def serve_stop(serve_id: str) -> NodeServeState | JSONResponse:
+            if not SERVE_ID.fullmatch(serve_id):
+                return problem(
+                    422, Problem(message="Invalid serve id", cause=repr(serve_id[:80]), fix="Use 0-9 and a-z")
+                )
+            try:
+                return await serve.stop(serve_id)
+            except Rejected as e:
+                return problem(e.status, e.problem)
+
     @app.websocket("/api/v1/stream")
     async def stream(ws: WebSocket) -> None:
         got = _bearer(ws.headers.get("authorization")) or ws.query_params.get("token")
         local = token or _local_only(ws.headers.get("host"), ws.headers.get("origin"))
-        if not local or token_check(ws.client.host if ws.client else "?", got) != 200:
+        if not local or token_check(ws.client.host if ws.client else "?", got, allow_read=True) != 200:
             await ws.close(code=1008)  # before accept -> HTTP 403 to the client
             return
         await ws.accept()

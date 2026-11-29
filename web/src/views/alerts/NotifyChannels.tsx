@@ -1,8 +1,10 @@
 import { BellOff, Send } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { Button } from '../../design/components/Button';
+import { CommandLine } from '../../design/components/CommandLine';
 import { EmptyState } from '../../design/components/EmptyState';
 import { Panel } from '../../design/components/Panel';
+import { useHashTarget } from '../../design/useHashTarget';
 import { ProblemState } from '../../design/components/ProblemState';
 import { StatusPill } from '../../design/components/StatusPill';
 import { Table, type Column } from '../../design/components/Table';
@@ -18,7 +20,7 @@ const KIND_LABEL: Record<ChannelKind, string> = { ntfy: 'ntfy', discord: 'Discor
 const SENDS: Record<Severity, string> = { info: 'Every alert', warning: 'Warning and above', critical: 'Critical only' };
 const SNIPPET = `[[notify]]
 name = "phone"
-kind = "ntfy"            # or "discord", "slack", "webhook"
+kind = "ntfy"  # or "discord", "slack", "webhook"
 url = "https://ntfy.sh/<your-topic>"`;
 
 type Load = { status: 'loading' } | { status: 'error'; problem: Problem } | { status: 'ready'; rows: NotifyChannelStatus[] };
@@ -53,6 +55,7 @@ function LastDelivery({ row }: { row: NotifyChannelStatus }) {
 }
 
 export function NotifyChannels() {
+  useHashTarget('notifications');
   const [load, setLoad] = useState<Load>({ status: 'loading' });
   const [attempt, setAttempt] = useState(0);
   const [testing, setTesting] = useState<string | null>(null);
@@ -120,6 +123,7 @@ export function NotifyChannels() {
   const ready = load.status === 'ready';
   return (
     <Panel
+      id="notifications"
       className="alerts-notify"
       title="Notifications"
       subtitle="Where alerts and recoveries are sent when no browser is open. Channels are set in console.toml."
@@ -136,9 +140,7 @@ export function NotifyChannels() {
             Add a <code>[[notify]]</code> table to <code>/etc/sparkline/console.toml</code> and restart the console. The README section
             &ldquo;Notifications&rdquo; describes each kind.
           </p>
-          <pre className="notify-snippet">
-            <code>{SNIPPET}</code>
-          </pre>
+          <div className="notify-snippet"><CommandLine text={SNIPPET} what="notify table" /></div>
         </EmptyState>
       ) : (
         <>

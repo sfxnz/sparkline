@@ -11,9 +11,9 @@ Conventions:
 from __future__ import annotations
 
 import re
-from typing import Any, Literal, Self, get_args
+from typing import Annotated, Any, Literal, Self, get_args
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, StringConstraints, computed_field, field_validator, model_validator
 
 SCHEMA_VERSION = 1
 
@@ -346,7 +346,7 @@ NodeStatus = Literal["connecting", "online", "stale", "offline", "error"]
 class Problem(BaseModel):
     message: str  # "Agent unreachable on spark2"
     cause: str  # "Connection refused on 192.168.1.12:9750"
-    fix: str  # "Check `systemctl status sparkline-agent` on spark2"
+    fix: str  # "Start the agent on spark2: `sudo systemctl start sparkline-agent`."
 
 
 class NodeState(BaseModel):
@@ -358,6 +358,25 @@ class NodeState(BaseModel):
     error: Problem | None = None
     info: NodeInfo | None = None
     next_retry_ts: float | None = None
+    first_seen: float | None = None  # when this console first received a sample from the node. None: never
+
+
+class Onboarding(BaseModel):
+    """One per console: how far the person who set it up has come."""
+
+    started: float | None = None  # first successful sign-in on this console. None: nobody has signed in
+    finished: float | None = None  # the guide was completed or dismissed: it never opens by itself again
+    reopened: bool = False  # brought back after it was finished: it stays until the person dismisses it
+    seen: list[str] = Field(default_factory=list)  # ids of guide items the person opened. Sorted, unique
+
+
+GuideItemId = Annotated[str, StringConstraints(max_length=64, pattern=r"^[a-z][a-z0-9]*(-[a-z0-9]+)*$")]
+
+
+class OnboardingPatch(BaseModel):
+    # ids to add. Unknown ids are kept
+    seen: Annotated[list[GuideItemId], Field(max_length=64)] | None = None
+    finished: bool | None = None  # True stamps `finished` once. False clears it and sets `reopened`
 
 
 class ConsoleSettings(BaseModel):
@@ -371,6 +390,7 @@ class ConsoleSettings(BaseModel):
 class ClusterState(BaseModel):
     nodes: list[NodeState]
     settings: ConsoleSettings
+    onboarding: Onboarding
     demo: bool = False
     version: str
     server_time: float
@@ -592,12 +612,236 @@ BenchRun.model_rebuild()
 
 
 # ---------------------------------------------------------------------------
-# WebSocket messages (console -> browser; agent -> console uses "hello"/"sample"/"bench"/"ping")
+# Recommendations (agent: GET /api/v1/recommendations for its node; console: the same path for every node)
+# ---------------------------------------------------------------------------
+
+RecGoal = Literal["cooler", "quieter", "roomier", "faster"]
+RecState = Literal["applied", "not-applied", "not-applicable", "unknown"]
+
+
+class RecSource(BaseModel):
+    title: str
+    url: str
+
+
+class RecMetric(BaseModel):
+    label: str
+    before: float
+    after: float
+    unit: str
+
+
+class RecMeasurement(BaseModel):
+    date: str
+    machine: str
+    method: str
+    results: list[RecMetric]
+    doc: str  # the evidence file, docs/recommendations/<id>.md
+
+
+class Recommendation(BaseModel):
+    """One community-recommended setting. Static: it ships in the release (common/recommendations.py)."""
+
+    id: str  # kebab-case; also the key of its root action (tune.TUNES) and of its probe
+    title: str
+    summary: str
+    goal: RecGoal
+    benefit: str
+    cost: str
+    sources: list[RecSource]
+    measurement: RecMeasurement | None  # None: a community claim that Sparkline has not measured
+    apply: list[str]  # the exact commands a person would type, shown to the reader
+    undo: list[str]
+    one_click: bool  # False: a firmware change or a reboot, and `apply` are the manual steps
+    persists: Literal["until-reboot", "persistent"]
+    takes_effect: Literal["now", "next-boot"]  # next-boot: nothing changes until the node is restarted
+    risks: list[str]
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def verified(self) -> bool:
+        return self.measurement is not None
+
+
+class TuneResult(BaseModel):
+    """What the root helper did last for one recommendation on one node."""
+
+    action: str  # "apply", "undo" or "reapply" (at boot)
+    ts: float
+    ok: bool
+    message: str
+
+
+class NodeRecState(BaseModel):
+    """One node, one recommendation, as that node's agent reads it."""
+
+    id: str
+    state: RecState
+    detail: str  # what the check read, e.g. "Capped at 2200 MHz by nvidia-lock-clocks.service"
+    managed: bool  # applied by Sparkline's helper, so Undo works. False: applied by other means
+    last: TuneResult | None = None
+
+
+class NodeRecommendations(BaseModel):
+    one_click: Problem | None  # None: this node accepts clicks. Else why not, with the fix
+    items: list[NodeRecState]
+
+
+class RecommendationsView(BaseModel):
+    """Console -> browser: GET /api/v1/recommendations."""
+
+    catalog: list[Recommendation]
+    nodes: dict[str, NodeRecommendations | None]  # None: the node is unreachable or its agent is too old
+    problems: dict[str, Problem]  # why, for each node that is None
+
+
+# ---------------------------------------------------------------------------
+# WebSocket messages (console -> browser; agent -> console uses "hello"/"sample"/"bench"/"serve"/"ping")
 # ---------------------------------------------------------------------------
 # {"type": "hello", "cluster": ClusterState}   (console) / {"type": "hello", "info": NodeInfo}   (agent)
 # {"type": "sample", "node_id": str, "sample": Sample}
 # {"type": "node_status", "node": NodeState}
 # {"type": "event", "event": Event}
 # {"type": "bench", "run": BenchRun}   (console); agent: {"type":"bench","node_id":..,"run":NodeBenchState}
+# {"type": "serve", "node_id": str, "serve": NodeServeState}   (agent)
 # {"type": "settings", "settings": ConsoleSettings}   (after PUT /api/v1/settings, so every open tab updates)
 # {"type": "ping", "ts": float}
+
+
+# ---------------------------------------------------------------------------
+# Serving recipes (the manifest and the plan are in common/recipe.py)
+# ---------------------------------------------------------------------------
+
+ServeStatus = Literal["starting", "serving", "stopping", "stopped", "failed"]
+
+_GITHUB_NAME = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$"
+
+
+class NodeFacts(BaseModel):
+    """A node's place in a serve. It fills the placeholders of the recipe's manifest."""
+
+    rank: int  # 0 is the head
+    nodes: int
+    head_ip: str | None = None  # interconnect address of rank 0; the four below are None on a single node
+    node_ip: str | None = None  # this node's interconnect address
+    iface: str | None = None  # this node's interconnect interface
+    hca: str | None = None  # this node's RDMA device
+
+
+class ServeStart(BaseModel):
+    """Console -> agent: POST /api/v1/serve. The agent fetches the recipe at `sha` and runs its own rank."""
+
+    serve_id: str = Field(pattern=r"^[0-9a-z]{1,40}$")
+    owner: str = Field(pattern=_GITHUB_NAME)
+    repo: str = Field(pattern=_GITHUB_NAME)
+    sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")  # of the sparkline.toml the console checked
+    facts: NodeFacts
+
+
+class NodeServeState(BaseModel):
+    """Agent -> console: the answer to POST /api/v1/serve and the agent stream's "serve" messages."""
+
+    serve_id: str
+    owner: str
+    repo: str
+    sha: str
+    node_id: str
+    rank: int
+    port: int
+    status: ServeStatus
+    phase: str = ""  # "Pulling the image", "Downloading weights"
+    started_ts: float | None = None
+    finished_ts: float | None = None
+    error: Problem | None = None
+    log_tail: list[str] = Field(default_factory=list)
+
+
+class NodeServeInfo(BaseModel):
+    """Agent -> console: GET /api/v1/serve?port=N."""
+
+    enabled: Problem | None  # None: this node accepts serve requests
+    owners: list[str]  # whose recipes it runs
+    hf_cache: str
+    hf_cache_free_bytes: int | None = None
+    hf_token: bool  # whether one is set; the token itself never leaves the node
+    current: NodeServeState | None = None
+    port_in_use: bool | None = None  # whether something listens on port N; None when no port was asked
+
+
+class Recipe(BaseModel):
+    """Console -> browser: one per repository that looks like a recipe."""
+
+    owner: str
+    repo: str
+    description: str
+    url: str
+    pushed_ts: float | None = None
+    default_branch: str
+    nodes: int | None = None  # from the manifest, else 2 when the name has "-2x-", else None
+    servable: Problem | None  # None: has a valid sparkline.toml. Else why not, with the fix
+    name: str | None = None
+    port: int | None = None
+    min_available_gib: int | None = None
+    models: list[str] = Field(default_factory=list)
+    image: str | None = None
+
+
+class RecipesView(BaseModel):
+    owner: str
+    fetched_ts: float | None = None
+    recipes: list[Recipe] = Field(default_factory=list)
+    problem: Problem | None = None  # why the list could not be fetched
+
+
+class Check(BaseModel):
+    id: str  # "nodes", "serving", "interconnect", "memory", "port", "busy", "gated", "disk"
+    node: str | None = None
+    ok: bool
+    blocking: bool  # a failed check that is not blocking is a warning
+    problem: Problem | None = None
+
+
+class PlannedStep(BaseModel):
+    kind: str  # recipe.Step.kind
+    argv: list[str]  # the exact command; empty for "ready"
+
+
+class Preflight(BaseModel):
+    """Console -> browser: what a start of the recipe's head commit would do, and whether it may."""
+
+    recipe: Recipe
+    sha: str
+    commit_message: str
+    commit_ts: float
+    assignments: dict[str, int]  # node id -> rank
+    steps: dict[str, list[PlannedStep]]  # node id -> its steps
+    checks: list[Check]
+    ok: bool  # no blocking check failed
+
+
+class ServeCreate(BaseModel):
+    """Browser -> console: POST /api/v1/serves."""
+
+    repo: str
+    sha: str  # the commit the dialog showed; refused if the head moved since
+    assignments: dict[str, int]  # node id -> rank, as the dialog showed; refused if a start would differ
+    confirm: Literal[True]  # the UI only sets it from the confirmation dialog
+
+
+class Serve(BaseModel):
+    """Console -> browser. Stored as JSON in table `serves`."""
+
+    id: str
+    owner: str
+    repo: str
+    sha: str
+    name: str
+    port: int
+    head: str  # node id of rank 0
+    status: ServeStatus
+    phase: str = ""
+    created_ts: float
+    finished_ts: float | None = None
+    nodes: dict[str, NodeServeState] = Field(default_factory=dict)
+    error: Problem | None = None

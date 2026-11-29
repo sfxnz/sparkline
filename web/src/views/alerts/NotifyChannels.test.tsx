@@ -49,6 +49,8 @@ describe('NotifyChannels', () => {
     const snippet = screen.getByText(/^\[\[notify\]\]/, { selector: 'pre code' });
     expect(snippet).toHaveTextContent('kind = "ntfy"');
     expect(snippet).toHaveTextContent('url = "https://ntfy.sh/<your-topic>"');
+    expect(snippet.closest('pre')).toHaveAttribute('tabindex', '0');
+    expect(screen.getByRole('button', { name: 'Copy notify table' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Send test/ })).not.toBeInTheDocument();
   });
 

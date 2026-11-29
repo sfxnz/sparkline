@@ -92,19 +92,22 @@ asks for your password on each node.
 
 It installs `sparkline-agent` on both nodes with one shared agent token, and fills in the ConnectX-7 `peers`
 from each node's RDMA interfaces. It then installs the console on the first node and prints its URL
-(`http://<LAN IP>:9700`) and the sign-in token. `--peer` defaults to `spark2`. Benchmarks are enabled by
+(`http://<LAN IP>:9700`) and a sign-in link. `--peer` defaults to `spark2`. Benchmarks are enabled by
 default, so both nodes need Docker (DGX OS ships it). Add `--no-benchmarks` for monitor-only agents.
 
 **One Spark.**
 
 ```sh
-sudo ./install.sh agent                       # add --enable-benchmarks to allow benchmarks
-sudo ./install.sh console --nodes "$(hostname -s)=<the Agent URL printed by the line above>"
+sudo ./install.sh agent      # add --enable-benchmarks to allow benchmarks
+sudo ./install.sh console
 ```
 
-The console picks up the agent token from the agent's config on the same host.
+With no `--nodes`, the console shows the agent on the same host. It reads the node id, the address and the
+agent token from that agent's config. Each installer ends with the next command to run.
 
-**Then** open the URL the installer printed and type the console token. If you lose it, run
+**Then** open the sign-in link the console installer printed. It signs you in, and you see your nodes, live.
+The link carries the console token, so the installer prints it only on an interactive terminal. On another
+device, open the console URL and type the token. If you lose it, run
 `sudo grep ^token /etc/sparkline/console.toml`.
 
 > **What the installer changes.** It creates the system user `sparkline`, the code and venv in
@@ -134,6 +137,9 @@ The concurrency-stream and tool-calling screenshots show its simulated runs: no 
 
 - **Cluster overview.** Health of every node in one sentence, living node cards, total GPU utilisation, GPU
   power and today's energy, aggregate memory pressure, ConnectX-7 throughput between the nodes, recent events.
+- **First run.** A new console says where its token is at sign-in. A node that has not answered yet shows
+  what the console tried, the likely cause and the fix, and raises no alert. A short getting-started guide on
+  the overview opens each feature. Dismiss it and it stays in Settings and in Search.
 - **Node detail.** Tabs for GPU, unified memory, CPU, network, storage, thermals and power, and processes.
   Charts share a crosshair, support drag to zoom and double-click to reset, and have a time-range picker
   (Live, 5 m, 1 h, 24 h, 7 d). Every chart also has a text summary and a data-table view.
@@ -143,6 +149,10 @@ The concurrency-stream and tool-calling screenshots show its simulated runs: no 
 - **Model servers.** Each node's summary lists the model servers running on it, found with no setup: up or
   down, the loaded model, requests running and waiting, tokens per second, time to first token, KV cache use
   and memory held. See [Model servers](#model-servers).
+- **Recipes.** The Recipes page lists the model-serving recipes published under one GitHub account and
+  serves one on your Sparks from a single button. Before anything starts it shows the exact `docker`
+  commands and checks the nodes, memory, port and model access. Stop removes what was started. See
+  [Recipes](#recipes).
 - **Unified memory.** The headline memory story, because the CPU and GPU share it: used, available,
   GPU-allocated, process memory, page cache, shared, kernel, swap and PSI pressure.
 - **CPU.** A per-core heatmap with the 10 Cortex-X925 performance cores and the 10 Cortex-A725 efficiency
@@ -161,6 +171,10 @@ The concurrency-stream and tool-calling screenshots show its simulated runs: no 
   metadata. The LLM benchmark shows every concurrent stream as it generates and can sweep concurrency levels;
   the tool-calling evaluation shows each scenario's verdict as it finishes. Baselines, regression flags,
   side-by-side comparison, JSON/CSV export and a shareable summary card are included.
+- **Recommendations.** The settings DGX Spark owners recommend to each other for a cooler or roomier
+  machine, each with its sources, its cost, its undo and what could go wrong. Sparkline checks every node
+  and recommends a setting only where it is not applied yet. On a node that allows it, one click applies or
+  undoes a setting. See [Recommendations](#recommendations).
 - **Will it fit?** Before you download a model: what it needs at a context length (weights, KV cache, plus
   10 to 20 % for activations, so a range and not one number) against what each node has free right now, with
   a verdict per node (Fits, Tight, Does not fit, Unknown). Look a public safetensors repo up on Hugging Face,
@@ -277,6 +291,9 @@ access to PyPI for the Python dependencies.
 git clone https://github.com/sfxnz/sparkline.git && cd sparkline
 sudo ./install.sh agent                       # monitor-only
 sudo ./install.sh agent --enable-benchmarks   # also allow benchmarks (see Security model)
+sudo ./install.sh agent --enable-tune         # also allow one-click recommended settings (see Security model)
+sudo ./install.sh agent --enable-serving      # also let the console serve recipes (see Recipes)
+sudo ./install.sh agent --enable-benchmarks --enable-tune   # combine flags as needed
 ```
 
 The installer:
@@ -288,9 +305,10 @@ The installer:
 4. Writes `/etc/sparkline/agent.toml` (mode 0640, root:sparkline) with a freshly generated token, but only if
    the file doesn't exist yet. It never overwrites config.
 5. Creates `/var/lib/sparkline-agent` (0750) for history.
-6. Installs, enables and starts `sparkline-agent.service`, then prints the agent's URL and token. The token
-   is printed only on an interactive terminal; when the output goes to a file or a pipe, the installer prints
-   where to read it (`sudo grep ^token /etc/sparkline/agent.toml`) instead.
+6. Installs, enables and starts `sparkline-agent.service`, then prints where the agent listens, the next
+   command to run and, on the first node, the agent token for the others. The token is printed only on an
+   interactive terminal; when the output goes to a file or a pipe, the installer prints where to read it
+   (`sudo grep ^token /etc/sparkline/agent.toml`) instead.
 
 All nodes and the console must share **one agent token**. Install the first node, then pass its token to the
 others. To keep the token out of the process list, use the environment:
@@ -300,16 +318,22 @@ read -rs SPARKLINE_AGENT_TOKEN && export SPARKLINE_AGENT_TOKEN       # paste the
 sudo --preserve-env=SPARKLINE_AGENT_TOKEN ./install.sh agent
 ```
 
+On such a node the installer ends with the node's `id=url` pair, ready for the console's `--nodes` list.
+
 Re-running the installer is safe. It refreshes the code and units and restarts the service, and keeps the
 config and data. The flags describe the state you want: running it again without `--enable-benchmarks`
-turns benchmarks back off.
+turns benchmarks back off. The same holds for `--enable-tune`.
 
 | Option | Meaning |
 |---|---|
 | `--enable-benchmarks` | Allow benchmarks: Docker access for the agent and lifted CPU/memory caps. Asks for confirmation. |
-| `--nodes LIST` | Console: the agents to poll, as `id=url` pairs, e.g. `spark1=http://192.168.1.11:9750,spark2=http://192.168.1.12:9750`. |
+| `--enable-tune` | Allow the console to apply and undo the settings on the Recommendations tab: installs a root helper with a fixed list of settings. Asks for confirmation. |
+| `--enable-serving` | Allow the console to serve recipes on this node. Adds the agent to the `docker` group (root-equivalent). Without it the agent refuses every serve request. |
+| `--nodes LIST` | Console: the agents to poll, as `id=url` pairs, e.g. `spark1=http://192.168.1.11:9750,spark2=http://192.168.1.12:9750`. Default: the agent installed on the same host. |
 | `--peers LIST` | Agent: the far ends of the ConnectX-7 rails as `id=ip` pairs, e.g. `spark2=10.0.8.2,spark2=10.0.9.2`. Written to `peers` in a new config. |
 | `--agent-token TOKEN` | Use this token instead of generating one (or set `SPARKLINE_AGENT_TOKEN`). |
+| `--read-token TOKEN` | Agent: set `read_token` in a new config (or set `SPARKLINE_READ_TOKEN`). |
+| `--generate-read-token` | Agent: generate a `read_token` in a new config. |
 | `--bind ADDR`, `--port N` | Written into a new config. Defaults are `auto` and 9750 (agent) or 9700 (console). |
 | `--prefix DIR` | Code and venv location (default `/opt/sparkline`). |
 | `--dry-run` | Print every action and change nothing. Works without root. |
@@ -327,10 +351,16 @@ The console can run on one of the Sparks (spark1, say) or on any Linux box on th
 sudo ./install.sh console --nodes spark1=http://192.168.1.11:9750,spark2=http://192.168.1.12:9750
 ```
 
+Without `--nodes`, the console shows the agent installed on the same host. Without one, the installer stops
+and says so.
+
 The console's `agent_token` comes from `--agent-token` or `SPARKLINE_AGENT_TOKEN`. If neither is set and an
 agent is installed on the same host, it is read from `/etc/sparkline/agent.toml`. Otherwise a new one is
-generated, and the installer tells you to put it in each node's `agent.toml`. The installer prints the URL
-to open and the console token you type on the sign-in screen.
+generated, and the installer tells you to put it in each node's `agent.toml`. The installer ends with the
+nodes it will show, the console URL, the console token and a sign-in link
+(`http://<console>/login#token=<console token>`). The token and the link are printed only on an interactive
+terminal. Otherwise the installer prints where to read the token. The link is as secret as the token: a
+browser never sends that part of a link to a server, but it may keep the link you opened in its history.
 
 ### With Docker Compose
 
@@ -375,7 +405,7 @@ sudo sparkline update --this-host # update only this host
 
 `sparkline update` downloads the latest GitHub release, checks it against the release's `SHA256SUMS`, and runs
 that release's `install.sh` for each part that this host runs: the console first, then the agent. It keeps
-the config, the data, the install prefix and `--enable-benchmarks`. On the console host it then asks every
+the config, the data, the install prefix, `--enable-benchmarks` and `--enable-tune`. On the console host it then asks every
 node in `console.toml` whose agent is behind to update itself, all at once, waits up to 10 minutes, and
 prints one line per node:
 
@@ -418,6 +448,7 @@ Restart the service after editing: `sudo systemctl restart sparkline-agent` (or 
 | `bind` | `"auto"` | IP to listen on. `auto` is the IPv4 address of the default-route interface. See [Security model](#security-model). |
 | `port` | `9750` | |
 | `token` | `""` | Shared agent token, at least 16 characters. Required unless `bind` is loopback. |
+| `read_token` | `""` | Optional read-only bearer token (at least 16 characters). Accepted by `GET /api/v1/info`, `GET /api/v1/snapshot`, `GET /api/v1/history`, and `WS /api/v1/stream` only; refused on write, update, benchmark, recommendations, and serving routes. Empty: only `token` is accepted. |
 | `interval_ms` | `1000` | Sample interval, 250 to 5000 ms. |
 | `data_dir` | `/var/lib/sparkline-agent` if writable, else `~/.local/share/sparkline-agent` | SQLite history. |
 | `ring_seconds` | `900` | In-memory recent history at full resolution. |
@@ -432,10 +463,14 @@ Restart the service after editing: `sudo systemctl restart sparkline-agent` (or 
 | `bench_image` | `nvcr.io/nvidia/pytorch:26.07-py3` | Container image for GPU benchmarks. It must already be pulled. |
 | `bench_work_dir` | `<data_dir>/bench-work` | Scratch for benchmark files. Keep it on the NVMe drive. Outside the data dir, it also needs a `ReadWritePaths=` drop-in. |
 | `bench_payload_device` | `"cuda"` | `"cpu"` runs the GPU payloads on the CPU at tiny sizes: a code-path smoke test whose results are flagged and never compared. |
+| `serve` | `false` | Let the console serve recipes on this node. `install.sh agent --enable-serving` turns it on through a systemd drop-in, so leave the key out of the file. See [Recipes](#recipes). |
+| `serve_owners` | `["sfxnz"]` | The GitHub accounts whose recipes this node runs. It refuses a recipe from any other account. |
+| `serve_hf_cache` | `<data_dir>/serve/hf-cache` | The Hugging Face cache that recipes download into and read from. Set it to the absolute path of a cache the node already has (often `.cache/huggingface` in a home directory) to reuse its weights. |
+| `hf_token` | `""` | A Hugging Face token for gated models. It stays on this node. The console learns only whether it is set. |
 
-Agent flags: `--config`, `--bind`, `--port`, `--interval-ms`, `--data-dir`, `--token`, `--node-id`,
-`--allow-public`, `--log-level`. Prefer the config file or the environment to `--token`, because the
-process list shows command-line arguments to every user.
+Agent flags: `--config`, `--bind`, `--port`, `--interval-ms`, `--data-dir`, `--token`, `--read-token`,
+`--node-id`, `--allow-public`, `--log-level`. Prefer the config file or the environment to `--token`
+and `--read-token`, because the process list shows command-line arguments to every user.
 
 ### console.toml
 
@@ -446,6 +481,8 @@ process list shows command-line arguments to every user.
 | `token` | `""` | What you type on the sign-in screen, at least 16 characters. Required except in `--demo` (and with no token, the demo has no sign-in). Changing it and restarting signs every browser out. |
 | `agent_token` | `""` | Must equal `token` in every node's `agent.toml` (at least 16 characters). |
 | `metrics_token` | `""` | Opens `GET /metrics` and nothing else (at least 16 characters). Give it to Prometheus instead of `token`. Empty: only `token` opens `/metrics`. See [Prometheus](#prometheus). |
+| `recipes` | `true` | List recipes and allow serving them. `false` turns the Recipes page off and stops the console's requests to GitHub and Hugging Face. See [Recipes](#recipes). |
+| `recipe_owner` | `"sfxnz"` | The GitHub account whose recipes are listed. |
 | `data_dir` | `/var/lib/sparkline` if writable, else `~/.local/share/sparkline` | `console.sqlite`: events, settings, benchmark results, sessions. `--demo` uses a `demo/` subdirectory, so simulated data never mixes with real data. |
 | `web_dist` | `<repo>/web/dist` | The built web app. The installer sets `/opt/sparkline/web/dist`. |
 | `[[nodes]]` | none | One table per agent: `id = "spark1"`, `url = "http://192.168.1.11:9750"`. |
@@ -459,8 +496,12 @@ sample for this long is shown as stale), `offline_after_s` (30.0) and `regressio
 result worse than its baseline by more than this is flagged).
 
 Console flags: `--config`, `--bind`, `--port`, `--data-dir`, `--web-dist`, `--allow-public`, `--log-level`,
-`--demo`, `--demo-speed` (compress the demo's failure schedule) and `--demo-empty-bench` (demo without seeded
-benchmark history).
+`--demo`, `--demo-speed` (compress the demo's failure schedule), `--demo-empty-bench` (demo without seeded
+benchmark history) and `--demo-first-run` (demo of a new install: no benchmark history and no events, two
+nodes connect within seconds and the last one refuses connections at first and is live about 45 s in. The
+demo's scripted failures start five minutes in. The clock starts with the console, so open the app straight
+away. With a `token` in `--config`, nobody has signed in yet and the sign-in page shows its first-run
+welcome).
 
 ### Notifications
 
@@ -539,12 +580,15 @@ edited only in `console.toml`.
 |---|---|---|
 | `SPARKLINE_CONFIG` | config file path | config file path |
 | `SPARKLINE_AGENT_TOKEN` | `token` | `agent_token` |
+| `SPARKLINE_READ_TOKEN` | `read_token` | — |
 | `SPARKLINE_TOKEN` | `token`, if `SPARKLINE_AGENT_TOKEN` is unset | `token` |
 | `SPARKLINE_BIND` | `bind` | `bind` |
 | `SPARKLINE_PORT` | `port` | `port` |
 | `SPARKLINE_DATA_DIR` | `data_dir` | `data_dir` |
+| `SPARKLINE_SERVE` | `serve`, on with the value `1` | |
+| `SPARKLINE_HF_TOKEN` | `hf_token` | |
 
-Empty values count as unset. `install.sh` also reads `SPARKLINE_AGENT_TOKEN`.
+Empty values count as unset. `install.sh` also reads `SPARKLINE_AGENT_TOKEN` and `SPARKLINE_READ_TOKEN`.
 
 ## Security model
 
@@ -558,7 +602,13 @@ Sparkline is built for a trusted LAN. It has no TLS of its own.
   cookie, valid for 30 days (Secure when served over HTTPS). Scripts can send `Authorization: Bearer <token>`
   instead. The console talks to agents with the separate agent token; browsers never see it. Tokens are
   compared in constant time and must be at least 16 characters. Sign-in attempts and wrong bearer tokens
-  are limited to 10 per minute per client IP, on the console and on each agent. State-changing requests
+  are limited to 10 per minute per client IP, on the console and on each agent. On the agent, an optional
+  `read_token` (at least 16 characters) opens only the four read-only routes (`GET /api/v1/info`,
+  `GET /api/v1/snapshot`, `GET /api/v1/history`, and `WS /api/v1/stream` via `Authorization: Bearer` or
+  `?token=`) and is refused (`401`) on `DELETE /api/v1/history`, `POST /api/v1/update`, `/api/v1/bench/*`,
+  `/api/v1/recommendations*`, and `/api/v1/serve*`; failed attempts share the same 10-per-minute per-IP
+  limit with `token`.
+  State-changing requests
   whose `Origin` doesn't match the console are rejected. Sessions belong to the token that issued them:
   change `token` and restart the console, and every existing session is signed out.
 - **Prometheus scrapes.** `GET /metrics` answers only a request that carries `token` or `metrics_token` as a
@@ -601,7 +651,8 @@ Sparkline is built for a trusted LAN. It has no TLS of its own.
 - **No shell execution.** No endpoint runs commands. Benchmarks are a fixed registry, and every parameter is
   validated (enums, bounded numbers, pattern-checked strings, LAN-only endpoint URLs). Commands are built
   as argument lists, never through a shell. Each job runs in its own process group. Cancelling it sends
-  SIGTERM, then SIGKILL after 5 s, removes its container and deletes its scratch files.
+  SIGTERM, then SIGKILL after 5 s, removes its container and deletes its scratch files. Serving a recipe
+  keeps this rule: the agent builds each `docker` command itself and runs no script from a recipe.
 - **The docker group is root-equivalent.** GPU benchmarks start containers through the Docker socket, so
   `--enable-benchmarks` adds the agent to the `docker` group. Its unit gets a drop-in,
   `/etc/systemd/system/sparkline-agent.service.d/10-benchmarks.conf`. Anyone who controls a process in the
@@ -609,6 +660,26 @@ Sparkline is built for a trusted LAN. It has no TLS of its own.
   Without the flag the agent is monitor-only: GPU benchmarks report Docker as unavailable, the host-side
   benchmarks (CPU, storage, RDMA, LLM inference, tool-calling evaluation) report the agent as CPU-capped, and
   container names in the process table fall back to short container ids.
+- **Serving recipes is opt-in on each node, and a recipe cannot run a command.** `--enable-serving` adds the
+  agent to the `docker` group through its own drop-in, `20-serving.conf`, with the trade-off above. Nothing
+  in the console can turn it on. A recipe is a `sparkline.toml` file that declares an image, model weights
+  and container arguments ([docs/serve-manifest.md](docs/serve-manifest.md)). The agent builds every command
+  from that file in one fixed shape: no `--privileged`, no host path named by the recipe, no Docker socket,
+  no host PID namespace. A pulled image must carry a digest. Weights are pinned to a commit hash.
+- **What a signed-in person can do with recipes.** The console has one token and no roles, so anyone signed
+  in can start and stop a recipe on the nodes that opted in. A start names a recipe from the list and the
+  commit and the nodes the dialog showed, and nothing in it reaches a command line. The console refuses a
+  commit that is no longer the head of the recipe's default branch, and a start that would run on other
+  nodes than shown. A node runs recipes only from the accounts in its own `serve_owners`. It fetches the
+  head of the default branch itself, so the agent token cannot make it run a pull request's commit.
+- **What a recipe can still do.** Its image runs as root inside its container, with the GPU, the host
+  network and a writable Hugging Face cache. Whoever can push to a recipe repository of an account in
+  `serve_owners` chooses that image. Read the commit and the commands in the dialog before you start a
+  recipe, and list only accounts that you trust.
+- **The console asks GitHub and Hugging Face.** With `recipes = true` the console sends requests with no
+  credentials to `api.github.com`, `raw.githubusercontent.com` and `huggingface.co`. It contacts no other
+  host for recipes and follows no redirect. A node that serves fetches the recipe from
+  `codeload.github.com`, and Docker pulls the image and downloads the weights.
 - **Remote updates install only the latest release.** `POST /api/v1/update` on an agent needs the agent
   token and takes no parameters. The agent only creates `/var/lib/sparkline-agent/update-request`, and the
   root `sparkline-update.service` it starts runs `sparkline update --this-host`: the latest GitHub release,
@@ -616,6 +687,16 @@ Sparkline is built for a trusted LAN. It has no TLS of its own.
   `--enable-benchmarks`, that adds less than benchmarks already allow. On a monitor-only node it is the first
   thing the agent token can make run as root, and all it can do is install the latest checksum-verified
   release now. The agent's own unit and sandbox are unchanged. It refuses while a benchmark is running.
+- **One-click settings run a fixed list as root, on nodes that opt in.** `--enable-tune` installs
+  `sparkline-tune.path`, `sparkline-tune.service` and `sparkline-tune-boot.service`. The agent stays
+  unprivileged. To apply or undo a setting it creates an empty file named after the setting, such as
+  `gpu-clock-cap.apply`, in `/var/lib/sparkline-agent/tune-requests/`. The root helper removes the file
+  without opening it and looks the whole name up in a table that ships in `/opt/sparkline`. Every command
+  and every value comes from that table. A request cannot add a command, an argument or a number. In 0.3.0
+  the table can cap the GPU clock at 2200 MHz, cap the performance cores at 3000 MHz, set the default boot
+  target, and undo each of those. With the flag, anyone who is signed in to the console, and anyone who
+  holds the agent token, can make those changes on that node. Without the flag the helper is not installed:
+  the tab still checks the node and shows the commands to type.
 - **Notifications leave the LAN only where you say.** Without a `[[notify]]` table the console sends no
   notification. With one, it sends alerts to the hosts in those tables, and to no other host:
   nothing in the API or the web app can add or change a channel. For every send the console resolves the
@@ -745,6 +826,60 @@ timer (checked against llama.cpp build 12464). Its metrics carry no sleep state,
 server reads Ready. llama.cpp adds a request's tokens to its counters when the request finishes, so
 Generation reads 0 during a long completion and jumps when it ends.
 
+## Recipes
+
+A recipe is a public GitHub repository that describes how to serve one model on DGX Spark. The Recipes page
+lists the recipes of one GitHub account (`recipe_owner` in `console.toml`) and serves one on your nodes. The
+list comes from GitHub each time, so a recipe published tomorrow appears without a Sparkline update.
+
+**Turn serving on.** A node serves recipes only after you opt it in:
+
+```sh
+sudo ./install.sh agent --enable-serving
+```
+
+Pass every `--enable-` flag that the node should keep. The installer removes the ones you leave out.
+Serving needs Docker with the NVIDIA Container Toolkit, and internet access for the recipe, the image and
+the weights. Two optional keys in `agent.toml` matter on most nodes:
+
+- `serve_hf_cache` points at the Hugging Face cache to use. Set it to the cache the node already has, and a
+  recipe whose weights are there starts without a download.
+- `hf_token` is needed only for a gated model.
+
+**Serve a recipe.**
+
+1. Open **Recipes**, or press `g` then `r`.
+2. Select **Serve** on a recipe.
+3. Read the dialog. It shows the commit that will run, which node gets which rank, the checks, and the exact
+   commands for each node. Sparkline picks the first nodes that could start the recipe now.
+4. Select **Start serving**.
+
+The page shows each phase as it happens: the image, the weights, the container, and the wait for the model
+to load. When the server answers, the page shows its address. The server also appears in the node's
+[model servers](#model-servers) panel.
+
+**What is checked before the start.** A failed check names the node, the cause and the fix.
+
+| Check | It stops the start when |
+|---|---|
+| Nodes | fewer nodes are online and opted in than the recipe needs |
+| Serving | a node did not opt in, its agent is too old, Docker does not answer, or the node does not accept the recipe's account |
+| Interconnect | the recipe needs two nodes and they lack a direct link with an IPv4 address and an RDMA device on each side |
+| Memory | a node has less available memory than the recipe states |
+| Port | something already listens on the recipe's port on the head node |
+| Busy | a node already serves a recipe or runs a benchmark |
+| Model access | Hugging Face says a model is gated and the node has no `hf_token` |
+| Disk | never. A node with less free disk than the recipe states gets a warning |
+
+**Stop.** **Stop** removes the containers that Sparkline started for that serve, on every node. The image
+and the weights stay on disk. A served model keeps running when the agent or the console restarts, and the
+page finds it again.
+
+**A recipe marked "Not servable yet"** has no `sparkline.toml` in its repository, or an invalid one. The
+card says which. [docs/serve-manifest.md](docs/serve-manifest.md) is the reference for that file.
+
+Sparkline does not set up the link between two nodes, and it starts one recipe on a node at a time.
+
 ## Prometheus
 
 The console serves each node's latest sample at `GET /metrics`, in Prometheus text format 0.0.4. Scrape it
@@ -759,7 +894,8 @@ sudo systemctl restart sparkline
 ```
 
 Write the same token, and nothing else, to a file that only Prometheus can read. Then add the job to
-`prometheus.yml`, with the console's address as the target:
+`prometheus.yml`, with the console's address as the target. **Settings > Prometheus** in the app shows the
+scrape address and this job with your console's address filled in, each with a copy button:
 
 ```yaml
 scrape_configs:
@@ -913,6 +1049,44 @@ caveats.
 Each CX7 rail is its own PCIe Gen5 x4 link (~109 Gb/s of payload), but both rails share one 200 Gb/s port: run
 together they carry ~185 Gb/s, which is the ceiling NCCL reaches.
 
+## Recommendations
+
+The **Recommendations** page lists settings that DGX Spark owners recommend to each other. In 0.3.0 there are
+four.
+
+| Setting | What it changes | One click | Survives a reboot |
+|---|---|---|---|
+| Cap the GPU clock at 2200 MHz | `nvidia-smi -lgc 0,2200` | Yes | Sparkline applies it again at boot |
+| Cap the performance cores at 3000 MHz | `scaling_max_freq` of the ten fast cores | Yes | Sparkline applies it again at boot |
+| Boot without the desktop | `systemctl set-default multi-user.target` | Yes, from the next boot | Yes |
+| Set Display Reserved Memory to Auto | A firmware setting, then a reboot | No. The page shows the exact steps | Yes |
+
+Each setting shows its sources, the benefit and the cost that owners report, how to undo it, and what could
+go wrong. The three one-click settings carry Sparkline's measurements on a real DGX Spark alongside their
+evidence files; Display Reserved Memory remains an unmeasured community claim because measuring it requires
+a firmware reboot.
+[docs/recommendations/README.md](docs/recommendations/README.md) says what counts as a measurement and how to
+make one.
+
+**Each node is checked.** The agent reads, without root, whether a setting is applied on its node. A setting
+that is applied is not recommended for that node. The GPU driver does not report a clock cap, so the agent
+looks for Sparkline's own record or for an active systemd unit that runs `nvidia-smi -lgc`, and compares the
+live GPU clock with the cap. A unit that sets a cap above 2200 MHz does not count as applied. A cap that
+you typed by hand is not visible to the agent.
+
+**One click needs the node's consent.** Install the agent with `--enable-tune` to get the **Apply** and
+**Undo** buttons for that node. On a node that is already installed, run `install.sh agent` again with
+`--enable-tune` added to the flags it was installed with: the installer turns off what is left out, so keep
+`--enable-benchmarks` if the node runs benchmarks. Every click asks for confirmation, and the confirmation lists the commands
+that make the same change by hand. Without the flag, the page shows those commands for you to type. A setting that something other than Sparkline applied
+shows as applied, with no **Undo** button: undo it where it was set. [Security model](#security-model) says
+what the flag allows.
+
+`GET /api/v1/recommendations` returns the list and every node's state.
+`POST /api/v1/recommendations/{id}/apply` and `/undo` take `{"node": "...", "confirm": true}`. The node
+answers 409 to an apply unless it reports the setting as not applied, and to an undo of a setting that
+Sparkline did not apply.
+
 ## Keyboard shortcuts
 
 Press `?` in the app to see this list. Single-key shortcuts pause while you type, and can be turned off in
@@ -922,7 +1096,7 @@ the same dialog.
 |---|---|
 | ⌘K / Ctrl+K | Command palette: jump to nodes, metrics, benchmarks and actions |
 | `?` | Show keyboard shortcuts |
-| `g` then `o` / `a` / `b` / `s` | Go to Overview / Alerts / Benchmarks / Settings |
+| `g` then `o` / `a` / `b` / `r` / `s` | Go to Overview / Alerts / Benchmarks / Recipes / Settings |
 | `1` to `9` | Jump to node 1 to 9 |
 | `w` | Wall mode |
 | `t` | Cycle the theme |
@@ -930,14 +1104,16 @@ the same dialog.
 
 ## Troubleshooting
 
-**"Agent unreachable on spark2".** On that node, run `systemctl status sparkline-agent` and
-`journalctl -u sparkline-agent -n 50`. Check that the URL in `console.toml` uses the address the agent
-listens on: the agent logs `listening on <ip>:9750` at start-up, and `curl http://<ip>:9750/healthz`
-needs no token. A firewall must allow port 9750 from the console host.
+**"Agent unreachable on spark2".** On that node, run `sudo systemctl start sparkline-agent`. If it does not
+stay up, `journalctl -u sparkline-agent -n 50` says why. Check that the URL in `console.toml` uses the
+address the agent listens on: the agent logs `listening on <ip>:9750` at start-up, and
+`curl http://<ip>:9750/healthz` needs no token. A firewall must allow port 9750 from the console host.
 
 **"Agent on spark2 rejected the console's token".** The console's `agent_token` doesn't match the agent's
-`token`. Compare them with `sudo grep token /etc/sparkline/*.toml`, then restart whichever service you
-changed.
+`token`. Compare them with `sudo grep token /etc/sparkline/*.toml` on the console host and on the node, and
+edit one file so they match. Then restart the service whose file you edited:
+`sudo systemctl restart sparkline` for the console, `sudo systemctl restart sparkline-agent` for the agent.
+The console reads its config only when it starts, so its retries keep failing until then.
 
 **The service exits straight away.** A config problem exits with status 2, and systemd doesn't retry it.
 `journalctl -u sparkline-agent` shows the reason: invalid TOML, an unknown key, a refused public bind, or a
@@ -1034,6 +1210,9 @@ One Python package (`server/`, package `sparkline`) provides both commands, `spa
   Requests and its number of streams, with or without the sweep. Runs with Requests below Concurrency
   therefore aren't compared with runs made before that, which sent fewer requests at once; set a new baseline
   for such a configuration.
+- A recipe is servable only when its repository has a `sparkline.toml`. A recipe uses one or two nodes, and a
+  node serves one recipe at a time. The console needs internet access to list recipes, and every node that
+  serves needs it too.
 - Agents run on the host, not in containers: they need NVML, `/proc` and sysfs of the machine they measure.
 - `install.sh` targets systemd-based Linux (DGX OS / Ubuntu 24.04) and needs PyPI access at install time.
 - Sparkline is built and tested on DGX Spark (GB10, aarch64). The agent also runs on other Linux machines, with or
