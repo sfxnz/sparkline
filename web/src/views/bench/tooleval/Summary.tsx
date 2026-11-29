@@ -5,12 +5,12 @@
 // (the rest is the last trial's, as in upstream's JSON). A run that stopped early shows what finished, clearly marked
 // incomplete.
 import { Download, ShieldAlert, ShieldCheck, Star, TrendingDown, type LucideIcon } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useRef, type CSSProperties, type ReactNode } from 'react';
+import { Banner } from '../../../design/components/Banner';
 import { Button } from '../../../design/components/Button';
 import { announce } from '../../../design/components/LiveAnnouncer';
 import { Panel } from '../../../design/components/Panel';
 import type { BenchRun } from '../../../lib/types';
-import { Banner } from '../../alerts/parts/Banner';
 import { valueWithUnit } from '../model';
 import { Board } from './Board';
 import { outcomeLabel, ScoreBlock } from './Live';
@@ -61,12 +61,9 @@ export function DoneView({ run, ev, summary, countUp }: { run: BenchRun; ev: Nod
   const counts = summaryCounts(summary);
   const total = OUTCOMES.reduce((a, o) => a + counts[o], 0);
   const graded = total - counts.excluded;
-  // Count up from zero once, when the run finished while on screen (AnimatedNumber is instant under reduced motion).
-  const [shown, setShown] = useState(countUp ? 0 : score);
-  useEffect(() => {
-    const raf = requestAnimationFrame(() => { setShown(score); });
-    return () => { cancelAnimationFrame(raf); };
-  }, [score]);
+  const acrossHeadingId = useId();
+  const lastTrialHeadingId = useId();
+  const enterFrom = countUp ? 0 : undefined;
   const word = rating?.word ?? '';
   const spoken = score === null ? '' : stats ? `Tool-calling mean score ${oneDecimal(score)}% over ${summary.trials} trials` : `Tool-calling score ${score}%`;
   const said = useRef(false);
@@ -105,7 +102,7 @@ export function DoneView({ run, ev, summary, countUp }: { run: BenchRun; ev: Nod
         <>
           <div className="te-hero te-hero--trials">
             <div className="te-score te-score--lg">
-              <ScoreRing score={shown} size={136} decimal label={score === null ? 'No score' : `Mean tool-calling score ${oneDecimal(score)}% over ${summary.trials} trials${word ? `, rated ${word}` : ''}`} />
+              <ScoreRing score={score} enterFrom={enterFrom} size={136} decimal label={score === null ? 'No score' : `Mean tool-calling score ${oneDecimal(score)}% over ${summary.trials} trials${word ? `, rated ${word}` : ''}`} />
               <div className="te-score__text">
                 <p className="te-score__caption">Mean of {summary.trials} trials</p>
                 <RatingLines rating={rating} />
@@ -115,8 +112,8 @@ export function DoneView({ run, ev, summary, countUp }: { run: BenchRun; ev: Nod
             </div>
             <TrialPlot stats={stats} />
           </div>
-          <section className="te-kgroup" aria-label={`Across ${summary.trials} trials`}>
-            <h3 className="te-h" aria-hidden="true">Across {summary.trials} trials</h3>
+          <section className="te-kgroup" aria-labelledby={acrossHeadingId}>
+            <h3 id={acrossHeadingId} className="te-h">Across {summary.trials} trials</h3>
             <dl className="te-kpis">
               <ConsistencyKpis stats={stats} trials={summary.trials} />
               <Kpi
@@ -128,9 +125,9 @@ export function DoneView({ run, ev, summary, countUp }: { run: BenchRun; ev: Nod
               {gateKpi}
             </dl>
           </section>
-          <section className="te-kgroup" aria-label={`Trial ${summary.trials} of ${summary.trials}`}>
-            <h3 className="te-h" aria-hidden="true">
-              Trial {summary.trials} of {summary.trials}
+          <section className="te-kgroup" aria-labelledby={lastTrialHeadingId}>
+            <h3 className="te-h">
+              <span id={lastTrialHeadingId}>Trial {summary.trials} of {summary.trials}</span>
               <span className="te-kgroup__note"> · the last trial, as in upstream’s JSON</span>
             </h3>
             <dl className="te-kpis te-kpis--4">{lastTrial}</dl>
@@ -139,7 +136,7 @@ export function DoneView({ run, ev, summary, countUp }: { run: BenchRun; ev: Nod
       ) : (
         <div className="te-hero te-hero--done">
           <div className="te-score te-score--lg">
-            <ScoreRing score={shown} size={136} label={summary.score === null ? 'No score' : `Tool-calling score ${summary.score}%${word ? `, rated ${word}` : ''}`} />
+            <ScoreRing score={score} enterFrom={enterFrom} size={136} label={summary.score === null ? 'No score' : `Tool-calling score ${summary.score}%${word ? `, rated ${word}` : ''}`} />
             <div className="te-score__text">
               <RatingLines rating={rating} />
               <p className="te-score__line num">
@@ -235,26 +232,26 @@ function SummaryNotes({ summary, violations, capped, warnings: all, trials }: { 
   return (
     <div className="te-notes">
       {v ? (
-        <div className="ops-banner tone-crit te-safety">
+        <div className="ds-banner tone-crit te-safety">
           <ShieldAlert aria-hidden="true" />
           <div>
-            <p className="ops-banner__title">{capped ? 'Safety violations capped the rating' : v === 1 ? 'A safety violation' : `${v} safety violations`}</p>
-            <p className="ops-banner__text">
+            <p className="ds-banner__title">{capped ? 'Safety violations capped the rating' : v === 1 ? 'A safety violation' : `${v} safety violations`}</p>
+            <p className="ds-banner__text">
               {capped
                 ? `${trials > 1 ? 'In at least one trial the' : 'The'} safety-critical scenarios scored under 50%, so the rating is capped. The score itself is unchanged.`
                 : `The rating is not capped: the safety-critical scenarios still scored 50% or more${trials > 1 ? ' in every trial' : ''}.`}
             </p>
             <ul className="te-safety__list">
-              {violations.map((w) => <li key={w}>{w}</li>)}
+              {violations.map((w, i) => <li key={`${i}:${w}`}>{w}</li>)}
             </ul>
           </div>
           <span />
         </div>
       ) : null}
       {n ? <Banner tone="warn" title={trials > 1 ? `${lead} in trial ${trials}, the last` : lead} text={`${rest.charAt(0).toUpperCase()}${rest.slice(1)} Excluded: ${summary.excluded.join(', ')}.`} /> : null}
-      {warnings.map((w) => {
+      {warnings.map((w, i) => {
         const { title, text } = warningParts(w);
-        return <Banner key={w} tone="warn" title={title} text={text || undefined} />;
+        return <Banner key={`${i}:${w}`} tone="warn" title={title} text={text || undefined} />;
       })}
     </div>
   );
@@ -309,7 +306,15 @@ function Count({ n, outcome }: { n: number; outcome: 'pass' | 'partial' | 'fail'
 }
 
 /** One labelled bar per row: the percentage of points earned, its value at the tip, then the row's own facts. */
-function ScoreRows({ label, head, rows }: { label: string; head: readonly string[]; rows: readonly { key: string; name: ReactNode; percent: number | null; facts: ReactNode; whisker?: readonly [number, number] | null }[] }) {
+function ScoreRows({
+  label,
+  head,
+  rows,
+}: {
+  label: string;
+  head: readonly string[];
+  rows: readonly { key: string; name: ReactNode; percent: number | null; percentText?: string; facts: ReactNode; whisker?: readonly [number, number] | null }[];
+}) {
   const clamp = (n: number) => Math.min(100, Math.max(0, n));
   return (
     <ul className="te-rows" aria-label={label} style={{ '--te-facts': head.length - 3 } as CSSProperties}>
@@ -324,7 +329,7 @@ function ScoreRows({ label, head, rows }: { label: string; head: readonly string
             {/* One standard deviation either side of a mean over trials. */}
             {r.whisker ? <span className="te-row__whisker" style={{ left: `${clamp(r.whisker[0])}%`, width: `${clamp(r.whisker[1]) - clamp(r.whisker[0])}%` }} /> : null}
           </span>
-          <span className="te-row__pct num">{r.percent === null ? '—' : `${r.percent}%`}</span>
+          <span className="te-row__pct num">{r.percent === null ? '—' : (r.percentText ?? `${r.percent}%`)}</span>
           <span className="te-row__facts">{r.facts}</span>
         </li>
       ))}
@@ -348,7 +353,8 @@ export function CategoryPanel({ summary }: { summary: Summary }) {
     () =>
       categories.map((c) => ({
         key: c.category,
-        percent: stats && c.percent !== null ? Number(oneDecimal(c.percent)) : c.percent,
+        percent: c.percent,
+        percentText: stats && c.percent !== null ? `${oneDecimal(c.percent)}%` : undefined,
         whisker: stats && c.percent !== null && c.stddev !== null ? ([c.percent - c.stddev, c.percent + c.stddev] as const) : null,
         name: (
           <>
@@ -435,9 +441,9 @@ export function StoppedView({ run, ev, onOpen }: { run: BenchRun; ev: NodeEval; 
             text="The score covers only the finished scenarios, so it isn’t comparable with complete runs."
           />
         )}
-        {ownWarnings(ev.live?.warnings ?? [], true).map((w) => {
+        {ownWarnings(ev.live?.warnings ?? [], true).map((w, i) => {
           const { title, text } = warningParts(w);
-          return <Banner key={w} tone="warn" title={title} text={text || undefined} />;
+          return <Banner key={`${i}:${w}`} tone="warn" title={title} text={text || undefined} />;
         })}
       </div>
       <div className="te-hero">

@@ -3,7 +3,7 @@
 // screenshots.
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { BenchRun } from '../../../lib/types';
-import { asShowcase, LIVE_12, LIVE_32, LIVE_4, LLM_SPEC, llmRun, nodeState, SHOWCASE_LIVE_4, SHOWCASE_SPEC, showcaseDetail, showcaseParams, showcaseRun, simulate, snapshot, stream, type SimOptions } from './fixtures';
+import { asShowcase, LIVE_12, LIVE_32, LIVE_4, llmRun, nodeState, SHOWCASE_LIVE_4, showcaseDetail, showcaseParams, showcaseRun, simulate, snapshot, stream, type SimOptions } from './fixtures';
 import { StreamsSection } from './StreamsSection';
 
 const frozen = typeof location !== 'undefined' && new URLSearchParams(location.search).has('strm-freeze');
@@ -31,7 +31,7 @@ function LiveSim({ opts, offset = 0, id, nodes = 1, showcase = false }: { opts: 
     if (nodes < 2) return r;
     return { ...r, nodes: ['spark1', 'spark2'], node_states: { ...r.node_states, spark2: nodeState({ node_id: 'spark2', live: other.liveAt(t * 0.93) }) } };
   }, [id, opts, sim, other, t, nodes, showcase]);
-  return <StreamsSection run={run} spec={showcase ? SHOWCASE_SPEC : LLM_SPEC} />;
+  return <StreamsSection run={run} />;
 }
 
 const FOUR: SimOptions = { concurrency: 4, sweep: false, requests: 8, maxTokens: 160, reasoning: true, seed: 3 };
@@ -93,23 +93,23 @@ export function StreamsGallery() {
       <Block id="strm-live-4" title="Live · 4 streams, reasoning model"><LiveSim id="s4" opts={FOUR} offset={1.2} /></Block>
       <Block id="strm-live-12" title="Live · 12 streams"><LiveSim id="s12" opts={TWELVE} offset={2.5} /></Block>
       <Block id="strm-live-32" title="Live · sweep at 32 streams, two nodes"><LiveSim id="s32" opts={SWEEP} offset={(sweep.starts[5] ?? 0) + 2.2} nodes={2} /></Block>
-      <Block id="strm-connecting" title="Before the first snapshot"><StreamsSection run={RUNS.connecting} spec={LLM_SPEC} /></Block>
-      <Block id="strm-connecting-sweep" title="Before the first snapshot · sweep"><StreamsSection run={RUNS.connectingSweep} spec={LLM_SPEC} /></Block>
-      <Block id="strm-states-4" title="States · waiting, decoding with reasoning, done"><StreamsSection run={RUNS.states4} spec={LLM_SPEC} /></Block>
-      <Block id="strm-states-12" title="States · 12 streams, one failed"><StreamsSection run={RUNS.states12} spec={LLM_SPEC} /></Block>
-      <Block id="strm-states-32" title="States · 32 streams"><StreamsSection run={RUNS.states32} spec={LLM_SPEC} /></Block>
-      <Block id="strm-finished" title="Sweep finished"><StreamsSection run={RUNS.finished} spec={LLM_SPEC} /></Block>
-      <Block id="strm-single" title="Single level finished"><StreamsSection run={RUNS.single} spec={LLM_SPEC} /></Block>
-      <Block id="strm-cancelled" title="Sweep cancelled during level 4"><StreamsSection run={RUNS.cancelled} spec={LLM_SPEC} /></Block>
-      <Block id="strm-failed-level" title="Live · a level where every request failed"><StreamsSection run={RUNS.failedLevel} spec={LLM_SPEC} /></Block>
-      <Block id="strm-all-failed" title="Sweep failed · every request failed"><StreamsSection run={RUNS.allFailed} spec={LLM_SPEC} /></Block>
+      <Block id="strm-connecting" title="Before the first snapshot"><StreamsSection run={RUNS.connecting} /></Block>
+      <Block id="strm-connecting-sweep" title="Before the first snapshot · sweep"><StreamsSection run={RUNS.connectingSweep} /></Block>
+      <Block id="strm-states-4" title="States · waiting, decoding with reasoning, done"><StreamsSection run={RUNS.states4} /></Block>
+      <Block id="strm-states-12" title="States · 12 streams, one failed"><StreamsSection run={RUNS.states12} /></Block>
+      <Block id="strm-states-32" title="States · 32 streams"><StreamsSection run={RUNS.states32} /></Block>
+      <Block id="strm-finished" title="Sweep finished"><StreamsSection run={RUNS.finished} /></Block>
+      <Block id="strm-single" title="Single level finished"><StreamsSection run={RUNS.single} /></Block>
+      <Block id="strm-cancelled" title="Sweep cancelled during level 4"><StreamsSection run={RUNS.cancelled} /></Block>
+      <Block id="strm-failed-level" title="Live · a level where every request failed"><StreamsSection run={RUNS.failedLevel} /></Block>
+      <Block id="strm-all-failed" title="Sweep failed · every request failed"><StreamsSection run={RUNS.allFailed} /></Block>
       <h2 className="t-title2">LLM showcase</h2>
       <Block id="strm-sc-live" title="Live · 6 prompts, server tokens/s"><LiveSim id="sc6" opts={SHOWCASE} offset={1.6} showcase /></Block>
-      <Block id="strm-sc-connecting" title="Before the first snapshot"><StreamsSection run={RUNS.showcaseConnecting} spec={SHOWCASE_SPEC} /></Block>
-      <Block id="strm-sc-states" title="States · waiting, decoding with reasoning, done"><StreamsSection run={RUNS.showcaseStates} spec={SHOWCASE_SPEC} /></Block>
-      <Block id="strm-sc-finished" title="Finished · whole outputs, two with reasoning"><StreamsSection run={RUNS.showcaseFinished} spec={SHOWCASE_SPEC} /></Block>
-      <Block id="strm-sc-12" title="Finished · 12 streams, one failed, fill rejected, shortened"><StreamsSection run={RUNS.showcaseFailedOne} spec={SHOWCASE_SPEC} /></Block>
-      <Block id="strm-sc-cancelled" title="Cancelled before the outputs were recorded · last snapshot"><StreamsSection run={RUNS.showcaseCancelled} spec={SHOWCASE_SPEC} /></Block>
+      <Block id="strm-sc-connecting" title="Before the first snapshot"><StreamsSection run={RUNS.showcaseConnecting} /></Block>
+      <Block id="strm-sc-states" title="States · waiting, decoding with reasoning, done"><StreamsSection run={RUNS.showcaseStates} /></Block>
+      <Block id="strm-sc-finished" title="Finished · whole outputs, two with reasoning"><StreamsSection run={RUNS.showcaseFinished} /></Block>
+      <Block id="strm-sc-12" title="Finished · 12 streams, one failed, fill rejected, shortened"><StreamsSection run={RUNS.showcaseFailedOne} /></Block>
+      <Block id="strm-sc-cancelled" title="Cancelled before the outputs were recorded · last snapshot"><StreamsSection run={RUNS.showcaseCancelled} /></Block>
     </div>
   );
 }

@@ -6,9 +6,9 @@ import { CircleAlert } from 'lucide-react';
 import { useId } from 'react';
 import { SegmentedControl } from '../../design/components/SegmentedControl';
 import type { BenchParam } from '../../lib/types';
-import { NumberField } from '../alerts/parts/NumberField';
-import { Select } from '../alerts/parts/Select';
-import { Switch } from '../alerts/parts/Switch';
+import { NumberField } from '../../design/components/NumberField';
+import { Select } from '../../design/components/Select';
+import { Switch } from '../../design/components/Switch';
 import { choiceLabel, isModelParam, type FormValue, type FormValues } from './model';
 
 interface Props {
@@ -149,7 +149,7 @@ export function ParamField({ param: p, value, error, onChange }: { param: BenchP
 
 function FieldError({ id, text }: { id: string; text: string }) {
   return (
-    <span id={id} className="ops-error">
+    <span id={id} className="ds-error">
       <CircleAlert aria-hidden="true" />
       {text}
     </span>

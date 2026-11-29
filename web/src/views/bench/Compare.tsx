@@ -1,9 +1,10 @@
 // /benchmarks/compare?ids=a,b,c — runs side by side: a column per run (date, driver, params), a row per metric with
 // its value and delta against the first run. Runs with different parameters are flagged as not directly comparable
 // (deltas, never a regression flag); runs of different benchmarks get no deltas at all.
-import { ArrowLeft, GitCompareArrows, TriangleAlert } from 'lucide-react';
+import { GitCompareArrows } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useSearch } from 'wouter';
+import { Banner } from '../../design/components/Banner';
 import { EmptyState } from '../../design/components/EmptyState';
 import { Panel } from '../../design/components/Panel';
 import { ProblemState } from '../../design/components/ProblemState';
@@ -13,7 +14,7 @@ import { useCluster } from '../../store/cluster';
 import { RowsSkeleton } from '../placeholders';
 import { runPath, useCatalog, type Load } from './hooks';
 import { compareMatrix, differingParams, formatDateTime, paramText, parseCompareIds, runFacts, valueWithUnit } from './model';
-import { BetterHint, DeltaBadge, RunStatusPill } from './parts';
+import { BackLink, BetterHint, DeltaBadge, RunStatusPill } from './parts';
 
 export function Compare() {
   const search = useSearch();
@@ -21,7 +22,7 @@ export function Compare() {
   const idsKey = ids.join(',');
   const [load, setLoad] = useState<{ key: string; value: Load<BenchCompare>; missingIds?: string[] }>({ key: '', value: { state: 'loading' } });
   const [nonce, setNonce] = useState(0);
-  const catalog = useCatalog().load;
+  const catalog = useCatalog({ poll: false }).load;
   const specs = catalog.state === 'ready' ? catalog.data : [];
   const regressionPct = useCluster((s) => s.cluster?.settings.regression_pct ?? 5);
 
@@ -47,17 +48,10 @@ export function Compare() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [idsKey, nonce]);
 
-  const back = (
-    <Link href="/benchmarks" className="bench-back">
-      <ArrowLeft aria-hidden="true" />
-      All benchmarks
-    </Link>
-  );
-
   if (ids.length < 2) {
     return (
       <div className="view">
-        {back}
+        <BackLink />
         <Panel label="Compare runs">
           <EmptyState icon={GitCompareArrows} title="Pick two to four runs to compare" action={<Link href="/benchmarks" className="btn btn--secondary btn--md">Open history</Link>}>
             Tick runs in the history table, then choose Compare.
@@ -70,9 +64,15 @@ export function Compare() {
   const value = load.key === idsKey ? load.value : ({ state: 'loading' } as const);
   const missingIds = load.key === idsKey ? (load.missingIds ?? []) : [];
   const remaining = ids.filter((id) => !missingIds.includes(id));
+
+  const retry = () => {
+    setLoad({ key: '', value: { state: 'loading' } });
+    setNonce((n) => n + 1);
+  };
+
   return (
     <div className="view bench-compare">
-      {back}
+      <BackLink />
       <h2 className="t-title1">Compare {ids.length} runs</h2>
       {value.state === 'loading' ? (
         <Panel title="Results" busy><RowsSkeleton rows={5} /></Panel>
@@ -93,7 +93,7 @@ export function Compare() {
         </Panel>
       ) : value.state === 'error' ? (
         <Panel label="Compare runs">
-          <ProblemState message={value.problem.message} cause={value.problem.cause} fix={value.problem.fix} onRetry={() => { setNonce((n) => n + 1); }} as="h2" />
+          <ProblemState message={value.problem.message} cause={value.problem.cause} fix={value.problem.fix} onRetry={retry} as="h2" />
         </Panel>
       ) : (
         <Matrix data={value.data} specs={specs} regressionPct={regressionPct} />
@@ -115,23 +115,17 @@ function Matrix({ data, specs, regressionPct }: { data: BenchCompare; specs: rea
   return (
     <>
       {mixed ? (
-        <div className="ops-banner tone-warn" role="note">
-          <TriangleAlert aria-hidden="true" />
-          <div>
-            <p className="ops-banner__title">Different benchmarks — not comparable</p>
-            <p className="ops-banner__text">These runs are of {names.join(', ')}. Values are shown side by side without deltas; compare runs of one benchmark to see changes.</p>
-          </div>
-          <span />
-        </div>
+        <Banner
+          tone="warn"
+          title="Different benchmarks — not comparable"
+          text={`These runs are of ${names.join(', ')}. Values are shown side by side without deltas; compare runs of one benchmark to see changes.`}
+        />
       ) : differ.length ? (
-        <div className="ops-banner tone-warn" role="note">
-          <TriangleAlert aria-hidden="true" />
-          <div>
-            <p className="ops-banner__title">Different parameters — not directly comparable</p>
-            <p className="ops-banner__text">These runs differ in {differ.map((d) => (d === 'parameters' ? 'parameters' : labelOf(d))).join(', ')}. Deltas are shown for reference, but no result is flagged as a regression: they mix the effect of the change with the parameters.</p>
-          </div>
-          <span />
-        </div>
+        <Banner
+          tone="warn"
+          title="Different parameters — not directly comparable"
+          text={`These runs differ in ${differ.map((d) => (d === 'parameters' ? 'parameters' : labelOf(d))).join(', ')}. Deltas are shown for reference, but no result is flagged as a regression: they mix the effect of the change with the parameters.`}
+        />
       ) : null}
       <Panel title="Side by side" subtitle={mixed ? 'Values only: different benchmarks' : differ.length ? 'Deltas are against the first run · no regression flags: parameters differ' : `Deltas are against the first run · regression beyond ${regressionPct}%`} flush>
         {/* Focusable so keyboard users can scroll a wide comparison sideways. */}

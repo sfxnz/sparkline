@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { announcer } from '../../../design/components/LiveAnnouncer';
 import type { BenchRun } from '../../../lib/types';
-import { LIVE_12, LIVE_32, LIVE_4, LLM_SPEC, llmRun, nodeState, SHOWCASE_LIVE_4, SHOWCASE_SPEC, showcaseDetail, showcaseParams, showcaseRun, simulate, snapshot, stream, type StreamInit } from './fixtures';
+import { LIVE_12, LIVE_32, LIVE_4, llmRun, nodeState, SHOWCASE_LIVE_4, showcaseDetail, showcaseParams, showcaseRun, simulate, snapshot, stream, type StreamInit } from './fixtures';
 import { parseShowcase, showcaseMarkdown, streamMarkdown } from './model';
 import { StreamsSection } from './StreamsSection';
 
@@ -11,7 +11,7 @@ beforeEach(() => {
 });
 
 const params = (concurrency: number, sweep = false) => ({ base_url: 'http://10.0.0.48:8000', model: '', api: 'chat', prompt_tokens: 512, max_tokens: 128, concurrency, requests: 8, sweep });
-const show = (run: BenchRun) => render(<StreamsSection run={run} spec={LLM_SPEC} />);
+const show = (run: BenchRun) => render(<StreamsSection run={run} />);
 const cards = () => within(screen.getByRole('list', { name: /^Streams:/ })).getAllByRole('button');
 
 describe('StreamsSection', () => {
@@ -55,7 +55,7 @@ describe('StreamsSection', () => {
     expect(list[0]).toHaveTextContent('46.8');
     expect(list[0]).toHaveTextContent('61 / 128');
     const next = { ...LIVE_4, streams: (LIVE_4.streams as Record<string, unknown>[]).map((x, i) => (i === 0 ? { ...x, tokens: 70, tok_s: 45.2 } : x)) };
-    rerender(<StreamsSection run={llmRun({ params: params(4), live: next })} spec={LLM_SPEC} />);
+    rerender(<StreamsSection run={llmRun({ params: params(4), live: next })} />);
     expect(cards()[0]).toHaveTextContent('70 / 128');
     expect(cards().map((b) => b.getAttribute('aria-label'))).toEqual(names);
     expect(within(list[0] as HTMLElement).getByText('Decoding')).toBeInTheDocument();
@@ -96,7 +96,7 @@ describe('StreamsSection', () => {
     const answer = () => container.querySelector('.strm-answer')?.textContent ?? '';
     const before = answer();
     expect(before).toHaveLength(60);
-    rerender(<StreamsSection run={llmRun({ params: params(1), live: at(90) })} spec={LLM_SPEC} />);
+    rerender(<StreamsSection run={llmRun({ params: params(1), live: at(90) })} />);
     expect(answer().length).toBeLessThan(90); // still typing
     await waitFor(() => { expect(answer()).toHaveLength(90); }, { timeout: 3000 });
     expect(answer().startsWith(before)).toBe(true);
@@ -105,15 +105,15 @@ describe('StreamsSection', () => {
   it('types a request’s first characters too: when it starts decoding, and when its answer starts after reasoning', async () => {
     const at = (p: StreamInit) => llmRun({ params: params(1), live: snapshot([stream(0, p)]) });
     const { container, rerender } = show(at({ state: 'wait', req: 1, elapsed_ms: 300 }));
-    rerender(<StreamsSection run={at({ state: 'decode', req: 1, tokens: 15, chars: 60 })} spec={LLM_SPEC} />);
+    rerender(<StreamsSection run={at({ state: 'decode', req: 1, tokens: 15, chars: 60 })} />);
     const answer = () => container.querySelector('.strm-answer')?.textContent ?? '';
     expect(answer().length).toBeLessThan(60); // typing in, not all at once
     await waitFor(() => { expect(answer()).toHaveLength(60); }, { timeout: 3000 });
 
-    rerender(<StreamsSection run={at({ state: 'decode', req: 2, tokens: 12, think_chars: 50, chars: 0 })} spec={LLM_SPEC} />);
+    rerender(<StreamsSection run={at({ state: 'decode', req: 2, tokens: 12, think_chars: 50, chars: 0 })} />);
     await waitFor(() => { expect(container.querySelector('.strm-think')).toHaveTextContent(/.{50}$/); }, { timeout: 3000 });
     expect(container.querySelector('.strm-answer')).toBeNull();
-    rerender(<StreamsSection run={at({ state: 'decode', req: 2, tokens: 20, think_chars: 50, chars: 40 })} spec={LLM_SPEC} />);
+    rerender(<StreamsSection run={at({ state: 'decode', req: 2, tokens: 20, think_chars: 50, chars: 40 })} />);
     expect(answer().length).toBeLessThan(40);
     await waitFor(() => { expect(answer()).toHaveLength(40); }, { timeout: 3000 });
   });
@@ -125,7 +125,7 @@ describe('StreamsSection', () => {
     expect(dialog).toHaveTextContent('Request 1 of 8 · 4 streams');
     expect(dialog).toHaveTextContent('61 of 128');
     const next = { ...LIVE_4, streams: (LIVE_4.streams as Record<string, unknown>[]).map((s, i) => (i === 0 ? { ...s, tokens: 70 } : s)) };
-    rerender(<StreamsSection run={llmRun({ params: params(4), live: next })} spec={LLM_SPEC} />);
+    rerender(<StreamsSection run={llmRun({ params: params(4), live: next })} />);
     expect(screen.getByRole('dialog', { name: 'Stream #01' })).toHaveTextContent('70 of 128');
   });
 
@@ -140,8 +140,8 @@ describe('StreamsSection', () => {
     expect(steps[3]).toHaveTextContent('To come: 8 streams8 requests');
     expect(screen.getByRole('region', { name: 'Concurrency streams' })).toHaveTextContent('4 streams in flight · level 3 of 4');
     expect(spy).not.toHaveBeenCalled(); // not on first sight
-    rerender(<StreamsSection run={run((sim.starts[3] ?? 0) + 0.6)} spec={LLM_SPEC} />);
-    rerender(<StreamsSection run={run((sim.starts[3] ?? 0) + 1.1)} spec={LLM_SPEC} />);
+    rerender(<StreamsSection run={run((sim.starts[3] ?? 0) + 0.6)} />);
+    rerender(<StreamsSection run={run((sim.starts[3] ?? 0) + 1.1)} />);
     expect(spy).toHaveBeenCalledTimes(1);
     expect(spy).toHaveBeenCalledWith('Level 4 of 4: 8 streams', 'warning');
     spy.mockRestore();
@@ -240,7 +240,7 @@ describe('after the run', () => {
 });
 
 describe('llm-showcase', () => {
-  const showSc = (run: BenchRun) => render(<StreamsSection run={run} spec={SHOWCASE_SPEC} />);
+  const showSc = (run: BenchRun) => render(<StreamsSection run={run} />);
 
   it('titles the live panel "Streams" and shows each stream’s prompt, and the server’s own tokens/s', () => {
     showSc(showcaseRun({ live: SHOWCASE_LIVE_4 }));
@@ -362,7 +362,7 @@ describe('typewriter', () => {
     try {
       const at = (chars: number) => snapshot([stream(0, { state: 'decode', tokens: 20, chars })]);
       const { container, rerender } = show(llmRun({ params: params(1), live: at(60) }));
-      act(() => { rerender(<StreamsSection run={llmRun({ params: params(1), live: at(90) })} spec={LLM_SPEC} />); });
+      act(() => { rerender(<StreamsSection run={llmRun({ params: params(1), live: at(90) })} />); });
       expect(container.querySelector('.strm-answer')?.textContent).toHaveLength(90);
     } finally {
       vi.unstubAllGlobals();

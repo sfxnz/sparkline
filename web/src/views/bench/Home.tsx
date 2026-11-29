@@ -1,50 +1,66 @@
 // /benchmarks: what the suite is, any run in progress, the catalog, and the history of runs.
 // "?configure=<bench_id>[&from=<run_id>]" opens the configure dialog (Run again, the empty state's first baseline).
 import { ArrowRight } from 'lucide-react';
-import { useMemo, useState, type CSSProperties } from 'react';
+import { useCallback, useMemo, useState, type CSSProperties } from 'react';
 import { Link, useLocation, useSearch } from 'wouter';
+import { useShallow } from 'zustand/react/shallow';
 import { Panel } from '../../design/components/Panel';
 import { ProblemState } from '../../design/components/ProblemState';
 import { Skeleton } from '../../design/components/Skeleton';
 import { useNow } from '../../design/useNow';
-import type { BenchRun, BenchSpec } from '../../lib/types';
-import { serverNow } from '../../store/cluster';
+import type { BenchRun, BenchSpec, Problem } from '../../lib/types';
 import { useBench } from '../../store/bench';
-import { ConfigureDialog } from './ConfigureDialog';
+import { serverNow } from '../../store/cluster';
 import { Catalog } from './Catalog';
+import { ConfigureDialog } from './ConfigureDialog';
 import { History } from './History';
-import { runPath, startRun, useCatalog, useRunList } from './hooks';
+import { PENDING_PREFIX, runPath, startRun, useCatalog, useRunList } from './hooks';
 import { aboutDuration, eta, isActive, nodesText, runEstimate, type GpuIndex, type ParamValues } from './model';
 import { RunStatusPill } from './parts';
 
+/** Stable signature of history-visible run fields (ignores progress/phase/log_tail/series ticks). */
+function historySignature(runs: Record<string, BenchRun>): string {
+  return Object.values(runs)
+    .filter((r) => !r.id.startsWith(PENDING_PREFIX) || isActive(r.status))
+    .sort((a, b) => b.created_ts - a.created_ts)
+    .map((r) => `${r.id}:${r.status}:${r.started_ts ?? ''}:${r.finished_ts ?? ''}:${r.baseline_for ? 1 : 0}:${r.results.length}:${r.results[0]?.value ?? ''}`)
+    .join('|');
+}
+
 export function Home() {
-  const { load, reload } = useCatalog();
+  const { load, reload } = useCatalog({ poll: true });
   const list = useRunList();
-  const runsMap = useBench((s) => s.runs);
-  const runs = useMemo(() => Object.values(runsMap).sort((a, b) => b.created_ts - a.created_ts), [runsMap]);
   const specs = useMemo(() => (load.state === 'ready' ? load.data : []), [load]);
   const [location, navigate] = useLocation();
   const search = useSearch();
   const q = new URLSearchParams(search);
+  const configureId = q.get('configure');
+  const fromId = q.get('from');
   const [picked, setPicked] = useState<{ spec: BenchSpec; key: number } | null>(null);
 
+  // Narrow subscription: only watch the single `?from=` run if present in the URL.
+  const from = useBench((s) => (fromId ? s.runs[fromId] : undefined));
+
   // ?configure=<id>[&from=<run>] (Run again) opens the dialog as long as it is in the URL; closing drops it.
-  const wantedSpec = specs.find((s) => s.id === q.get('configure'));
-  const from: BenchRun | undefined = runsMap[q.get('from') ?? ''];
-  const dialog = picked ?? (wantedSpec ? { spec: wantedSpec, from, key: `${wantedSpec.id}|${from?.id ?? ''}` } : null);
+  // If `from` is requested and the run list is still loading, wait until it settles so ConfigureDialog mounts once
+  // with the initial values rather than remounting mid-edit.
+  const wantedSpec = configureId ? specs.find((s) => s.id === configureId) : undefined;
+  const waitingForFrom = !!fromId && !from && list.state === 'loading';
+  const dialog =
+    picked ??
+    (wantedSpec && !waitingForFrom
+      ? { spec: wantedSpec, from, key: `url:${wantedSpec.id}|${fromId ?? ''}` }
+      : null);
+
   const closeDialog = () => {
     setPicked(null);
     if (wantedSpec) navigate(location, { replace: true });
   };
 
-  const latest = useMemo(() => {
-    const out: Record<string, BenchRun | undefined> = {};
-    for (const r of runs) out[r.bench_id] ??= r;
-    return out;
-  }, [runs]);
-  const active = runs.filter((r) => isActive(r.status));
+  const open = useCallback((spec: BenchSpec) => {
+    setPicked({ spec, key: Date.now() });
+  }, []);
 
-  const open = (spec: BenchSpec) => { setPicked({ spec, key: Date.now() }); };
   const run = (spec: BenchSpec, nodes: string[], params: ParamValues, gpuIndex: GpuIndex) => {
     const pendingId = startRun(spec, nodes, params, gpuIndex, (pid, created) => {
       // Still looking at the placeholder: move to the real run without a history entry.
@@ -52,6 +68,11 @@ export function Home() {
     });
     navigate(runPath(pendingId));
   };
+
+  const onFirstBaseline = useCallback(() => {
+    const spec = specs.find((s) => s.id === 'gpu-matmul') ?? specs[0];
+    if (spec) open(spec);
+  }, [specs, open]);
 
   return (
     <div className="view bench-home">
@@ -63,7 +84,7 @@ export function Home() {
         </p>
       </header>
 
-      {active.length ? <ActiveRuns runs={active} specs={specs} /> : null}
+      <ActiveRunsSection specs={specs} />
 
       {load.state === 'loading' ? (
         <CatalogSkeleton />
@@ -72,18 +93,10 @@ export function Home() {
           <ProblemState message={load.problem.message} cause={load.problem.cause} fix={load.problem.fix} onRetry={reload} as="h2" />
         </Panel>
       ) : (
-        <Catalog specs={load.data} latest={latest} onConfigure={open} />
+        <CatalogSection specs={load.data} onConfigure={open} />
       )}
 
-      <History
-        runs={runs}
-        specs={specs}
-        load={list}
-        onFirstBaseline={() => {
-          const spec = specs.find((s) => s.id === 'gpu-matmul') ?? specs[0];
-          if (spec) open(spec);
-        }}
-      />
+      <HistorySection specs={specs} load={list} onFirstBaseline={onFirstBaseline} />
 
       {dialog ? (
         <ConfigureDialog
@@ -104,8 +117,54 @@ export function Home() {
   );
 }
 
+/** Isolated active-runs subscription so live progress ticks never re-render Catalog or History. */
+function ActiveRunsSection({ specs }: { specs: readonly BenchSpec[] }) {
+  const active = useBench(
+    useShallow((s) =>
+      Object.values(s.runs)
+        .filter((r) => isActive(r.status))
+        .sort((a, b) => b.created_ts - a.created_ts),
+    ),
+  );
+  if (!active.length) return null;
+  return <ActiveRuns runs={active} specs={specs} />;
+}
+
+function visibleHistoryRuns(sig: string): BenchRun[] {
+  if (!sig) return [];
+  return Object.values(useBench.getState().runs)
+    .filter((r) => !r.id.startsWith(PENDING_PREFIX) || isActive(r.status))
+    .sort((a, b) => b.created_ts - a.created_ts);
+}
+
+/** Subscribes only to non-progress changes in latest runs so Catalog does 0 renders on live progress ticks. */
+function CatalogSection({ specs, onConfigure }: { specs: readonly BenchSpec[]; onConfigure: (spec: BenchSpec) => void }) {
+  const sig = useBench((s) => historySignature(s.runs));
+  const latest = useMemo(() => {
+    const out: Record<string, BenchRun | undefined> = {};
+    for (const r of visibleHistoryRuns(sig)) out[r.bench_id] ??= r;
+    return out;
+  }, [sig]);
+  return <Catalog specs={specs} latest={latest} onConfigure={onConfigure} />;
+}
+
+/** Subscribes only to history-visible run changes (excluding failed optimistic pending- placeholders). */
+function HistorySection({
+  specs,
+  load,
+  onFirstBaseline,
+}: {
+  specs: readonly BenchSpec[];
+  load: { state: 'loading' | 'ready' | 'error'; problem: Problem | null; reload: () => void };
+  onFirstBaseline: () => void;
+}) {
+  const sig = useBench((s) => historySignature(s.runs));
+  const runs = useMemo(() => visibleHistoryRuns(sig), [sig]);
+  return <History runs={runs} specs={specs} load={load} onFirstBaseline={onFirstBaseline} />;
+}
+
 function ActiveRuns({ runs, specs }: { runs: BenchRun[]; specs: readonly BenchSpec[] }) {
-  useNow(1000); // elapsed / ETA tick
+  useNow(1000, true); // elapsed / ETA tick (only mounted while active runs exist)
   return (
     <ul className="bench-active" aria-label="Runs in progress">
       {runs.map((r) => {

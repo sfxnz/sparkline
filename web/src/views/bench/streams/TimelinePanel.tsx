@@ -6,7 +6,7 @@ import { useMemo, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { IconButton } from '../../../design/components/Button';
 import { Panel } from '../../../design/components/Panel';
 import { SegmentedControl } from '../../../design/components/SegmentedControl';
-import { Table } from '../../../design/components/Table';
+import { Table, type Column } from '../../../design/components/Table';
 import { Tooltip } from '../../../design/components/Tooltip';
 import { valueWithUnit } from '../model';
 import { formatTokS, laneHeight, lanesOf, niceTicks, requestRate, requestText, slotLabel, type LevelTimeline, type TimelineRequest } from './model';
@@ -65,7 +65,9 @@ function Lanes({ t }: { t: LevelTimeline }) {
 
   const failed = t.requests.filter((r) => !r.ok).length;
   const summary = `Stream timeline, ${lanes} streams, ${t.requests.length} requests over ${seconds(Math.max(...t.requests.map((r) => r.end), 0))}${failed ? `, ${failed} failed` : ''}. Use the arrow keys to read each request.`;
-  const tipX = sel ? Math.min(Math.max(x((sel.sent + sel.end) / 2), 110), width - 110) : 0;
+  // Clamp tipX safely even on narrow containers (< 220px) so `left` is never negative.
+  const tipPad = Math.min(110, Math.floor(width / 2));
+  const tipX = sel ? Math.min(Math.max(x((sel.sent + sel.end) / 2), tipPad), Math.max(tipPad, width - tipPad)) : 0;
 
   return (
     <>
@@ -74,14 +76,19 @@ function Lanes({ t }: { t: LevelTimeline }) {
       <div
         ref={ref}
         className="strm-lanes"
+        style={{ minHeight: plotH + AXIS }}
         role="img"
         aria-label={summary}
         // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
         tabIndex={0}
-        onPointerMove={(e) => { setSel(at(e.clientX, e.clientY, e.currentTarget)); setByKey(false); }}
-        onPointerLeave={() => { setSel(null); }}
+        onPointerMove={(e) => {
+          const next = at(e.clientX, e.clientY, e.currentTarget);
+          if (next !== sel) setSel(next);
+          if (byKey) setByKey(false);
+        }}
+        onPointerLeave={() => { if (sel !== null) setSel(null); }}
         onFocus={() => { setSel((s) => s ?? bySlot.flat()[0] ?? null); setByKey(true); }}
-        onBlur={() => { setSel(null); }}
+        onBlur={() => { if (sel !== null) setSel(null); }}
         onKeyDown={(e) => { onKey(e); setByKey(true); }}
       >
         {width > 0 ? (
@@ -126,6 +133,17 @@ function Lanes({ t }: { t: LevelTimeline }) {
   );
 }
 
+const REQUEST_COLUMNS: readonly Column<TimelineRequest>[] = [
+  { id: 'req', header: 'Request', sortValue: (r) => r.req, render: (r) => <span className="num">{r.req}</span> },
+  { id: 'slot', header: 'Stream', sortValue: (r) => r.slot, render: (r) => <span className="strm-mono">{slotLabel(r.slot)}</span> },
+  { id: 'sent', header: 'Sent', align: 'end', sortValue: (r) => r.sent, render: (r) => <span className="num">{r.sent.toFixed(2)} s</span> },
+  { id: 'ttft', header: 'TTFT', align: 'end', sortValue: (r) => (r.first === null ? null : r.first - r.sent), render: (r) => <span className="num">{r.first === null ? '—' : valueWithUnit((r.first - r.sent) * 1000, 'ms')}</span> },
+  { id: 'dur', header: 'Duration', align: 'end', sortValue: (r) => r.end - r.sent, render: (r) => <span className="num">{valueWithUnit(r.end - r.sent, 's')}</span> },
+  { id: 'tokens', header: 'Tokens', align: 'end', sortValue: (r) => r.tokens, render: (r) => <span className="num">{r.tokens}</span> },
+  { id: 'rate', header: 'Decode tok/s', align: 'end', sortValue: requestRate, render: (r) => <span className="num">{formatTokS(requestRate(r))}</span> },
+  { id: 'ok', header: 'Result', sortValue: (r) => (r.ok ? 1 : 0), render: (r) => (r.ok ? 'Finished' : <span className="tone-crit strm-failed-cell">Failed</span>) },
+];
+
 function RequestsTable({ t }: { t: LevelTimeline }) {
   return (
     <div className="strm-tl__table">
@@ -135,16 +153,7 @@ function RequestsTable({ t }: { t: LevelTimeline }) {
         rowKey={(r) => `${r.slot}:${r.req}`}
         maxHeight={320}
         initialSort={{ id: 'req', dir: 'asc' }}
-        columns={[
-          { id: 'req', header: 'Request', sortValue: (r) => r.req, render: (r) => <span className="num">{r.req}</span> },
-          { id: 'slot', header: 'Stream', sortValue: (r) => r.slot, render: (r) => <span className="strm-mono">{slotLabel(r.slot)}</span> },
-          { id: 'sent', header: 'Sent', align: 'end', sortValue: (r) => r.sent, render: (r) => <span className="num">{r.sent.toFixed(2)} s</span> },
-          { id: 'ttft', header: 'TTFT', align: 'end', sortValue: (r) => (r.first === null ? null : r.first - r.sent), render: (r) => <span className="num">{r.first === null ? '—' : valueWithUnit((r.first - r.sent) * 1000, 'ms')}</span> },
-          { id: 'dur', header: 'Duration', align: 'end', sortValue: (r) => r.end - r.sent, render: (r) => <span className="num">{valueWithUnit(r.end - r.sent, 's')}</span> },
-          { id: 'tokens', header: 'Tokens', align: 'end', sortValue: (r) => r.tokens, render: (r) => <span className="num">{r.tokens}</span> },
-          { id: 'rate', header: 'Decode tok/s', align: 'end', sortValue: requestRate, render: (r) => <span className="num">{formatTokS(requestRate(r))}</span> },
-          { id: 'ok', header: 'Result', sortValue: (r) => (r.ok ? 1 : 0), render: (r) => (r.ok ? 'Finished' : <span className="tone-crit strm-failed-cell">Failed</span>) },
-        ]}
+        columns={REQUEST_COLUMNS}
       />
     </div>
   );

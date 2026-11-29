@@ -44,13 +44,26 @@ const SIZES = [
   { value: 'compact', label: 'Compact', ariaLabel: 'Compact: one line per stream' },
 ] as const;
 
+/** Idempotent WeakMap-backed text accumulator: folds each distinct snapshot once (StrictMode-safe, zero setState). */
+function createTextFolder() {
+  const cache = new WeakMap<LiveSnapshot, Texts>();
+  let latest: Texts | null = null;
+  return (snap: LiveSnapshot): Texts => {
+    const hit = cache.get(snap);
+    if (hit) return hit;
+    const next = accumulate(latest, snap);
+    cache.set(snap, next);
+    latest = next;
+    return next;
+  };
+}
+
 /** `requests`: the run's request count, which every later level of a sweep runs (at least one per stream). */
 export function LivePanel({ snap, requests, actions, modelled = null }: { snap: LiveSnapshot; requests: number; actions?: ReactNode; modelled?: Modelled | null }) {
   const [choice, setChoice] = useState<DensityChoice>('auto');
   const [open, setOpen] = useState<number | null>(null);
-  // The text each card has seen, folded in once per snapshot (derived state: no extra render pass per update).
-  const [seen, setSeen] = useState<{ snap: LiveSnapshot; texts: Texts }>(() => ({ snap, texts: accumulate(null, snap) }));
-  if (seen.snap !== snap) setSeen({ snap, texts: accumulate(seen.texts, snap) });
+  const [foldTexts] = useState(createTextFolder);
+  const texts = useMemo(() => foldTexts(snap), [foldTexts, snap]);
 
   const n = snap.streams.length;
   const density = densityFor(n, choice);
@@ -83,14 +96,14 @@ export function LivePanel({ snap, requests, actions, modelled = null }: { snap: 
         <StatRow snap={snap} />
         <Grid density={density} count={n} label={`Streams: ${countsText(stateCounts(snap.streams))}`}>
           {snap.streams.map((s) => (
-            <StreamCard key={s.slot} stream={s} text={seen.texts.get(s.slot)} state={cardState(s, true)} density={density} requests={snap.requests} showcase={snap.showcase} live onOpen={setOpen} />
+            <StreamCard key={s.slot} stream={s} text={texts.get(s.slot)} state={cardState(s, true)} density={density} requests={snap.requests} showcase={snap.showcase} live onOpen={setOpen} />
           ))}
         </Grid>
       </div>
       {opened ? (
         <StreamDialog
           stream={opened}
-          text={seen.texts.get(opened.slot)}
+          text={texts.get(opened.slot)}
           state={cardState(opened, true)}
           live
           requests={snap.requests}

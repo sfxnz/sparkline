@@ -3,17 +3,19 @@
 // throughput and busy time for storage; interconnect receive/transmit for the interconnect. While the run is active the
 // data comes from the LiveStore (refreshed at most once a second) and the x axis reaches to the expected finish;
 // afterwards from the GPU telemetry the console saved with the run, else from the history API.
-import { useEffect, useMemo, useState } from 'react';
-import { api } from '../../lib/api';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
+import { ProblemState } from '../../design/components/ProblemState';
+import { api, problemOf } from '../../lib/api';
 import { formatBitrate, formatFreq, formatPercent, formatTemp, formatWatts } from '../../lib/format';
 import { nicHeading, nicModel } from '../../lib/interconnect';
-import type { BenchRun, BenchSpec, NodeInfo } from '../../lib/types';
-import { serverNow, useCluster } from '../../store/cluster';
-import { liveStore } from '../../store/live';
 import { gpuKey } from '../../lib/metrics';
-import { formatBytesRate } from '../node/partsB/storage';
-import { alignByNode, isActive, parseRunSeries, runGpu, type NodeSeries, type SeriesKind } from './model';
-import { RunChart, type Marker } from './RunChart';
+import type { BenchRun, BenchSpec, NodeInfo, Problem } from '../../lib/types';
+import { serverNow, useCluster } from '../../store/cluster';
+import { useConnection } from '../../store/connection';
+import { liveStore } from '../../store/live';
+import { alignByNode, elapsed, formatBytesRate, isActive, parseRunSeries, projectedTotal, runGpu, type NodeSeries, type SeriesKind } from './model';
+import { RunChart, type ChartSeries, type Marker } from './RunChart';
 
 const LEAD_S = 30;
 
@@ -61,6 +63,10 @@ export function telemetryCharts(category: BenchSpec['category'] | undefined): re
 
 type Data = { ts: number[]; byKey: Record<string, (number | null)[][]> } | null;
 type Infos = (node: string) => NodeInfo | undefined;
+
+type HistoryState =
+  | { id: string; status: 'ready'; data: Data }
+  | { id: string; status: 'error'; problem: Problem };
 
 /** One value per tick for a chart from the per-key arrays of a node. */
 function aggregate(chart: TelemetryChart, keys: readonly string[], cols: Record<string, readonly (number | null)[]>, n: number): (number | null)[] {
@@ -122,7 +128,7 @@ export function runFrame(run: BenchRun, now: number, expected: number, saved: bo
   return [start - lead, end + lead];
 }
 
-/** Re-render at most once a second while any involved node streams samples. */
+/** Re-render at most once a second while any involved node streams samples. Pauses while hidden. */
 function useLiveTick(nodes: readonly string[], on: boolean): number {
   const [tick, setTick] = useState(0);
   const key = nodes.join('\u0000');
@@ -131,47 +137,78 @@ function useLiveTick(nodes: readonly string[], on: boolean): number {
     let last = 0;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const bump = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       const wait = 1000 - (performance.now() - last);
       if (wait <= 0) {
         last = performance.now();
         setTick((t) => t + 1);
-      } else timer ??= setTimeout(() => {
-        timer = null;
-        last = performance.now();
-        setTick((t) => t + 1);
-      }, wait);
+      } else {
+        timer ??= setTimeout(() => {
+          timer = null;
+          if (typeof document !== 'undefined' && document.hidden) return;
+          last = performance.now();
+          setTick((t) => t + 1);
+        }, wait);
+      }
     };
     const offs = key.split('\u0000').filter(Boolean).map((n) => liveStore.subscribeSample(n, bump));
     const clock = setInterval(bump, 1000); // the x axis keeps moving even when a node is quiet
+    const onVis = () => {
+      if (!document.hidden) bump();
+    };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis);
     return () => {
       offs.forEach((o) => { o(); });
       clearInterval(clock);
       if (timer) clearTimeout(timer);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis);
     };
   }, [key, on]);
   return tick;
 }
 
-export function RunTelemetry({ run, category, expected }: { run: BenchRun; category: BenchSpec['category'] | undefined; expected: number }) {
+const EMPTY_TS: readonly number[] = [];
+
+interface Props {
+  run: BenchRun;
+  category: BenchSpec['category'] | undefined;
+  /** Static duration estimate (used while active to compute projectedTotal on each live tick). */
+  estimate?: number | null;
+  /** Explicit expected duration (legacy / tests); when omitted, derived from `estimate` while active. */
+  expected?: number;
+}
+
+export function RunTelemetry({ run, category, estimate = null, expected }: Props) {
   const active = isActive(run.status);
   const start = run.started_ts ?? run.created_ts;
   const charts = telemetryCharts(category);
-  const nodeInfos = useCluster((s) => s.nodes);
+  // Narrow subscription: only re-render if one of this run's nodes changes its NodeInfo.
+  const infoList = useCluster(useShallow((s) => run.nodes.map((n) => s.nodes[n]?.info ?? undefined)));
   const hello = useCluster((s) => s.cluster !== null);
-  const nic = nicHeading(nicModel(run.nodes.flatMap((n) => nodeInfos[n]?.info?.net ?? [])));
-  const infos: Infos = (n) => nodeInfos[n]?.info ?? undefined;
+  const connStatus = useConnection((s) => s.status);
+  const infoByNode = useMemo(() => {
+    const map = new Map<string, NodeInfo | undefined>();
+    run.nodes.forEach((n, i) => { map.set(n, infoList[i]); });
+    return map;
+  }, [run.nodes, infoList]);
+  const infos: Infos = useCallback((n: string) => infoByNode.get(n), [infoByNode]);
+  const nic = useMemo(() => nicHeading(nicModel(infoList.flatMap((info) => info?.net ?? []))), [infoList]);
+
   const tick = useLiveTick(run.nodes, active);
   const saved = useMemo(() => (active ? null : fromSaved(run, charts)), [active, run, charts]);
   // A run that finished moments ago is still in the live buffer, which is complete at 1 s where history may lag.
-  const recent = !active && !saved ? fromLive(run, charts, infos, start - LEAD_S) : null;
+  const recent = useMemo(() => (!active && !saved ? fromLive(run, charts, infos, start - LEAD_S) : null), [active, saved, run, charts, infos, start]);
   const inLive = !!recent && recent.ts.length > 0 && (recent.ts[0] ?? Infinity) <= start;
-  const [history, setHistory] = useState<{ id: string; data: Data }>({ id: '', data: null });
+  const [history, setHistory] = useState<HistoryState>({ id: '', status: 'ready', data: null });
+  const [retryNonce, setRetryNonce] = useState(0);
 
   // Finished without saved telemetry for these charts: the console's history for the run's span.
   const needHistory = !active && !saved && !inLive;
-  const infoPending = !hello && run.nodes.some((n) => charts.some((c) => !c.keys(infos(n), runGpu(run, n) ?? 0).length));
+  // Wait for WS `hello` only while actively connecting; never hang in an infinite skeleton if offline/disconnected.
+  const infoPending = !hello && connStatus === 'connecting' && run.nodes.some((n) => charts.some((c) => !c.keys(infos(n), runGpu(run, n) ?? 0).length));
   const keys = run.nodes.map((n) => allKeys(charts, infos(n), runGpu(run, n) ?? 0).join(',')).join('|');
-  const span = `${run.id}|${start}|${run.finished_ts ?? ''}|${charts.map((c) => c.id).join(',')}|${keys}`;
+  const span = `${run.id}|${start}|${run.finished_ts ?? ''}|${charts.map((c) => c.id).join(',')}|${keys}|${retryNonce}`;
+
   useEffect(() => {
     if (!needHistory || infoPending) return;
     let cancelled = false;
@@ -180,33 +217,64 @@ export function RunTelemetry({ run, category, expected }: { run: BenchRun; categ
       run.nodes.map((node) => {
         const info = infos(node);
         const gpu = runGpu(run, node) ?? 0;
-        const keys = allKeys(charts, info, gpu);
-        return api.history(node, keys, start - LEAD_S, to, 600).then(
-          (r) => nodeSeries(node, charts, info, gpu, r.ts, r.series),
-          (): NodeSeries => ({ node, ts: [], values: {} }),
-        );
+        const nodeKeys = allKeys(charts, info, gpu);
+        if (!nodeKeys.length) return Promise.resolve<NodeSeries>({ node, ts: [], values: {} });
+        return api.history(node, nodeKeys, start - LEAD_S, to, 600).then((r) => nodeSeries(node, charts, info, gpu, r.ts, r.series));
       }),
-    ).then((per) => {
-      if (!cancelled) setHistory({ id: span, data: alignByNode(per, charts.map((c) => c.id), 1) });
-    }, () => undefined);
+    ).then(
+      (per) => {
+        if (!cancelled) setHistory({ id: span, status: 'ready', data: alignByNode(per, charts.map((c) => c.id), 1) });
+      },
+      (e: unknown) => {
+        if (!cancelled) setHistory({ id: span, status: 'error', problem: problemOf(e, 'load telemetry for this run') });
+      },
+    );
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [needHistory, infoPending, span]);
 
-  const now = serverNow();
-  const data: Data = active ? fromLive(run, charts, infos, start - LEAD_S) : (saved ?? (inLive ? recent : history.id === span ? history.data : null));
+  const liveData = useMemo(
+    () => (active && tick >= 0 ? fromLive(run, charts, infos, start - LEAD_S) : null),
+    [active, run, charts, infos, start, tick],
+  );
+
+  const historyError = !active && !saved && !inLive && history.id === span && history.status === 'error' ? history.problem : null;
+  const data: Data = active ? liveData : (saved ?? (inLive ? recent : history.id === span && history.status === 'ready' ? history.data : null));
   const loading = !active && !saved && !inLive && history.id !== span;
-  const xRange = runFrame(run, now, expected, !!saved);
-  const markers = runMarkers(run);
+
+  const xRange = useMemo((): [number, number] => {
+    const now = active && tick >= 0 ? serverNow() : (run.finished_ts ?? start);
+    const exp = expected ?? (estimate === null ? elapsed(run, now) : projectedTotal(run, now, estimate));
+    return runFrame(run, now, exp, !!saved);
+  }, [active, run, start, expected, estimate, saved, tick]);
+
+  const markers = useMemo(() => runMarkers(run), [run]);
+
+  const seriesByChart = useMemo<readonly ChartSeries[][]>(
+    () => charts.map((t) => run.nodes.map((n, i) => ({ label: n, values: data?.byKey[t.id]?.[i] ?? EMPTY_TS }))),
+    [charts, run.nodes, data],
+  );
+
+  if (historyError) {
+    return (
+      <ProblemState
+        compact
+        message={historyError.message}
+        cause={historyError.cause}
+        fix={historyError.fix}
+        onRetry={() => { setRetryNonce((n) => n + 1); }}
+      />
+    );
+  }
 
   return (
     <div className="bench-telemetry" data-tick={tick}>
-      {charts.map((t) => (
+      {charts.map((t, idx) => (
         <RunChart
           key={t.id}
           title={typeof t.title === 'string' ? t.title : t.title(nic)}
-          ts={data?.ts ?? []}
-          series={run.nodes.map((n, i) => ({ label: n, values: data?.byKey[t.id]?.[i] ?? [] }))}
+          ts={data?.ts ?? EMPTY_TS}
+          series={seriesByChart[idx] ?? []}
           format={t.format}
           xRange={xRange}
           markers={markers}
