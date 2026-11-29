@@ -81,10 +81,26 @@ def parse_perftest_lat(text: str) -> dict[str, float] | None:
 
 def parse_fio_json(text: str) -> list[dict[str, Any]]:
     """fio --output-format=json -> one dict per job: name, rw, MB/s, IOPS, p99 latency (us)."""
-    start = text.find("{")
-    if start < 0:
+    decoder = json.JSONDecoder()
+    data: dict[str, Any] | None = None
+    first_dict: dict[str, Any] | None = None
+    pos = 0
+    while (start := text.find("{", pos)) >= 0:
+        try:
+            obj, end = decoder.raw_decode(text, start)
+        except ValueError:
+            pos = start + 1
+            continue
+        if isinstance(obj, dict):
+            if first_dict is None:
+                first_dict = obj
+            if isinstance(obj.get("jobs"), list):
+                data = obj
+                break
+        pos = end
+    data = data if data is not None else first_dict
+    if data is None:
         raise ValueError("no JSON object in fio output")
-    data = json.loads(text[start:])
     out = []
     for job in data.get("jobs", []):
         for side in ("read", "write"):

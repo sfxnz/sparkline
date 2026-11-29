@@ -84,6 +84,7 @@ def main(argv: list[str] | None = None) -> int:
         log.warning("No token configured: API is unauthenticated (allowed only because bind is loopback)")
 
     collectors = Collectors(cfg, live())
+    app_running = False
     try:
         info = collectors.node_info(cfg)
         sampler = Sampler(
@@ -98,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
         bench = BenchRunner(
             cfg.node_id,
             lambda: info,
-            lambda: sampler.latest,
+            sampler.latest_getter(),
             sampler.publish,
             cfg.bench_image,
             cfg.bench_dir,
@@ -138,11 +139,13 @@ def main(argv: list[str] | None = None) -> int:
             cfg.data_dir,
         )
         collectors.start()
+        app_running = True
         uvicorn.run(
             app, host=host, port=cfg.port, log_level=a.log_level, access_log=False, ws_ping_interval=None
         )
     finally:
-        collectors.close()
+        if not app_running:
+            collectors.close()
     return 0
 
 

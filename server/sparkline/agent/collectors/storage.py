@@ -8,9 +8,9 @@ import time
 from ...common.metrics import mount_key
 from ...common.schema import DiskInfo, DiskSample, FsSample, Unsupported
 from ..sources import RootFs, Sources
-from . import Caps, counter_delta
+from . import SLOW_EVERY_S, Caps, PeriodicCache, counter_delta
 
-WHOLE_DISK = re.compile(r"^(nvme\d+n\d+|sd[a-z]+|vd[a-z]+)$")
+WHOLE_DISK = re.compile(r"^(nvme\d+n\d+|sd[a-z]+|vd[a-z]+|xvd[a-z]+|hd[a-z]+)$")
 # An eMMC's boot partitions are block devices of their own, but they are part of the mmcblkN disk.
 EMMC_BOOT = re.compile(r"^mmcblk\d+boot\d+$")
 REAL_FS = {"ext4", "xfs", "btrfs", "f2fs", "zfs"}
@@ -95,10 +95,14 @@ class StorageCollector:
         self._prev_t: float | None = None
         self._mounts: list[tuple[str, str]] = []
         self._mounts_t = 0.0
+        self._fs_cache: PeriodicCache[list[FsSample]] = PeriodicCache(SLOW_EVERY_S)
         self._refresh_mounts()
 
     def _refresh_mounts(self) -> None:
-        self._mounts = parse_mounts(self.fs.read("/proc/self/mounts"))
+        mounts = parse_mounts(self.fs.read("/proc/self/mounts"))
+        if mounts != self._mounts:
+            self._mounts = mounts
+            self._fs_cache.invalidate()
         self._mounts_t = time.monotonic()
 
     def info(self) -> list[DiskInfo]:
@@ -144,6 +148,10 @@ class StorageCollector:
                 )
             )
         self._prev = cur
+        fs = self._fs_cache.get(now, self._read_fs) or []
+        return {"disk": disks, "fs": fs}
+
+    def _read_fs(self) -> list[FsSample]:
         fs = []
         for dev, mnt in self._mounts:
             try:
@@ -161,4 +169,4 @@ class StorageCollector:
                     free=st.f_bavail * st.f_frsize,
                 )
             )
-        return {"disk": disks, "fs": fs}
+        return fs

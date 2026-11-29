@@ -7,7 +7,7 @@ A collector implements ``Collector``: ``collect()`` returns a dict whose keys ar
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Literal, Protocol, get_args
 
 from ...common.metrics import GPU_TOTALS
@@ -99,6 +99,51 @@ def slow_due(last: float, now: float) -> bool:
     """Whether a read done every SLOW_EVERY_S, last at ``last``, is due. A collector runs a different few
     ms into each tick, so at 1 Hz the tenth tick can land just under SLOW_EVERY_S after the last read."""
     return now - last >= SLOW_EVERY_S - 0.5
+
+
+class PeriodicCache[T]:
+    """Caches a slow-cadence reading and backs off on ``None`` so a failing device never retries at 1 Hz."""
+
+    def __init__(
+        self,
+        interval_s: float = SLOW_EVERY_S,
+        retry_on_none_s: float | None = None,
+        jitter_s: float = 0.5,
+        fast_retries_on_none: int = 0,
+    ) -> None:
+        self.interval_s = interval_s
+        self.retry_on_none_s = interval_s if retry_on_none_s is None else retry_on_none_s
+        self.jitter_s = jitter_s
+        self.fast_retries_on_none = fast_retries_on_none
+        self.last_t = float("-inf")
+        self.value: T | None = None
+        self.populated = False
+        self._none_streak = 0
+
+    def due(self, now: float) -> bool:
+        if not self.populated:
+            return True
+        if self.value is None and self._none_streak <= self.fast_retries_on_none:
+            return True
+        cadence = self.retry_on_none_s if self.value is None else self.interval_s
+        return now - self.last_t >= max(0.0, cadence - self.jitter_s)
+
+    def record(self, value: T | None, now: float) -> T | None:
+        self.value = value
+        self.last_t = now
+        self.populated = True
+        self._none_streak = self._none_streak + 1 if value is None else 0
+        return value
+
+    def get(self, now: float, fetch: Callable[[], T | None], *, force: bool = False) -> T | None:
+        if force or self.due(now):
+            return self.record(fetch(), now)
+        return self.value
+
+    def invalidate(self) -> None:
+        self.populated = False
+        self.last_t = float("-inf")
+        self._none_streak = 0
 
 
 def counter_delta(prev: float | None, cur: float) -> float:

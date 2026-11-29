@@ -419,12 +419,52 @@ def _route_addresses(text: str) -> str:
     return "\n".join(" ".join(row[i] for i in ROUTE_ADDRESS_COLUMNS if i < len(row)) for row in rows)
 
 
+_EMPTY_SPELLINGS = Spellings([])
+
+# Pre-index placeholder-shaped tokens in lowered_surfaces in one pass so Placeholders._take is O(1) per
+# candidate instead of scanning the entire recording linearly on every attempt.
+_PLACEHOLDER_PREFIX_RE = re.compile(
+    r"(?:host|user|person|serial|container|domain)\d+|<(?:org|model)\d+>"
+    r"|(?:198\.51\.100|203\.0\.113|192\.0\.2)\.\d+"
+    r"|(?:c63364|cb0071|c00002)[0-9a-f]{2}|[0-9a-f]{2}(?:6433c6|7100cb|0200c0)"
+    r"|02[:\-]?00[:\-]?00[0-9a-f:\-]{6,12}"
+    r"|0200:0000:0000:[0-9a-f]{4}|020000000000[0-9a-f]{4}|[0-9a-f]{4}000000000002"
+    r"|fe80::200:0:0:[0-9a-f]+|2001:db8::[0-9a-f]+"
+    r"|(?:gpu-)?00000000-0000-0000-0000-0000[0-9a-f]{8}"
+    r"|0{24}[0-9a-f]{8}|[0-9a-f]{12}0{52}"
+    r"|br-[0-9a-f]{12}|veth[0-9a-f]{7}|0000-[0-9a-f]{4}"
+)
+_VAR_TAIL_RE = re.compile(
+    r"^((?:host|user|person|serial|container|domain"
+    r"|fe80::200:0:0:|2001:db8::|(?:198\.51\.100|203\.0\.113|192\.0\.2)\.))([0-9a-f]+)$"
+)
+
+
+def _index_placeholders(lowered_surfaces: str) -> set[str]:
+    hits: set[str] = set()
+    for m in _PLACEHOLDER_PREFIX_RE.finditer(lowered_surfaces):
+        tok = m[0]
+        hits.add(tok)
+        if vm := _VAR_TAIL_RE.match(tok):
+            head, tail = vm[1], vm[2]
+            for k in range(1, len(tail)):
+                hits.add(head + tail[:k])
+    return hits
+
+
 class Placeholders:
     def __init__(self, lowered_surfaces: str) -> None:
         self._lowered_surfaces = lowered_surfaces
+        self._hits = _index_placeholders(lowered_surfaces)
         self._table: dict[str, dict[str, str]] = {}
         self._next: dict[str, int] = {}
         self.counts: Counter[str] = Counter()
+
+    def _in_surfaces(self, s: str) -> bool:
+        low = s.lower()
+        if _PLACEHOLDER_PREFIX_RE.fullmatch(low):
+            return low in self._hits
+        return low in self._lowered_surfaces
 
     def _take(
         self,
@@ -445,7 +485,7 @@ class Placeholders:
             if candidate is None:
                 raise CaptureRefused([Leak("this machine", f"more {category} values than placeholders")])
             spelled = forms(candidate)
-            if not any(_flagged(s) or s.lower() in self._lowered_surfaces for s in spelled):
+            if not any(_flagged(s) or self._in_surfaces(s) for s in spelled):
                 break
         self._next[counter] = n
         table[key] = candidate
@@ -1174,7 +1214,12 @@ def redact(rec: Recording, facts: Facts) -> Redacted:
             return File(rewrite(text, _fixed_text(path, text)).encode())
         return node
 
-    read_at = {rewrite(path, _spans_of_parts(path, fixed_in_tree(path))): path for path in rec.tree}
+    read_at: dict[str, str] = {}
+    for path in sorted(rec.tree):
+        redacted_path = rewrite(path, _spans_of_parts(path, fixed_in_tree(path)))
+        if redacted_path in read_at and read_at[redacted_path] != path:
+            raise CaptureRefused([Leak("a path in root/", "two paths collapsed to the same placeholder")])
+        read_at[redacted_path] = path
     tree = {path: rewrite_node(raw, rec.tree[raw]) for path, raw in read_at.items()}
     nvml = rewrite_doc(rec.nvml, _fixed_in_nvml)
     host = rewrite_doc(rec.host, _fixed_in_host)
@@ -1203,9 +1248,9 @@ def _numbers(doc: Any) -> Iterable[str]:
 
 
 def _gated(doc: Any) -> set[str]:
-    found = _categories(dumps(doc), False, Spellings([]))
+    found = _categories(dumps(doc), False, _EMPTY_SPELLINGS)
     for _, text in _strings_at(doc):
-        found |= _categories(text, False, Spellings([]))
+        found |= _categories(text, False, _EMPTY_SPELLINGS)
     return found
 
 

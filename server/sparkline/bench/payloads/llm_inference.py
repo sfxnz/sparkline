@@ -18,24 +18,68 @@ import contextlib
 import http.client
 import json
 import math
-import socket
 import statistics
 import threading
 import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, cast
-from urllib.parse import urlsplit
+from typing import TYPE_CHECKING, Any
 
 from benchlib import detail, fail, live, log, on_sigterm, progress, result
+
+if TYPE_CHECKING:
+    from sparkline.bench.payloads.llm_common import (
+        GENERIC_OWNERS,
+        LOCK,
+        OPEN,
+        STOP,
+        connect,
+        endpoint_model,
+        get_json,
+        http_error,
+        read_bounded_line,
+        register_socket,
+        shutdown_open_sockets,
+        unregister_socket,
+    )
+else:
+    try:
+        from llm_common import (
+            GENERIC_OWNERS,
+            LOCK,
+            OPEN,
+            STOP,
+            connect,
+            endpoint_model,
+            get_json,
+            http_error,
+            read_bounded_line,
+            register_socket,
+            shutdown_open_sockets,
+            unregister_socket,
+        )
+    except ImportError:
+        from sparkline.bench.payloads.llm_common import (
+            GENERIC_OWNERS,
+            LOCK,
+            OPEN,
+            STOP,
+            connect,
+            endpoint_model,
+            get_json,
+            http_error,
+            read_bounded_line,
+            register_socket,
+            shutdown_open_sockets,
+            unregister_socket,
+        )
 
 TEXT = (
     "the river carries light across the valley while engineers measure every quiet signal from the cluster "
     "and write careful notes about memory clocks heat and power before the evening shift begins"
 )
 WORDS = TEXT.split()
-GENERIC_OWNERS = {"", "system", "openai", "organization-owner", "user", "owner"}
 LIVE_EVERY_S = 0.25  # live snapshot interval (the agent publishes at most 2/s)
 SLOT_RATE_S = 1.5  # a stream's tok/s: tokens over its last 1.5 s ...
 RATE_MIN_S = 0.5  # ... once that spans 0.5 s (two tokens a few ms apart would make a bogus peak)
@@ -43,45 +87,26 @@ AGG_RATE_S = 2.0  # aggregate output tok/s window
 HIST_MAX = 240  # tok_s_hist points, one per 0.5 s
 TEXT_TAIL, THINK_TAIL = 280, 160  # characters of answer and reasoning text per stream in a snapshot
 TIMELINE_ROWS = 256  # request records per level in the detail
-LOCK = threading.Lock()  # slots and level counters; a worker holds it for a few assignments per chunk
-STOP = threading.Event()  # set on SIGTERM: workers take no more requests and record nothing
-OPEN: set[socket.socket] = set()  # sockets of requests in flight, shut down on SIGTERM so reads return
-
-
-def http_error(status: int, body: bytes) -> str:
-    """An endpoint's error, without echoing what it sent back: only an OpenAI-style error message is shown.
-    Anything else (an HTML page, another service's data) stays out of the run record and the browser."""
-    try:
-        obj = json.loads(body)
-    except ValueError:
-        obj = None
-    msg = None
-    if isinstance(obj, dict):
-        err = obj.get("error")
-        if isinstance(err, dict) and isinstance(err.get("message"), str):
-            msg = err["message"]
-        elif obj.get("object") == "error" and isinstance(obj.get("message"), str):  # vLLM
-            msg = obj["message"]
-    return f"HTTP {status}: {msg[:200]}" if msg else f"HTTP {status} (not an OpenAI error; body not shown)"
-
-
-def connect(base: str, timeout: float) -> tuple[http.client.HTTPConnection, str]:
-    u = urlsplit(base)
-    cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
-    return cls(cast(str, u.hostname), u.port, timeout=timeout), u.path.rstrip("/")
-
-
-def get_json(base: str, path: str) -> tuple[dict, dict]:
-    conn, prefix = connect(base, 10)
-    try:
-        conn.request("GET", prefix + path, headers={"Accept": "application/json"})
-        r = conn.getresponse()
-        body = r.read()
-        if r.status != 200:
-            raise OSError(f"GET {path} returned {http_error(r.status, body)}")
-        return json.loads(body), {k.lower(): v for k, v in r.getheaders()}
-    finally:
-        conn.close()
+__all__ = [
+    "GENERIC_OWNERS",
+    "HIST_MAX",
+    "LIVE_EVERY_S",
+    "LOCK",
+    "OPEN",
+    "RATE_MIN_S",
+    "STOP",
+    "Slot",
+    "connect",
+    "get_json",
+    "http_error",
+    "levels",
+    "ms",
+    "one_request",
+    "pct",
+    "rnd",
+    "streams",
+    "tokens_of",
+]
 
 
 def make_prompt(n_tokens: int, i: int) -> str:
@@ -141,15 +166,16 @@ def one_request(
     try:
         conn.connect()
         sock = conn.sock
-        with LOCK:
-            OPEN.add(sock)
+        if not register_socket(sock):
+            out["error"] = "cancelled"
+            return out
         conn.request("POST", prefix + path, json.dumps(body), {"Content-Type": "application/json"})
         r = conn.getresponse()
         if r.status != 200:
             out["error"] = http_error(r.status, r.read(4096))
             return out
         while True:
-            line = r.readline()
+            line = read_bounded_line(r)
             if not line:
                 break
             line = line.strip()
@@ -159,11 +185,16 @@ def one_request(
             if data == b"[DONE]":
                 break
             msg = json.loads(data)
-            if msg.get("usage"):
+            if not isinstance(msg, dict):
+                continue
+            if isinstance(msg.get("usage"), dict):
                 out["usage"] = msg["usage"]
             answer = thought = ""
             for ch in msg.get("choices") or []:
-                d = ch.get("delta") or {}
+                if not isinstance(ch, dict):
+                    continue
+                raw_delta = ch.get("delta")
+                d: dict[str, Any] = raw_delta if isinstance(raw_delta, dict) else {}
                 text = ch.get("text") or d.get("content") or d.get("reasoning_content") or d.get("reasoning")
                 if text:
                     now = time.perf_counter()
@@ -186,9 +217,7 @@ def one_request(
     except (OSError, ValueError, http.client.HTTPException) as e:
         out["error"] = f"{type(e).__name__}: {e}"
     finally:
-        if sock is not None:
-            with LOCK:
-                OPEN.discard(sock)
+        unregister_socket(sock)
         conn.close()
     return out
 
@@ -250,24 +279,28 @@ class Slot:
         self.text = self.think = ""
         self.error = None
 
+    def _apply_chunk(self, out: dict, answer: str, thought: str, used: Any) -> None:
+        """Apply one streamed message while LOCK is already held."""
+        n = used if isinstance(used, int) and not isinstance(used, bool) else out["chunks"]
+        if n > self.tokens:
+            self.level.total += n - self.tokens
+            self.tokens = n
+        if self.first is None and out["first"] is not None:
+            self.first, self.ttft, self.state = out["first"], out["ttft"], "decode"
+            self.n_first = self.tokens
+            self.level.ttfts.append(out["ttft"])
+        if answer:
+            self.text = (self.text + answer)[-TEXT_TAIL:]
+            self.chars += len(answer)
+        if thought:
+            self.think = (self.think + thought)[-THINK_TAIL:]
+            self.think_chars += len(thought)
+
     def chunk(self, out: dict, answer: str, thought: str, used: Any) -> None:
         """One streamed message: the token count (vLLM's per-chunk usage when it sends one, else text chunks),
         the switch to decoding at the first token of either kind (TTFT), and the text tails."""
         with LOCK:
-            n = used if isinstance(used, int) else out["chunks"]
-            if n > self.tokens:
-                self.level.total += n - self.tokens
-                self.tokens = n
-            if self.first is None and out["first"] is not None:
-                self.first, self.ttft, self.state = out["first"], out["ttft"], "decode"
-                self.n_first = self.tokens
-                self.level.ttfts.append(out["ttft"])
-            if answer:
-                self.text = (self.text + answer)[-TEXT_TAIL:]
-                self.chars += len(answer)
-            if thought:
-                self.think = (self.think + thought)[-THINK_TAIL:]
-                self.think_chars += len(thought)
+            self._apply_chunk(out, answer, thought, used)
 
     def finish(self, r: dict) -> None:
         """The request ended (under LOCK): done with its final token count and decode rate, or error."""
@@ -344,16 +377,12 @@ class Level:
                 self.report(now)
                 due = now + LIVE_EVERY_S
         except BaseException:
-            STOP.set()
-            with LOCK:
-                socks = list(OPEN)
-            for sock in socks:
-                with contextlib.suppress(OSError):
-                    sock.shutdown(socket.SHUT_RDWR)
+            shutdown_open_sockets()
             with contextlib.suppress(Exception):
                 live(self.snapshot(time.perf_counter(), regular=False))
             raise
-        return max(r["end"] for r in self.records) - self.t0
+        ends = [r["end"] for r in self.records if "end" in r]
+        return (max(ends) - self.t0) if ends else (time.perf_counter() - self.t0)
 
     def work(self, slot: Slot) -> None:
         a, i = self.a, slot.index
@@ -366,13 +395,14 @@ class Level:
                     r = one_request(
                         a.base_url, a.api, self.model, self.prompts[i], a.max_tokens, self.live_usage, slot
                     )
+                    _, c_tok, decode = tokens_of(r, a.prompt_tokens)
                 except Exception as e:  # a stream this code can't read fails its request, not the level
                     r = {"ttft": None, "first": None, "last": None, "eos": None, "chunks": 0, "usage": None}
                     r["error"] = f"{type(e).__name__}: {e}"
+                    c_tok, decode = 0, None
                 end = time.perf_counter()
                 if STOP.is_set():
                     return
-                _, c_tok, decode = tokens_of(r, a.prompt_tokens)
                 ok = r["error"] is None and r["ttft"] is not None
                 r.update(slot=slot.index, req=i + 1, sent=sent, end=end, ok=ok, tokens=c_tok, decode=decode)
                 with LOCK:
@@ -578,22 +608,7 @@ def main() -> None:
     a = ap.parse_args()
     on_sigterm()
     progress(0.0, "Querying /v1/models")
-    try:
-        models, headers = get_json(a.base_url, "/v1/models")
-    except (OSError, ValueError, http.client.HTTPException) as e:
-        fail(
-            "LLM endpoint unreachable",
-            f"{a.base_url}/v1/models: {e}",
-            "Check that the server is running and serves the OpenAI API at that address",
-        )
-    entries = models.get("data") or []
-    model = a.model or (entries[0]["id"] if entries else "")
-    if not model:
-        fail("No model to test", "/v1/models listed no models and none was given", "Set the model parameter")
-    owner = next((m.get("owned_by", "") for m in entries if m.get("id") == model), "")
-    engine = owner if owner.lower() not in GENERIC_OWNERS else headers.get("server", "")
-    engine = engine.split("/")[0] or "unknown engine"
-    log(f"model {model}, engine {engine} (owned_by={owner!r}, server={headers.get('server')!r})")
+    model, engine = endpoint_model(a.base_url, a.model)
     summaries: list[dict] = []
     timelines: dict[str, dict] = {}
     measured: list[tuple[int, int, Stats, float]] = []
