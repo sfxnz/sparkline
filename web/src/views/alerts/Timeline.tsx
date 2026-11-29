@@ -5,19 +5,19 @@ import { paths } from '../../app/routes';
 import { Button } from '../../design/components/Button';
 import { EmptyState } from '../../design/components/EmptyState';
 import { Panel } from '../../design/components/Panel';
+import { ProblemBanner } from '../../design/components/ProblemBanner';
+import { ClockTime, RelTime } from '../../design/components/RelTime';
 import { SegmentedControl, type Segment } from '../../design/components/SegmentedControl';
+import { Select } from '../../design/components/Select';
 import { prefersReducedMotion } from '../../design/motion';
+import { useNow } from '../../design/useNow';
 import { formatClock, formatDuration } from '../../lib/format';
 import type { Event } from '../../lib/types';
 import { useCluster } from '../../store/cluster';
 import { useEvents } from '../../store/events';
 import { RowsSkeleton } from '../placeholders';
 import { filterEvents, groupByDay, isFiltered, KIND_LABEL, linkRecoveries, NO_FILTERS, type Filters, type KindFilter, type Links, type SeverityFilter } from './model';
-import { ProblemBanner } from './parts/Banner';
-import { ClockTime, RelTime } from './parts/RelTime';
-import { Select } from './parts/Select';
 import { SeverityIcon, lookOf } from './parts/SeverityBadge';
-import { useTick } from './parts/tick';
 import type { LoadState } from './useEventHistory';
 
 const PAGE = 25;
@@ -42,11 +42,11 @@ export function Timeline({ load, onRetry }: Props) {
   const [filters, setFilters] = useState<Filters>(NO_FILTERS);
   const [limit, setLimit] = useState(PAGE);
   const [target, setTarget] = useState<number | null>(null);
-  const now = useTick(60_000) / 1000; // day labels ("Today") roll over at midnight
+  const now = useNow(60_000) / 1000; // day labels ("Today") roll over at midnight
 
   const links = useMemo(() => linkRecoveries(events), [events]);
   const matching = useMemo(() => filterEvents(events, filters), [events, filters]);
-  const shown = matching.slice(0, limit);
+  const shown = useMemo(() => matching.slice(0, limit), [matching, limit]);
   const groups = useMemo(() => groupByDay(shown, now), [shown, now]);
   const nodes = useMemo(() => {
     const ids = new Set(order);
@@ -87,7 +87,10 @@ export function Timeline({ load, onRetry }: Props) {
       delete el.dataset.highlight;
       setTarget(null);
     }, 1800);
-    return () => { clearTimeout(t); };
+    return () => {
+      clearTimeout(t);
+      delete el.dataset.highlight;
+    };
   }, [target, groups]);
 
   const loading = load.status === 'loading' && events.length === 0;
@@ -212,4 +215,3 @@ function TimelineRow({ e, links, onJump }: { e: Event; links: Links; onJump: (id
     </li>
   );
 }
-

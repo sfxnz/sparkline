@@ -1,5 +1,5 @@
 import { Lightbulb } from 'lucide-react';
-import { useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { ConfirmDialog } from '../design/components/Dialog';
 import { EmptyState } from '../design/components/EmptyState';
 import { Panel } from '../design/components/Panel';
@@ -7,20 +7,26 @@ import { ProblemState } from '../design/components/ProblemState';
 import type { NodeRecState, Recommendation } from '../lib/types';
 import { useCluster } from '../store/cluster';
 import { RowsSkeleton } from './placeholders';
-import { byHandNote, confirmCopy, leadWithRecommended, nodeOrder, nodeRows, standing, type Verb } from './recommend/model';
-import { RecCard } from './recommend/RecCard';
-import { rowKey, useRecommendations } from './recommend/useRecommendations';
+import { actionFor, byHandNote, confirmCopy, leadWithRecommended, nodeOrder, nodeRows, standing, type Verb } from './recommend/model';
+import { RecCard, type AskHandler } from './recommend/RecCard';
+import { useRecommendations } from './recommend/useRecommendations';
 import './recommend/recommend.css';
 import './views.css';
 
-interface Ask {
+interface AskTarget {
+  recId: string;
+  node: string;
+  verb: Verb;
+}
+
+interface LiveAsk {
   rec: Recommendation;
   node: string;
   item: NodeRecState;
   verb: Verb;
 }
 
-function Confirm({ ask, onCancel, onConfirm }: { ask: Ask; onCancel: () => void; onConfirm: () => void }) {
+function Confirm({ ask, onCancel, onConfirm }: { ask: LiveAsk; onCancel: () => void; onConfirm: () => void }) {
   const { commands, ...copy } = confirmCopy(ask.rec, ask.node, ask.verb);
   return (
     <ConfirmDialog
@@ -48,9 +54,39 @@ function Confirm({ ask, onCancel, onConfirm }: { ask: Ask; onCancel: () => void;
 /** Recommendations: the settings DGX Spark owners recommend, what each node says about each one, and Apply or Undo
  *  where one click can do it. What is still recommended comes first. */
 export default function Recommendations() {
-  const { load, reload, rows: statuses, change } = useRecommendations();
+  const { load, reload, rows: statuses, change, dismissRowError } = useRecommendations();
   const order = useCluster((s) => s.order);
-  const [ask, setAsk] = useState<Ask | null>(null);
+  const [ask, setAsk] = useState<AskTarget | null>(null);
+
+  const view = load.state === 'ready' ? load.data : null;
+  const nodes = useMemo(() => (view ? nodeOrder(view, order) : []), [view, order]);
+  const cards = useMemo(
+    () =>
+      view
+        ? leadWithRecommended(
+            view.catalog.map((rec) => {
+              const rows = nodeRows(view, nodes, rec);
+              return { rec, rows, standing: standing(rows) };
+            }),
+          )
+        : [],
+    [view, nodes],
+  );
+  const waiting = useMemo(() => cards.filter((c) => c.standing === 'recommended').length, [cards]);
+
+  const onAsk: AskHandler = useCallback((recId, node, verb) => {
+    setAsk({ recId, node, verb });
+  }, []);
+
+  // Resolve Confirm against live card/row data so a 15s poll never leaves Confirm holding a stale item snapshot.
+  const liveAsk = useMemo<LiveAsk | null>(() => {
+    if (!ask) return null;
+    const card = cards.find((c) => c.rec.id === ask.recId);
+    if (!card) return null;
+    const row = card.rows.find((r) => r.node === ask.node);
+    if (!row?.item || actionFor(card.rec, row) !== ask.verb) return null;
+    return { rec: card.rec, node: ask.node, item: row.item, verb: ask.verb };
+  }, [ask, cards]);
 
   if (load.state === 'loading') {
     return (
@@ -70,16 +106,6 @@ export default function Recommendations() {
       </div>
     );
   }
-
-  const view = load.data;
-  const nodes = nodeOrder(view, order);
-  const cards = leadWithRecommended(
-    view.catalog.map((rec) => {
-      const rows = nodeRows(view, nodes, rec);
-      return { rec, rows, standing: standing(rows) };
-    }),
-  );
-  const waiting = cards.filter((c) => c.standing === 'recommended').length;
 
   if (cards.length === 0) {
     return (
@@ -107,11 +133,21 @@ export default function Recommendations() {
           rec={rec}
           rows={rows}
           standing={s}
-          statusOf={(node) => statuses[rowKey(node, rec.id)] ?? null}
-          onAsk={(node, item, verb) => { setAsk({ rec, node, item, verb }); }}
+          statuses={statuses}
+          onAsk={onAsk}
+          onDismissError={dismissRowError}
         />
       ))}
-      {ask ? <Confirm ask={ask} onCancel={() => { setAsk(null); }} onConfirm={() => { setAsk(null); void change(ask.rec, ask.node, ask.item, ask.verb); }} /> : null}
+      {liveAsk ? (
+        <Confirm
+          ask={liveAsk}
+          onCancel={() => { setAsk(null); }}
+          onConfirm={() => {
+            setAsk(null);
+            void change(liveAsk.rec, liveAsk.node, liveAsk.item, liveAsk.verb);
+          }}
+        />
+      ) : null}
     </div>
   );
 }

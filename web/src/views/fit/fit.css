@@ -3,8 +3,8 @@
 .fit-field { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-1); min-width: 0; justify-items: start; }
 .fit-field__label { font-size: var(--fs-callout); line-height: var(--lh-callout); font-weight: 560; color: var(--text-1); }
 .fit-field__hint { font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--text-2); text-wrap: pretty; }
-.fit-field .ops-field { max-width: 100%; }
-.fit-field .ops-field .input { text-align: left; }
+.fit-field .ds-field { max-width: 100%; }
+.fit-field .ds-field .input { text-align: left; }
 .fit-repo { display: flex; flex-wrap: wrap; gap: var(--space-2); width: 100%; max-width: 32rem; }
 .fit-repo .input { flex: 1 1 12rem; width: auto; min-width: 0; }
 .fit-weights { display: flex; gap: var(--space-2); align-items: flex-start; flex-wrap: wrap; }
@@ -25,9 +25,10 @@
   color: var(--text-2);
   text-wrap: pretty;
 }
+.fit-stale { margin-bottom: var(--space-4); }
 .fit-warning { margin-top: var(--space-4); }
 /* A refusal quotes what the lookup read, and a URL or a file path has no space to break at. */
-.fit-view .ops-banner p { overflow-wrap: anywhere; }
+.fit-view .ds-banner p { overflow-wrap: anywhere; }
 .fit-scope { color: var(--text-2); text-wrap: pretty; }
 
 /* At phone widths the verdict is the last column, and the three columns together were wider than the screen,

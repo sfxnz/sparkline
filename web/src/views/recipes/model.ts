@@ -70,6 +70,7 @@ export const stepLabel = (s: Pick<PlannedStep, 'kind'>) => STEP_LABEL[s.kind] ??
 const quote = (arg: string) => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", `'\\''`)}'`);
 /** The command as a shell would take it: arguments quoted where needed, one option per line. */
 export function commandText(argv: readonly string[]): string {
+  if (!argv.length) return '';
   return argv.map(quote).reduce((out, arg) => `${out}${arg.startsWith('-') ? ' \\\n  ' : ' '}${arg}`);
 }
 
