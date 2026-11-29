@@ -423,3 +423,30 @@ def test_ring_rows_hold_only_the_requested_keys(tmp_path):
     ring, now = s.ring.rows(), time.time() + 1
     assert [set(d) for _, d in _ring_rows(ring, 0, now, ["gpu0.util", "nope"])] == [{"gpu0.util"}] * 3
     assert {"gpu0.util", "mem.used", "cpu.util"} <= set(_ring_rows(ring, 0, now)[0][1])
+
+
+def test_stream_survives_binary_frame_and_token_failures_are_bounded(tmp_path, monkeypatch):
+    from sparkline.agent import app as app_mod
+
+    s = make(tmp_path, interval_ms=250)
+    app = create_app(s, info, TOKEN)
+    with TestClient(app) as c, c.websocket_connect("/api/v1/stream", headers=AUTH) as ws:
+        assert json.loads(ws.receive_text())["type"] == "hello"
+        # Binary frames must be ignored cleanly by drain() without raising KeyError.
+        ws.send_bytes(b"\x00\x01\x02")
+        msg = json.loads(ws.receive_text())
+        assert msg["type"] == "sample"
+
+    # update_request_file handles PermissionError cleanly instead of raising.
+    from pathlib import Path
+
+    target = tmp_path / "update-req"
+    real_stat = Path.stat
+
+    def deny_stat(self, *args, **kwargs):
+        if self == target:
+            raise PermissionError("denied")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", deny_stat)
+    assert app_mod.update_request_file(str(target)) is None

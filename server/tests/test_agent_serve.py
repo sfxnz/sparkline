@@ -980,3 +980,50 @@ def test_the_hf_token_reaches_the_containers_and_nothing_else(node: Node) -> Non
         assert run[run.index("HF_TOKEN") - 1] == "-e"
     said = json.dumps([node.docker()["calls"], node.stream, info.json(), planned.json()])
     assert SECRET not in said
+
+
+async def test_serve_runner_shutdown_is_bounded(tmp_path: Path) -> None:
+    """shutdown() must complete within its bounded timeout even if a serve task refuses to settle."""
+    runner = serve_mod.ServeRunner(
+        "n1",
+        node_info,
+        lambda _s: None,
+        None,
+        enabled=True,
+        owners=("o",),
+        data_dir=tmp_path,
+        hf_cache=tmp_path,
+        docker=str(FAKE_DOCKER),
+        shutdown_timeout_s=0.15,
+    )
+    started = asyncio.Event()
+    blocker = asyncio.Event()
+
+    async def stuck() -> None:
+        started.set()
+        while not blocker.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await blocker.wait()
+
+    task = asyncio.create_task(stuck())
+    await started.wait()
+    runner._serve = serve_mod._Serve(
+        state=serve_mod.NodeServeState(
+            serve_id="s-stuck",
+            owner="o",
+            repo="r",
+            sha="a" * 40,
+            node_id="n1",
+            rank=0,
+            port=8000,
+            status="stopping",
+            phase="Stopping",
+        ),
+        steps=[],
+        task=task,
+    )
+    t0 = time.monotonic()
+    await runner.shutdown()
+    assert time.monotonic() - t0 < 1.0
+    blocker.set()
+    await task
