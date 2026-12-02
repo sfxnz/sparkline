@@ -13,7 +13,7 @@ dependencies = [
   "websockets>=12",
   "psutil>=5.9",
   "nvidia-ml-py>=12.560",
-  "tool-eval-bench==2.8.0",  # the tool-eval benchmark; exact, as its scores only compare within one version
+  "tool-eval-bench==3.1.0",  # the tool-eval benchmark; exact, as its scores only compare within one version
 ]
 
 [project.optional-dependencies]
