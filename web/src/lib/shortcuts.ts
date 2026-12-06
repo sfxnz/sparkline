@@ -21,10 +21,11 @@ export function isTypingTarget(target: EventTarget | null): boolean {
   return !['button', 'checkbox', 'radio', 'range', 'submit', 'reset', 'color', 'file'].includes(type);
 }
 
-function chord(ev: KeyboardEvent, apple: boolean): string | null {
-  const mod = apple ? ev.metaKey : ev.ctrlKey;
-  if (mod && !ev.altKey) return `mod+${ev.key.toLowerCase()}`;
-  if (ev.ctrlKey || ev.metaKey || ev.altKey) return null;
+function chord(ev: KeyboardEvent): string | null {
+  if (ev.metaKey || ev.ctrlKey) {
+    return !ev.altKey && !ev.shiftKey ? `mod+${ev.key.toLowerCase()}` : null;
+  }
+  if (ev.altKey) return null;
   if (ev.key === 'Escape') return 'Escape';
   return ev.key.length === 1 ? ev.key.toLowerCase() : null;
 }
@@ -37,21 +38,46 @@ export function createShortcutHandler(
   bindings: readonly Binding[],
   {
     timeoutMs = 1200,
-    apple = isApple(),
     now = () => Date.now(),
     singleKeys = (): boolean => true,
-  }: { timeoutMs?: number; apple?: boolean; now?: () => number; singleKeys?: () => boolean } = {},
+    onArmedChange,
+  }: { timeoutMs?: number; apple?: boolean; now?: () => number; singleKeys?: () => boolean; onArmedChange?: (prefix: string | null) => void } = {},
 ): (ev: KeyboardEvent) => void {
   let buffer: string[] = [];
   let lastAt = 0;
+  let clearTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastArmed: string | null = null;
+
+  const setArmed = (next: string | null) => {
+    if (clearTimer !== null) {
+      clearTimeout(clearTimer);
+      clearTimer = null;
+    }
+    if (next !== null && onArmedChange) {
+      clearTimer = setTimeout(() => {
+        clearTimer = null;
+        buffer = [];
+        if (lastArmed !== null) {
+          lastArmed = null;
+          onArmedChange(null);
+        }
+      }, timeoutMs);
+    }
+    if (lastArmed !== next) {
+      lastArmed = next;
+      onArmedChange?.(next);
+    }
+  };
+
   const fire = (b: Binding, ev: KeyboardEvent) => {
     ev.preventDefault();
     buffer = [];
+    setArmed(null);
     b.run(ev);
   };
   return (ev) => {
     if (ev.defaultPrevented || ev.isComposing) return;
-    const key = chord(ev, apple);
+    const key = chord(ev);
     if (!key) return;
     if (!key.startsWith('mod+') && !singleKeys()) return;
     if (isTypingTarget(ev.target)) {
@@ -69,7 +95,13 @@ export function createShortcutHandler(
       seq = key;
     }
     const exact = bindings.find((b) => b.keys === seq);
-    if (exact) fire(exact, ev);
-    else if (!live(seq)) buffer = [];
+    if (exact) {
+      fire(exact, ev);
+    } else if (!live(seq)) {
+      buffer = [];
+      setArmed(null);
+    } else {
+      setArmed(seq);
+    }
   };
 }

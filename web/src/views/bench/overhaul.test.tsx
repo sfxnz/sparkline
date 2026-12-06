@@ -21,7 +21,8 @@ vi.mock('./RunChart', () => ({
 }));
 
 beforeEach(() => {
-  useBench.setState({ runs: {} });
+  window.history.replaceState(null, '', '/');
+  useBench.setState({ runs: {}, trialSnapshots: {} });
   useCluster.setState({ cluster: null, order: ['spark1', 'spark2'], nodes: {}, clockOffset: 0 });
   useConnection.setState({ status: 'live', everLive: true });
   liveStore.removeNode('spark1');
@@ -29,6 +30,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  window.history.replaceState(null, '', '/');
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -193,6 +195,36 @@ describe('History selection and safe dates', () => {
     fireEvent.change(screen.getByLabelText('Filter by benchmark'), { target: { value: 'rdma-bw-lat' } });
     expect(screen.getByRole('checkbox')).not.toBeDisabled();
   });
+
+  it('paginates long run histories and syncs bench/node/status filters with the URL', () => {
+    const runs = Array.from({ length: 25 }, (_, i) =>
+      run({
+        id: `run-${i + 1}`,
+        bench_id: i % 2 === 0 ? 'gpu-matmul' : 'rdma-bw-lat',
+        nodes: [i % 2 === 0 ? 'spark1' : 'spark2'],
+        status: 'succeeded',
+        created_ts: 1000 - i,
+        started_ts: 1000 - i,
+      }),
+    );
+
+    render(<History runs={runs} specs={[MATMUL, RDMA]} load={{ state: 'ready', problem: null, reload: () => undefined }} onFirstBaseline={() => undefined} />);
+    expect(screen.getByText('Showing 1–20 of 25 runs')).toBeInTheDocument();
+    expect(screen.getByText('Page 1 of 2')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    expect(screen.getByText('Showing 21–25 of 25 runs')).toBeInTheDocument();
+    expect(screen.getByText('Page 2 of 2')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Runs per page'), { target: { value: '10' } });
+    expect(screen.getByText('Showing 1–10 of 25 runs')).toBeInTheDocument();
+    expect(screen.getByText('Page 1 of 3')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Filter by node'), { target: { value: 'spark2' } });
+    expect(window.location.search).toContain('node=spark2');
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    expect(window.location.search).toBe('');
+  });
 });
 
 describe('tooleval Board shared tooltip and sameTile history fix', () => {
@@ -234,6 +266,19 @@ describe('tooleval Board shared tooltip and sameTile history fix', () => {
 
     rerender(<Board groups={g2} summaries={new Map()} onOpen={() => undefined} trials={3} label="Board" />);
     expect(screen.getByRole('button', { name: /TC-01/ })).toHaveAttribute('aria-label', expect.stringContaining('1 excluded'));
+  });
+
+  it('allows non-mouse touch tap inspection on pending tiles and dismisses on outside tap', () => {
+    const groups = boardGroups(mkTiles(3), { A: 'Core' });
+    render(<Board groups={groups} summaries={new Map()} onOpen={() => undefined} label="Board" />);
+    const pendingTile = screen.getByRole('button', { name: /TC-02/ });
+    expect(pendingTile).toHaveAttribute('aria-disabled', 'true');
+
+    fireEvent.click(pendingTile);
+    expect(screen.getByRole('tooltip')).toHaveTextContent('TC-02 · Scenario 2');
+
+    fireEvent.pointerDown(document.body, { pointerType: 'touch' });
+    expect(screen.queryByRole('tooltip')).toBeNull();
   });
 });
 

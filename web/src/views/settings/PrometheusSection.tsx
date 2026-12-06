@@ -31,11 +31,16 @@ function parseOrigin(origin: string): { origin: string; host: string; https: boo
 }
 
 /** Where Prometheus scrapes this console, and the job to paste. Nothing to switch on: /metrics is always served. */
-export function PrometheusSection({ origin = window.location.origin }: { origin?: string }) {
+export function PrometheusSection({ origin = window.location.origin, highlighted }: { origin?: string; highlighted?: boolean }) {
   useHashTarget('prometheus');
   const url = parseOrigin(origin);
   return (
-    <Panel id="prometheus" title="Prometheus" subtitle="Every node’s latest reading is already served for Prometheus. Nothing to turn on here.">
+    <Panel
+      id="prometheus"
+      className={highlighted ? 'set-panel--highlight' : undefined}
+      title="Prometheus"
+      subtitle="Every node’s latest reading is already served for Prometheus. Nothing to turn on here."
+    >
       <div className="set-rows">
         <SettingRow id="set-prom-url" title="Scrape address" description="The address of this console as your browser reaches it. Prometheus needs to reach the same one.">
           <div className="set-copy"><CommandLine text={`${url.origin}/metrics`} what="scrape address" prompt={false} /></div>
@@ -48,7 +53,7 @@ export function PrometheusSection({ origin = window.location.origin }: { origin?
           </p>
           <CommandLine text={scrapeConfig(url.host, url.https)} what="scrape job" />
           <p className="set-row__desc">
-            <a href={PROMETHEUS_DOCS} target="_blank" rel="noreferrer">
+            <a className="set-link" href={PROMETHEUS_DOCS} target="_blank" rel="noreferrer">
               Series, units and setup in the README{' '}
               <span className="visually-hidden">(opens in a new tab)</span>
             </a>

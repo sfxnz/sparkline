@@ -4,6 +4,7 @@
 //
 //   npm run build && node scripts/frames.mjs [--seconds 60] [--throttle 1,4] [--views overview,gpu,cpu,memory,wall,bench]
 //                                            [--port 9711] [--dist dist] [--json out.json] [--css 'extra rules (A/B)']
+//                                            [--max-long-tasks 0] [--max-long-ms 50] [--max-main-1x 15] [--max-main-4x 30]
 import { writeFileSync } from 'node:fs';
 import { chromium } from '@playwright/test';
 import { navigate, option, quantile, startBench, startDemo, waitLive } from './lib.mjs';
@@ -15,6 +16,10 @@ const port = Number(option('port', process.env.PERF_PORT ?? 9711));
 const dist = option('dist', process.env.PERF_DIST);
 const jsonOut = option('json', null);
 const css = option('css', null);
+const maxLongTasks = Number(option('max-long-tasks', 0));
+const maxLongMs = Number(option('max-long-ms', 50));
+const maxMain1x = Number(option('max-main-1x', 15));
+const maxMain4x = Number(option('max-main-4x', 30));
 
 /** Installed before any app code: frame deltas and long tasks, reset per measurement window. */
 function instrument() {
@@ -122,3 +127,20 @@ for (const r of results) {
   console.log(`| ${r.view} | ${r.throttle}x | ${r.fps} | ${r.appRafPerS} | ${r.p50} | ${r.p95} | ${r.p99} | ${r.dropped}% | ${r.over50}% | ${r.longTasks} (${r.longMax}) | ${r.mainPct} (${r.scriptPct}, ${r.layoutStylePct}) |`);
 }
 if (jsonOut) writeFileSync(jsonOut, JSON.stringify(results, null, 2));
+
+const failures = [];
+for (const r of results) {
+  const mainBudget = r.throttle <= 1 ? maxMain1x : maxMain4x;
+  if (r.longTasks > maxLongTasks || r.longMax > maxLongMs) {
+    failures.push(`${r.view} (${r.throttle}x): ${r.longTasks} long tasks (max ${r.longMax} ms > ${maxLongMs} ms / count > ${maxLongTasks})`);
+  }
+  if (!Number.isFinite(r.mainPct) || r.mainPct > mainBudget) {
+    failures.push(`${r.view} (${r.throttle}x): main thread ${r.mainPct}% exceeds ${mainBudget}% budget`);
+  }
+}
+if (failures.length) {
+  console.error('\nFAIL: frame budget exceeded:');
+  for (const f of failures) console.error(`  - ${f}`);
+  process.exit(1);
+}
+console.log(`\nPASS: all views within frame budgets (longTasks <= ${maxLongTasks}, longMax <= ${maxLongMs} ms, mainPct <= ${maxMain1x}% at 1x / ${maxMain4x}% at 4x)`);

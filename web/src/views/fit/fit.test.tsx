@@ -1,8 +1,12 @@
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { FitRequest, FitResponse, ModelFacts } from '../../lib/types';
+import type { FitRequest, FitResponse, ModelFacts, Sample } from '../../lib/types';
+import { useCluster } from '../../store/cluster';
+import { useConnection } from '../../store/connection';
+import { liveStore } from '../../store/live';
+import { useServes } from '../../store/serve';
 import Fit from '../Fit';
-import { EMPTY_DRAFT, fromLookup, maxContextOf, parseCount, parseSize, readFrom, toRequest, type Draft } from './model';
+import { EMPTY_DRAFT, fromLookup, headroomBar, maxContextOf, parseCount, parseSize, readFrom, toRequest, type Draft } from './model';
 
 const GIB = 1024 ** 3;
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -71,7 +75,19 @@ const sent = (spy: ReturnType<typeof fakeConsole>) => JSON.parse(spy.mock.calls.
 const row = (node: string) => within(screen.getByRole('row', { name: new RegExp(`^${node}\\b`) }));
 
 describe('Will it fit', () => {
-  afterEach(() => { vi.restoreAllMocks(); });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    window.history.replaceState(null, '', '/');
+    useCluster.setState({ cluster: null, order: [], nodes: {} });
+    useConnection.setState({ status: 'connecting', everLive: false });
+    useServes.setState({ serves: {} });
+    for (const id of ['spark1', 'spark2']) liveStore.removeNode(id);
+  });
+
+  it('exposes a semantic <h1> heading', () => {
+    render(<Fit />);
+    expect(screen.getByRole('heading', { level: 1, name: 'Will it fit?' })).toBeInTheDocument();
+  });
 
   it('looks a repo up, estimates it and shows a verdict for every node', async () => {
     const user = userEvent.setup();
@@ -125,8 +141,7 @@ describe('Will it fit', () => {
 
     expect(screen.queryByRole('textbox', { name: 'Parameters' })).not.toBeInTheDocument();
     expect(screen.queryByRole('combobox', { name: 'Bits per weight' })).not.toBeInTheDocument();
-    // The hint asks for the same total a refusal asks for, and names no page to copy a number from.
-    expect(screen.getByText(/Type the total of every weight file the server loads, in every folder of the repo and in any other repo\. Where a repo holds the same weights more than once, count them once\./)).toBeInTheDocument();
+    expect(screen.getByText('Total weight files loaded in GiB or GB (not parameter count).')).toBeInTheDocument();
     expect(screen.queryByText(/Files tab/)).not.toBeInTheDocument();
     await user.type(screen.getByRole('textbox', { name: 'Weights' }), '5.57');
     // The page shows sizes in GiB, so a size read off it and typed back is the same size.
@@ -295,7 +310,7 @@ describe('Will it fit', () => {
     await user.type(screen.getByRole('textbox', { name: 'Hugging Face repo' }), 'some/sharded{Enter}');
     expect(await screen.findByText('Filled in from some/sharded.')).toBeInTheDocument();
     expect(screen.getByRole('status', { name: 'Weights' })).toHaveTextContent('11.2 GiB');
-    expect(screen.getByRole('status', { name: 'Weights' })).toHaveAccessibleDescription(/total of every safetensors file in the repo.*could not read the repo's index/);
+    expect(screen.getByRole('status', { name: 'Weights' })).toHaveAccessibleDescription(/Total of every safetensors shard \(index unread; adapters\/drafts excluded\)/);
     await user.click(screen.getByRole('button', { name: 'Estimate' }));
     expect(await screen.findByRole('region', { name: 'Result' })).toHaveTextContent(/read from some\/sharded: the total of its safetensors files, index not read/);
     expect(sent(spy).facts.weights_upper_bound).toBe(true);
@@ -303,7 +318,7 @@ describe('Will it fit', () => {
     await user.clear(screen.getByRole('textbox', { name: 'Hugging Face repo' }));
     await user.type(screen.getByRole('textbox', { name: 'Hugging Face repo' }), 'Qwen/Qwen3-8B{Enter}');
     await screen.findByText('Filled in from Qwen/Qwen3-8B.');
-    expect(screen.getByRole('status', { name: 'Weights' })).not.toHaveAccessibleDescription(/total of every safetensors file/);
+    expect(screen.getByRole('status', { name: 'Weights' })).not.toHaveAccessibleDescription(/index unread/);
     await user.click(screen.getByRole('button', { name: 'Estimate' }));
     await screen.findByText(/Qwen\/Qwen3-8B at 32,768 tokens/);
     expect(screen.getByRole('region', { name: 'Result' })).not.toHaveTextContent(/the total of its safetensors files/);
@@ -314,12 +329,11 @@ describe('Will it fit', () => {
     fakeConsole();
     render(<Fit />);
     const notCounted = /A second model the repo loads, a draft model's target and the base model under an adapter are not counted/;
-    expect(screen.getByText(/Type the total of every weight file the server loads/)).toBeInTheDocument();
+    expect(screen.getByText('Total weight files loaded in GiB or GB (not parameter count).')).toBeInTheDocument();
 
     await user.type(screen.getByRole('textbox', { name: 'Hugging Face repo' }), 'Qwen/Qwen3-8B{Enter}');
     await screen.findByText('Filled in from Qwen/Qwen3-8B.');
-    expect(screen.getByRole('status', { name: 'Weights' })).toHaveAccessibleDescription(/This is the size of this repo's safetensors files/);
-    expect(screen.getByRole('status', { name: 'Weights' })).toHaveAccessibleDescription(notCounted);
+    expect(screen.getByRole('status', { name: 'Weights' })).toHaveAccessibleDescription(/Safetensors weight total read from this repo \(adapters\/drafts excluded\)/);
 
     await user.click(screen.getByRole('button', { name: 'Estimate' }));
     const result = within(await screen.findByRole('region', { name: 'Result' }));
@@ -344,7 +358,7 @@ describe('Will it fit', () => {
     expect(result.getByText(/This model at 32,768 tokens of context, bf16 KV cache, from facts typed by hand/)).toBeInTheDocument();
     expect(result.getByText('typed by hand')).toBeInTheDocument();
     expect(result.getByText('shape typed by hand')).toBeInTheDocument();
-    expect(result.getByText('Too low for a model whose layers are wider than typed or run more than once. It may be too high for the kinds of model the note at the foot of this page names.')).toBeInTheDocument();
+    expect(result.getByText('May underestimate wider layers or overestimate MLA, windowed, or Mamba layers (see Model architecture caveats).')).toBeInTheDocument();
     expect(result.getByText(/The console did not read the model and cannot check them/)).toBeInTheDocument();
   });
 
@@ -389,19 +403,18 @@ describe('Will it fit', () => {
     expect(result.queryByText(/are not counted/)).not.toBeInTheDocument();
   });
 
-  const WORKED_OUT_HINT = 'Not read from the repo: its config.json gives no head_dim, so this is hidden_size divided by num_attention_heads.';
-  const WHEN_ALIKE = 'For a model whose layers are all alike and each run once per token:';
-  const READ_HINT = `${WHEN_ALIKE} head_dim, or hidden_size divided by num_attention_heads where the model's code works it out that way and takes no default of its own.`;
-  const TYPED_SHAPE = 'Too low for a model whose layers are wider than typed or run more than once. It may be too high for the kinds of model the note at the foot of this page names.';
+  const WORKED_OUT_HINT = 'Estimated as hidden_size / num_attention_heads (not in config).';
+  const READ_HINT = 'head_dim (or hidden_size / num_attention_heads).';
+  const TYPED_SHAPE = 'May underestimate wider layers or overestimate MLA, windowed, or Mamba layers (see Model architecture caveats).';
 
-  it('says under each shape box which models the keys it names describe', () => {
+  it('gives concise 1-line hints for each shape box', () => {
     render(<Fit />);
-    expect(screen.getByRole('textbox', { name: 'Layers' })).toHaveAccessibleDescription(`${WHEN_ALIKE} num_hidden_layers of the language model that answers, in its config.`);
-    expect(screen.getByRole('textbox', { name: 'KV heads' })).toHaveAccessibleDescription(`${WHEN_ALIKE} num_key_value_heads, or num_attention_heads when the model has no grouped attention.`);
+    expect(screen.getByRole('textbox', { name: 'Layers' })).toHaveAccessibleDescription('num_hidden_layers from the model config.');
+    expect(screen.getByRole('textbox', { name: 'KV heads' })).toHaveAccessibleDescription('num_key_value_heads (or num_attention_heads if ungrouped).');
     expect(screen.getByRole('textbox', { name: 'Head size' })).toHaveAccessibleDescription(READ_HINT);
   });
 
-  it('keeps the condition under the boxes after a lookup that filled in nothing', async () => {
+  it('keeps the hints under the boxes after a lookup that filled in nothing', async () => {
     const user = userEvent.setup();
     fakeConsole();
     render(<Fit />);
@@ -410,7 +423,6 @@ describe('Will it fit', () => {
     for (const box of ['Layers', 'KV heads', 'Head size']) {
       expect(screen.getByRole('textbox', { name: box })).toHaveValue('');
       expect(screen.getByRole('textbox', { name: box }).getAttribute('aria-describedby')).toBeTruthy();
-      expect(screen.getByRole('textbox', { name: box })).toHaveAccessibleDescription(new RegExp(`^${WHEN_ALIKE}`));
     }
   });
 
@@ -483,15 +495,18 @@ describe('Will it fit', () => {
     expect(result.queryByText(/worked out/)).not.toBeInTheDocument();
   });
 
-  it('says what the KV cache estimate counts, and for a looked-up and a typed shape apart where it is off', () => {
+  it('puts MLA, Mamba, and GGUF caveats inside a collapsible Model architecture caveats disclosure', async () => {
+    const user = userEvent.setup();
     render(<Fit />);
-    const note = screen.getByText(/The total is a range/);
-    expect(note).toHaveTextContent('The KV cache counts every layer as an attention layer of one width, the KV heads times the head size above, run once per token.');
-    // A looked-up shape is never called low, and a typed one is never called high as a flat fact.
-    expect(note).toHaveTextContent('With a shape a lookup filled in, that is what vLLM keeps at its defaults or more: vLLM can keep less for a model that windows its attention in some layers.');
-    expect(note).toHaveTextContent('With a typed shape it is as right as the numbers typed: too low for a model whose layers are wider than typed or run more than once, and too high, sometimes several times, for a model that');
-    for (const kind of ['windows its attention', 'shares a latent cache', 'Mamba, convolution, linear attention']) expect(note).toHaveTextContent(kind);
-    expect(note).not.toHaveTextContent(/every layer at full width|halve|That is too high|under a key the lookup does not read|fewer KV heads/);
+    const summary = screen.getByText('Model architecture caveats');
+    const details = summary.closest('details') as HTMLDetailsElement;
+    expect(details.open).toBe(false);
+
+    await user.click(summary);
+    expect(details.open).toBe(true);
+    for (const term of ['Activation overhead', 'Uniform attention', 'MLA', 'Mamba', 'GGUF']) {
+      expect(details).toHaveTextContent(term);
+    }
   });
 
   it('does not leave one repo\'s size beside another repo\'s shape', async () => {
@@ -663,6 +678,85 @@ describe('Will it fit', () => {
     await user.type(screen.getByRole('textbox', { name: 'Context length' }), '65536');
     expect(within(result).getByText('Inputs changed since this estimate')).toBeInTheDocument();
   });
+
+  it('renders a prominent warn Banner inside Result when context_tokens exceeds max_context', async () => {
+    const user = userEvent.setup();
+    fakeConsole();
+    render(<Fit />);
+    await user.type(screen.getByRole('textbox', { name: 'Hugging Face repo' }), 'Qwen/Qwen3-8B{Enter}');
+    await screen.findByText('Filled in from Qwen/Qwen3-8B.');
+    await user.clear(screen.getByRole('textbox', { name: 'Context length' }));
+    await user.type(screen.getByRole('textbox', { name: 'Context length' }), '131072');
+    await user.click(screen.getByRole('button', { name: 'Estimate' }));
+    const result = within(await screen.findByRole('region', { name: 'Result' }));
+    const banner = result.getByText(/Context length exceeds this model's 40,960-token limit/).closest('[role="status"]');
+    expect(banner).toHaveClass('tone-warn');
+    expect(banner).toHaveTextContent('Requested 131,072 tokens.');
+  });
+
+  it('initializes from ?repo= and ?node= URL params, auto-looks up the repo, and highlights the selected node with headroom bars', async () => {
+    const user = userEvent.setup();
+    fakeConsole();
+    window.history.replaceState(null, '', '/fit?repo=Qwen%2FQwen3-8B&node=spark2');
+    render(<Fit />);
+    expect(screen.getByRole('textbox', { name: 'Hugging Face repo' })).toHaveValue('Qwen/Qwen3-8B');
+    expect(await screen.findByText('Filled in from Qwen/Qwen3-8B.')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Estimate' }));
+    const result = within(await screen.findByRole('region', { name: 'Result' }));
+    expect(result.getByText('Selected')).toBeInTheDocument();
+    expect(row('spark1').getByText('42% of budget')).toBeInTheDocument();
+    expect(row('ws1').getByText('198% of budget')).toBeInTheDocument();
+  });
+
+  it('offers quick-fill presets from active running ModelServers', async () => {
+    const user = userEvent.setup();
+    fakeConsole();
+    const sample: Sample = {
+      node_id: 'spark1',
+      ts: 1000,
+      seq: 1,
+      interval_ms: 1000,
+      gpu: [],
+      mem: { total: 1, available: 1, used: 0, free: 1, gpu: null, anon: 0, cache: 0, shmem: 0, kernel: 0, other: 0, swap_total: 0, swap_used: 0, psi_some: null, psi_full: null },
+      cpu: { util: 0, perf_util: null, eff_util: null, per_core: [], freq_mhz: [], load1: 0, load5: 0, load15: 0, psi_some: null },
+      net: [],
+      disk: [],
+      fs: [],
+      temps: [],
+      procs: null,
+      llm: [
+        {
+          port: 8000,
+          adapter: 'vllm',
+          software: 'vLLM',
+          version: '0.8',
+          prefix: null,
+          state: 'ready',
+          models: [{ name: 'Qwen/Qwen3-8B', context_len: 16384, size_bytes: null, vram_bytes: null, expires_ts: null }],
+          values: {},
+          reports: [],
+          mem_source: null,
+          pid: 1,
+          container: null,
+          started_ts: null,
+          scraped_ts: null,
+          problem: null,
+        },
+      ],
+      errors: {},
+    };
+    liveStore.pushSample(sample);
+    liveStore.flush();
+    useCluster.setState({ order: ['spark1'] });
+
+    render(<Fit />);
+    const presetBtn = screen.getByRole('button', { name: /Qwen\/Qwen3-8B/ });
+    expect(presetBtn).toHaveTextContent('Running on spark1');
+    await user.click(presetBtn);
+    expect(await screen.findByText('Filled in from Qwen/Qwen3-8B.')).toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: 'Context length' })).toHaveValue('16384');
+  });
 });
 
 describe('fit form model', () => {
@@ -733,5 +827,19 @@ describe('fit form model', () => {
   it('sends a typed size as bytes', () => {
     const parsed = toRequest({ ...fromLookup(EMPTY_DRAFT, 'Qwen/Qwen3-8B', SHAPE), weights: { from: 'hand', size: '39.77', unit: 'GB' } });
     expect(parsed.ok && parsed.request.facts.weights_bytes).toBe(39_770_000_000);
+  });
+
+  it('computes proportional headroom bars for known budgets and null for unknown', () => {
+    expect(headroomBar({ kind: 'unified', bytes: 56 * GIB, available: 60 * GIB, headroom: 4 * GIB, gpu_vendor: 'nvidia' }, RESPONSE.estimate, 'fits')).toEqual({
+      pct: 42,
+      usedPct: 42,
+      tone: 'ok',
+    });
+    expect(headroomBar({ kind: 'gpu', bytes: 12 * GIB, gpu_index: 1, gpu_name: 'RTX' }, RESPONSE.estimate, 'no')).toEqual({
+      pct: 100,
+      usedPct: 198,
+      tone: 'crit',
+    });
+    expect(headroomBar({ kind: 'unknown', reason: 'offline' }, RESPONSE.estimate, 'unknown')).toBeNull();
   });
 });

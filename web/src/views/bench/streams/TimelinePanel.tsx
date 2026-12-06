@@ -2,7 +2,7 @@
 // while it decoded, failures in the critical tone. Hover or arrow keys show one request; a level picker switches
 // levels of a sweep, and the data table lists the same requests.
 import { Table2 } from 'lucide-react';
-import { useMemo, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { IconButton } from '../../../design/components/Button';
 import { Panel } from '../../../design/components/Panel';
 import { SegmentedControl } from '../../../design/components/SegmentedControl';
@@ -23,6 +23,17 @@ function Lanes({ t }: { t: LevelTimeline }) {
   const { lanes, bySlot } = useMemo(() => lanesOf(t), [t]);
   const [sel, setSel] = useState<TimelineRequest | null>(null);
   const [byKey, setByKey] = useState(false);
+
+  useEffect(() => {
+    if (!sel) return;
+    const onDown = (e: PointerEvent) => {
+      if (e.pointerType !== 'touch') return;
+      if (e.target instanceof Node && ref.current?.contains(e.target)) return;
+      setSel(null);
+    };
+    document.addEventListener('pointerdown', onDown);
+    return () => { document.removeEventListener('pointerdown', onDown); };
+  }, [sel, ref]);
   const lh = laneHeight(lanes);
   const plotH = lanes * lh;
   const { ticks, top } = niceTicks(Math.max(...t.requests.map((r) => r.end), 0.1), Math.max(4, Math.min(8, Math.floor(width / 70))));
@@ -81,12 +92,18 @@ function Lanes({ t }: { t: LevelTimeline }) {
         aria-label={summary}
         // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
         tabIndex={0}
+        onPointerDown={(e) => {
+          const next = at(e.clientX, e.clientY, e.currentTarget);
+          if (e.pointerType === 'touch' && next === sel) setSel(null);
+          else if (next !== sel) setSel(next);
+          if (byKey) setByKey(false);
+        }}
         onPointerMove={(e) => {
           const next = at(e.clientX, e.clientY, e.currentTarget);
           if (next !== sel) setSel(next);
           if (byKey) setByKey(false);
         }}
-        onPointerLeave={() => { if (sel !== null) setSel(null); }}
+        onPointerLeave={(e) => { if (e.pointerType !== 'touch' && sel !== null) setSel(null); }}
         onFocus={() => { setSel((s) => s ?? bySlot.flat()[0] ?? null); setByKey(true); }}
         onBlur={() => { if (sel !== null) setSel(null); }}
         onKeyDown={(e) => { onKey(e); setByKey(true); }}

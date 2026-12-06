@@ -33,7 +33,7 @@ export function NumberField({ value, onChange, unit, label, labelledBy, error, w
           aria-labelledby={labelledBy}
           aria-invalid={error ? true : undefined}
           aria-describedby={described}
-          style={unit ? { paddingRight: `calc(${unit.length}ch + 1.25rem)` } : undefined}
+          style={unit ? { paddingInlineEnd: `calc(${unit.length}ch + 1.25rem)` } : undefined}
           onChange={(e) => { onChange(e.target.value); }}
         />
         {unit ? <span className="ds-field__unit" aria-hidden="true">{unit}</span> : null}

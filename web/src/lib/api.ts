@@ -3,17 +3,41 @@ import type { AlertRule, AlertRulesStatus, BenchCompare, BenchCreate, BenchRun, 
 
 export type ApiErrorKind = 'unauthorized' | 'unreachable' | 'server' | 'client';
 
+function parseProblem(body: string): Partial<Problem> | null {
+  if (!body) return null;
+  try {
+    const parsed = JSON.parse(body) as { problem?: Partial<Problem> };
+    return parsed.problem && typeof parsed.problem === 'object' ? parsed.problem : null;
+  } catch {
+    return null;
+  }
+}
+
 export class ApiError extends Error {
+  readonly problem: Partial<Problem> | null;
+  /** True when the console answered HTTP 503 because a target node is offline/unreachable rather than a console failure. */
+  readonly nodeOffline: boolean;
+
   constructor(
     readonly kind: ApiErrorKind,
     readonly status: number,
     message: string,
     /** Full response body (the console answers errors with {"problem": {...}}). */
     readonly body = '',
+    meta?: { problem?: Partial<Problem> | null; nodeOffline?: boolean },
   ) {
     super(message);
     this.name = 'ApiError';
+    this.problem = meta?.problem !== undefined ? meta.problem : parseProblem(body);
+    this.nodeOffline =
+      meta?.nodeOffline ??
+      (status === 503 && kind === 'server' && this.problem !== null && !/shutting down/i.test(this.problem.message ?? ''));
   }
+}
+
+/** True when `err` represents an expected HTTP 503 offline/unreachable node response from the console. */
+export function isOfflineNodeError(err: unknown): boolean {
+  return err instanceof ApiError && err.nodeOffline;
 }
 
 // A dev/preview proxy answers 500/502/503/504 when the console behind it is down; treat those as unreachable.
@@ -35,11 +59,24 @@ function notifyUnauthorized(path: string): void {
 
 export interface RequestOptions extends RequestInit {
   timeoutMs?: number;
+  /** Attach an Idempotency-Key header on mutating methods (POST/PUT/PATCH/DELETE). Defaults to true. */
+  idempotent?: boolean;
+  /** Explicit Idempotency-Key header value. */
+  idempotencyKey?: string;
+}
+
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+function newIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 async function request<T>(path: string, init?: RequestOptions): Promise<T> {
   let res: Response;
-  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: callerSignal, ...fetchInit } = init ?? {};
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: callerSignal, idempotent = true, idempotencyKey, ...fetchInit } = init ?? {};
   const controller = new AbortController();
   const timeout = { fired: false };
   const onCallerAbort = () => { controller.abort(callerSignal?.reason); };
@@ -56,6 +93,10 @@ async function request<T>(path: string, init?: RequestOptions): Promise<T> {
   try {
     const headers = new Headers(fetchInit.headers);
     headers.set('Accept', 'application/json');
+    const method = (fetchInit.method ?? 'GET').toUpperCase();
+    if (MUTATING_METHODS.has(method) && idempotent && !headers.has('Idempotency-Key')) {
+      headers.set('Idempotency-Key', idempotencyKey ?? newIdempotencyKey());
+    }
     res = await fetch(path, { credentials: 'same-origin', ...fetchInit, headers, signal: controller.signal });
   } catch (e) {
     if (callerSignal?.aborted && !timeout.fired) throw e;
@@ -187,13 +228,8 @@ export const recipesApi = {
 /** Human-readable Problem for any failure: the console's own {problem} when present, else a sensible default. */
 export function problemOf(err: unknown, what: string): Problem {
   if (err instanceof ApiError) {
-    try {
-      const body = JSON.parse(err.body) as { problem?: Partial<Problem> };
-      if (body.problem?.message) {
-        return { message: body.problem.message, cause: body.problem.cause ?? '', fix: body.problem.fix ?? '' };
-      }
-    } catch {
-      /* not JSON: fall through */
+    if (err.problem?.message) {
+      return { message: err.problem.message, cause: err.problem.cause ?? '', fix: err.problem.fix ?? '' };
     }
     if (err.kind === 'unreachable') {
       return { message: `Couldn’t ${what}`, cause: 'Sparkline is not reachable from this browser.', fix: 'Check that the console is running, then try again.' };

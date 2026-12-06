@@ -96,6 +96,25 @@ export interface Live {
 
 export const RECORD_PREFIX = 'te:';
 
+export interface TrialRecord {
+  trial: number;
+  outcome: Outcome;
+  points: number | null;
+  summary: string;
+  note: string;
+  failureKind: string;
+  safetyViolation: string;
+  durationS: number | null;
+  ttftMs: number | null;
+  turns: number | null;
+  turnMs: number[];
+  promptTokens: number | null;
+  completionTokens: number | null;
+  toolCalls: string[];
+  budgetExceeded: boolean;
+  trace: string;
+}
+
 export interface ScenarioRecord {
   id: string;
   title: string;
@@ -122,6 +141,8 @@ export interface ScenarioRecord {
   trace: string;
   /** Points in each trial so far, this record's (the latest) last; one entry per finished trial. */
   history: TrialPoints[];
+  /** Captured per-trial records keyed by 1-based trial number (from live streaming or backend `trial_records`). */
+  trialRecords?: Record<number, TrialRecord>;
 }
 
 export interface CategoryScore {

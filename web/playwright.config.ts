@@ -21,7 +21,18 @@ export default defineConfig({
     viewport: { width: 1440, height: 900 },
     trace: 'retain-on-failure',
   },
-  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'], viewport: { width: 1440, height: 900 } } }],
+  projects: [
+    {
+      name: 'chromium',
+      testIgnore: ['**/*.mobile.spec.ts'],
+      use: { ...devices['Desktop Chrome'], viewport: { width: 1440, height: 900 } },
+    },
+    {
+      name: 'mobile-chromium',
+      testMatch: ['**/*.mobile.spec.ts'],
+      use: { ...devices['Pixel 5'], viewport: { width: 390, height: 844 }, hasTouch: true },
+    },
+  ],
   webServer: [
     {
       // Simulated spark1-3, including the scripted thermal episode, stalls and spark3 going offline.

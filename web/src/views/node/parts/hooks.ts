@@ -229,6 +229,10 @@ let rulesCache: { at: number; promise: Promise<AlertRule[]> } | null = null;
 const RULES_TTL_MS = 30_000;
 onSessionChange(() => { rulesCache = null; });
 
+export function clearAlertRulesCacheForTests(): void {
+  rulesCache = null;
+}
+
 /** The console's alert rules, fetched once per 30 s across components. null while loading or unavailable. */
 export function useAlertRules(): AlertRule[] | null | 'error' {
   const [rules, setRules] = useState<AlertRule[] | null | 'error'>(null);

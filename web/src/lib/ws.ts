@@ -35,6 +35,7 @@ export const INITIAL_CONN_STATE: ConnState = {
 export type AuthResult = 'ok' | 'unauthorized' | 'unreachable' | 'server';
 
 export interface SocketLike {
+  readyState?: number;
   onopen: ((ev: unknown) => void) | null;
   onmessage: ((ev: { data: unknown }) => void) | null;
   onclose: ((ev: unknown) => void) | null;
@@ -54,6 +55,7 @@ export interface SocketOptions {
 
 export const BACKOFF_BASE_MS = 1000;
 export const BACKOFF_CAP_MS = 30_000;
+export const HELLO_TIMEOUT_MS = 10_000;
 export const HEARTBEAT_TIMEOUT_MS = 35_000;
 
 /** Full-jitter backoff for the n-th consecutive failure (n >= 1). */
@@ -99,6 +101,9 @@ export class ReconnectingSocket {
   /** Incremented on every attempt/stop so late async results from an older attempt are ignored. */
   private generation = 0;
   private running = false;
+  private gotHello = false;
+  private lastMessageAt = 0;
+  private domListenersAttached = false;
   private readonly createSocket: (url: string) => SocketLike;
   private readonly now: () => number;
   private readonly random: () => number;
@@ -111,6 +116,28 @@ export class ReconnectingSocket {
     this.isOnline = opts.isOnline ?? (() => typeof navigator === 'undefined' || navigator.onLine);
   }
 
+  private readonly onVisibilityChange = () => {
+    if (typeof document !== 'undefined' && !document.hidden) this.checkFreshness();
+  };
+
+  private readonly onOnline = () => {
+    this.checkFreshness();
+  };
+
+  private attachDomListeners(): void {
+    if (this.domListenersAttached) return;
+    this.domListenersAttached = true;
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.onVisibilityChange);
+    if (typeof window !== 'undefined') window.addEventListener('online', this.onOnline);
+  }
+
+  private detachDomListeners(): void {
+    if (!this.domListenersAttached) return;
+    this.domListenersAttached = false;
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    if (typeof window !== 'undefined') window.removeEventListener('online', this.onOnline);
+  }
+
   getState = (): ConnState => this.state;
 
   subscribe = (fn: (s: ConnState) => void): (() => void) => {
@@ -121,6 +148,7 @@ export class ReconnectingSocket {
   start(): void {
     if (this.running) return;
     this.running = true;
+    this.attachDomListeners();
     void this.attempt();
   }
 
@@ -130,8 +158,25 @@ export class ReconnectingSocket {
       this.start();
       return;
     }
-    if (this.state.status === 'live') return;
+    if (this.state.status === 'live') {
+      this.checkFreshness();
+      return;
+    }
     void this.attempt();
+  }
+
+  /** Verify socket freshness on tab resume / online recovery and reconnect immediately if stale or backing off. */
+  checkFreshness(): void {
+    if (!this.running) return;
+    if (this.state.status === 'live') {
+      const closed = typeof this.socket?.readyState === 'number' && this.socket.readyState >= 2;
+      const stale = this.now() - this.lastMessageAt >= HEARTBEAT_TIMEOUT_MS;
+      if (closed || stale) this.drop();
+      return;
+    }
+    if (this.state.status === 'reconnecting' || (this.state.status === 'offline' && this.isOnline())) {
+      void this.attempt();
+    }
   }
 
   /** Immediately transition to 'offline' when the browser fires its offline event. */
@@ -167,6 +212,7 @@ export class ReconnectingSocket {
   stop(): void {
     this.running = false;
     this.generation++;
+    this.detachDomListeners();
     this.clearTimers();
     this.closeSocket();
   }
@@ -251,10 +297,13 @@ export class ReconnectingSocket {
       return;
     }
     this.socket = ws;
-    this.armHeartbeat(gen); // also bounds a connect that never produces a hello
+    this.gotHello = false;
+    this.lastMessageAt = this.now();
+    this.armTimeout(gen, HELLO_TIMEOUT_MS);
     ws.onmessage = (ev) => {
       if (gen !== this.generation) return;
-      this.armHeartbeat(gen);
+      this.lastMessageAt = this.now();
+      if (this.gotHello) this.armTimeout(gen, HEARTBEAT_TIMEOUT_MS);
       let msg: unknown;
       try {
         msg = typeof ev.data === 'string' ? JSON.parse(ev.data) : null;
@@ -269,6 +318,8 @@ export class ReconnectingSocket {
         return;
       }
       if (msg.type === 'hello') {
+        this.gotHello = true;
+        this.armTimeout(gen, HEARTBEAT_TIMEOUT_MS);
         this.transition({ status: 'live', everLive: true, retryAt: null, attempts: 0, lastError: null });
       }
     };
@@ -280,11 +331,11 @@ export class ReconnectingSocket {
     };
   }
 
-  private armHeartbeat(gen: number): void {
+  private armTimeout(gen: number, ms: number): void {
     if (this.heartbeatTimer) clearTimeout(this.heartbeatTimer);
     this.heartbeatTimer = setTimeout(() => {
       if (gen === this.generation) this.drop();
-    }, HEARTBEAT_TIMEOUT_MS);
+    }, ms);
   }
 
   private drop(): void {

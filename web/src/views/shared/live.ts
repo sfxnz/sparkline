@@ -355,6 +355,47 @@ function canPollNow(): boolean {
   return st !== 'offline' && st !== 'unauthorized' && st !== 'reconnecting';
 }
 
+function flushSpanTickers(): void {
+  if (!canPollNow()) return;
+  const callbacks: (() => void)[] = [];
+  for (const t of spanTickers.values()) {
+    for (const f of t.views) callbacks.push(f);
+  }
+  for (const f of callbacks) f();
+}
+
+let spanRecoveryActive = false;
+let offSpanConnRecovery: (() => void) | null = null;
+let spanWasHidden = false;
+
+const onSpanVisibilityRecovery = () => {
+  if (typeof document === 'undefined') return;
+  const hidden = document.hidden;
+  if (spanWasHidden && !hidden) flushSpanTickers();
+  spanWasHidden = hidden;
+};
+
+function syncSpanRecoveryListeners(): void {
+  const need = spanTickers.size > 0;
+  if (need && !spanRecoveryActive) {
+    spanRecoveryActive = true;
+    spanWasHidden = typeof document !== 'undefined' && document.hidden;
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onSpanVisibilityRecovery);
+    let prevStatus = useConnection.getState().status;
+    offSpanConnRecovery = useConnection.subscribe((s) => {
+      const next = s.status;
+      const wasDown = prevStatus === 'offline' || prevStatus === 'reconnecting' || prevStatus === 'unauthorized';
+      prevStatus = next;
+      if (wasDown && next === 'live') flushSpanTickers();
+    });
+  } else if (!need && spanRecoveryActive) {
+    spanRecoveryActive = false;
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onSpanVisibilityRecovery);
+    offSpanConnRecovery?.();
+    offSpanConnRecovery = null;
+  }
+}
+
 /** Shared visibility- and connection-aware refresh ticker for `today` / `7d` spans (deduplicates timers across tabs). */
 export function joinSpanRefresh(span: Span, refresh: () => void): () => void {
   let ticker = spanTickers.get(span);
@@ -364,18 +405,20 @@ export function joinSpanRefresh(span: Span, refresh: () => void): () => void {
       views,
       timer: setInterval(() => {
         if (!canPollNow()) return;
-        views.forEach((f) => { f(); });
+        for (const f of [...views]) f();
       }, SPAN_REFRESH_MS[span]),
     };
     spanTickers.set(span, ticker);
   }
   const { views, timer } = ticker;
   views.add(refresh);
+  syncSpanRecoveryListeners();
   return () => {
-    views.delete(refresh);
+    if (!views.delete(refresh)) return;
     if (views.size) return;
     clearInterval(timer);
     if (spanTickers.get(span) === ticker) spanTickers.delete(span);
+    syncSpanRecoveryListeners();
   };
 }
 

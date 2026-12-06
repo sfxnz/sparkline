@@ -1,6 +1,7 @@
 // What the Recommendations page derives from the console's answer: each setting's rows (one per node), which
 // settings lead the page, what a click may do, and the words of the confirmation.
-import type { NodeRecState, Problem, Recommendation, RecommendationsView } from '../../lib/types';
+import { andList } from '../../lib/format';
+import type { NodeRecState, Problem, RecGoal, Recommendation, RecommendationsView } from '../../lib/types';
 
 export type Verb = 'apply' | 'undo';
 
@@ -73,6 +74,43 @@ export function byHandNote(rec: Recommendation): string | null {
   if (!rec.one_click) return null;
   const record = rec.persists === 'until-reboot' ? 'Sparkline keeps its own record and applies the setting again at every boot.' : 'Sparkline keeps its own record of what it applied.';
   return `These commands are for making the change by hand, without Sparkline. A setting that Sparkline applied must be undone with Undo, not by hand: ${record}`;
+}
+
+export type RecStatusFilter = 'all' | 'needs-action' | 'applied';
+export type RecCategoryFilter = 'all' | RecGoal;
+
+const REC_GOALS: readonly RecGoal[] = ['cooler', 'quieter', 'roomier', 'faster'];
+export const isRecGoal = (v: string | null | undefined): v is RecGoal => REC_GOALS.includes(v as RecGoal);
+export const parseRecStatusFilter = (v: string | null | undefined): RecStatusFilter =>
+  v === 'needs-action' || v === 'applied' ? v : 'all';
+
+export function matchesStatusFilter(standingValue: Standing, rows: readonly NodeRow[], status: RecStatusFilter): boolean {
+  if (status === 'all') return true;
+  if (status === 'needs-action') return standingValue === 'recommended';
+  return standingValue === 'done' || (!rows.some((r) => r.item?.state === 'not-applied') && rows.some((r) => r.item?.state === 'applied'));
+}
+
+/** Confirmation copy for applying one recommendation across multiple nodes at once. */
+export function batchConfirmCopy(
+  rec: Recommendation,
+  nodes: readonly string[],
+): { title: string; consequences: string[]; commands: string[]; confirmLabel: string } {
+  const reboot =
+    rec.persists === 'persistent'
+      ? 'The change survives a reboot.'
+      : 'The setting is forgotten at a reboot, so Sparkline applies it again at every boot until it is undone.';
+  return {
+    title: `Apply “${rec.title}” on ${nodes.length} nodes?`,
+    consequences: [
+      `Change ${andList(nodes)}: Sparkline's root helper on each node applies this setting.`,
+      ...(rec.takes_effect === 'next-boot'
+        ? [`Take effect only when each node is next restarted: nothing changes until then, and Sparkline does not restart them.`]
+        : []),
+      reboot,
+    ],
+    commands: rec.apply,
+    confirmLabel: `Apply on ${nodes.length} nodes`,
+  };
 }
 
 /** The words of the confirmation before a click. The node's root helper runs fixed actions from the release, so

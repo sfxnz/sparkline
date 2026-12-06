@@ -17,6 +17,7 @@ import {
   type Tile,
   type TileStatus,
   type TrialPoints,
+  type TrialRecord,
   type TrialScore,
   type TrialStats,
 } from './types';
@@ -86,12 +87,59 @@ export function parseLive(v: unknown): Live | null {
   };
 }
 
+/** One trial's snapshot of a scenario (from live observation or optional backend `trial_records`). */
+export function parseTrialRecord(v: unknown, fallbackTrial: number): TrialRecord | null {
+  if (!isObj(v)) return null;
+  const outcome = outcomeOf(v.status ?? v.outcome ?? v.verdict, v.excluded);
+  if (!outcome) return null;
+  const rawTrial = num(v.trial);
+  const trial = rawTrial !== null && Number.isInteger(rawTrial) && rawTrial >= 1 ? rawTrial : fallbackTrial;
+  if (trial < 1 || trial > MAX_TRIALS) return null;
+  return {
+    trial,
+    outcome,
+    points: num(v.points),
+    summary: str(v.summary),
+    note: str(v.note),
+    failureKind: str(v.failure_kind),
+    safetyViolation: str(v.safety_violation),
+    durationS: num(v.duration_s),
+    ttftMs: num(v.ttft_ms),
+    turns: num(v.turns),
+    turnMs: nums(v.turn_ms, 64),
+    promptTokens: num(v.prompt_tokens),
+    completionTokens: num(v.completion_tokens),
+    toolCalls: strs(v.tool_calls, 64),
+    budgetExceeded: v.budget_exceeded === true,
+    trace: str(v.trace),
+  };
+}
+
+function parseTrialRecordsBag(v: unknown): Record<number, TrialRecord> | undefined {
+  const out: Record<number, TrialRecord> = {};
+  if (Array.isArray(v)) {
+    v.slice(0, MAX_TRIALS).forEach((item, i) => {
+      const parsed = parseTrialRecord(item, i + 1);
+      if (parsed) out[parsed.trial] = parsed;
+    });
+  } else if (isObj(v)) {
+    for (const [k, item] of Object.entries(v)) {
+      const n = Number(k);
+      const fallback = Number.isInteger(n) && n >= 1 ? n : 1;
+      const parsed = parseTrialRecord(item, fallback);
+      if (parsed) out[parsed.trial] = parsed;
+    }
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 /** One finished scenario (`detail["te:<ID>"]`), or null when it is not one. */
 export function parseRecord(v: unknown): ScenarioRecord | null {
   if (!isObj(v)) return null;
   const id = str(v.id);
   const outcome = outcomeOf(v.status, v.excluded);
   if (!id || !outcome) return null;
+  const trialRecords = parseTrialRecordsBag(v.trial_records);
   return {
     id,
     title: str(v.title),
@@ -117,7 +165,32 @@ export function parseRecord(v: unknown): ScenarioRecord | null {
     budgetExceeded: v.budget_exceeded === true,
     trace: str(v.trace),
     history: trialPoints(v.history),
+    ...(trialRecords ? { trialRecords } : {}),
   };
+}
+
+/** Merge live-captured raw `te:<id>` trial snapshots onto parsed `ScenarioRecord`s (without overwriting backend `trialRecords`). */
+export function mergeTrialSnapshots(
+  records: readonly ScenarioRecord[],
+  observed: Record<string, Record<number, unknown>> | undefined,
+): ScenarioRecord[] {
+  if (!observed) return [...records];
+  return records.map((r) => {
+    const byTrial = observed[r.id];
+    if (!byTrial) return r;
+    const merged: Record<number, TrialRecord> = { ...(r.trialRecords ?? {}) };
+    let changed = false;
+    for (const [k, raw] of Object.entries(byTrial)) {
+      const t = Number(k);
+      if (!Number.isInteger(t) || t < 1 || t in merged) continue;
+      const parsed = parseTrialRecord(raw, t);
+      if (parsed) {
+        merged[t] = parsed;
+        changed = true;
+      }
+    }
+    return changed ? { ...r, trialRecords: merged } : r;
+  });
 }
 
 export function parseTrialStats(v: unknown): TrialStats | null {

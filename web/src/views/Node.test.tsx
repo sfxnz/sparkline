@@ -6,6 +6,7 @@ import type { ClusterState, GpuInfo, NodeInfo, NodeState, Sample } from '../lib/
 import { useCluster } from '../store/cluster';
 import { useConnection } from '../store/connection';
 import { liveStore } from '../store/live';
+import { usePrefs } from '../store/prefs';
 import wsInfo from '../test/fixtures/platforms/workstation/info.json';
 import wsSample from '../test/fixtures/platforms/workstation/sample.json';
 import Node, { NodeNotice } from './Node';
@@ -220,13 +221,13 @@ describe('Node page', () => {
       }));
       expect(meta()).toBe('agent.testNVIDIA GB10Driver 580.173.02CUDA 13.0Agent 9.9.9');
       const s = within(sheet);
-      expect(s.getByRole('heading', { name: 'Platform' })).toBeInTheDocument();
+      expect(s.getByRole('heading', { level: 2, name: 'Platform' })).toBeInTheDocument();
       expect(s.getByText('Linux')).toBeInTheDocument();
       expect(s.getByText('Test OS 99')).toBeInTheDocument();
       expect(s.getByText('9.99.0-1-test-kernel-with-a-long-build-suffix')).toBeInTheDocument();
       expect(s.getByText('nvml')).toBeInTheDocument();
       expect(s.getByText('1 GPU · NVIDIA GB10')).toBeInTheDocument();
-      expect(s.getByRole('heading', { name: 'NVIDIA' })).toBeInTheDocument();
+      expect(s.getByRole('heading', { level: 3, name: 'NVIDIA' })).toBeInTheDocument();
       expect(s.getByText('Driver').nextSibling).toHaveTextContent('580.173.02');
       expect(s.getByText('CUDA').nextSibling).toHaveTextContent('13.0');
       expect(s.getByText('NVML').nextSibling).toHaveTextContent('13.580.173.02');
@@ -343,6 +344,70 @@ describe('Node page', () => {
     it('offers no details while the node has not reported its info', () => {
       renderAt('/node/spark2');
       expect(screen.queryByRole('button', { name: 'Details' })).not.toBeInTheDocument();
+    });
+  });
+
+  describe('<h1> landmark and ?range= URL deep-linking', () => {
+    it('always renders exactly one <h1> landmark across normal, loading, setup, and not-found states', () => {
+      // Normal
+      const { unmount } = render(
+        <Router hook={memoryLocation({ path: '/node/spark2' }).hook}>
+          <Route path="/node/:id/:tab?" component={Node} />
+        </Router>,
+      );
+      expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+      expect(screen.getByRole('heading', { level: 1, name: 'spark2' })).toBeInTheDocument();
+      unmount();
+
+      // Setup (never connected)
+      useCluster.getState().setHello(hello([{ ...base, status: 'offline', last_sample_ts: null, info: null }]));
+      const setupView = render(
+        <Router hook={memoryLocation({ path: '/node/spark2' }).hook}>
+          <Route path="/node/:id/:tab?" component={Node} />
+        </Router>,
+      );
+      expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+      expect(screen.getByRole('heading', { level: 1, name: 'spark2' })).toBeInTheDocument();
+      setupView.unmount();
+
+      // Not found
+      const notFoundView = render(
+        <Router hook={memoryLocation({ path: '/node/missing-node' }).hook}>
+          <Route path="/node/:id/:tab?" component={Node} />
+        </Router>,
+      );
+      expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+      notFoundView.unmount();
+
+      // Loading (before cluster hello)
+      useCluster.setState({ cluster: null, order: [], nodes: {} });
+      render(
+        <Router hook={memoryLocation({ path: '/node/spark2' }).hook}>
+          <Route path="/node/:id/:tab?" component={Node} />
+        </Router>,
+      );
+      expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+      expect(screen.getByRole('heading', { level: 1, name: 'spark2' })).toBeInTheDocument();
+    });
+
+    it('syncs ?range= with usePrefs without clobbering sibling params and preserves query params on tab switch', async () => {
+      usePrefs.setState({ timeRange: 'live' });
+      const loc = memoryLocation({ path: '/node/spark2/gpu', searchPath: 'range=24h&foo=bar', record: true });
+      render(
+        <Router hook={loc.hook}>
+          <Route path="/node/:id/:tab?" component={Node} />
+        </Router>,
+      );
+      expect(usePrefs.getState().timeRange).toBe('24h');
+
+      act(() => {
+        usePrefs.getState().set({ timeRange: '1h' });
+      });
+      expect(loc.history.at(-1)).toBe('/node/spark2/gpu?range=1h&foo=bar');
+
+      await userEvent.click(screen.getByRole('tab', { name: 'Memory' }));
+      expect(loc.history.at(-1)).toBe('/node/spark2/memory?range=1h&foo=bar');
+      usePrefs.setState({ timeRange: 'live' });
     });
   });
 

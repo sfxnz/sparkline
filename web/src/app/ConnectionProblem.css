@@ -42,7 +42,7 @@
   border-radius: var(--radius-md);
   background: var(--fill-1);
   border: var(--hairline) solid var(--separator);
-  text-align: left;
+  text-align: start;
 }
 .conn-problem__details dt {
   font-size: var(--fs-caption);
@@ -57,3 +57,9 @@
 .conn-problem__actions { display: flex; flex-direction: column; align-items: center; gap: var(--space-3); margin-top: var(--space-6); }
 .conn-problem__countdown { font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--text-2); }
 .conn-problem__attempts { color: var(--text-3); }
+
+@media (max-width: 40rem) {
+  .conn-problem__card {
+    padding-inline: var(--space-5);
+  }
+}

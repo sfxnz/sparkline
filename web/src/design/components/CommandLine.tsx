@@ -33,7 +33,7 @@ export function CommandLine({ text, what = 'command', compact, prompt = true }: 
       {block ? (
         // Focusable so a snippet wider than its box scrolls with the keyboard.
         // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
-        <pre className="cmd__text" tabIndex={0} aria-label={what}><code>{text}</code></pre>
+        <pre className="cmd__text" tabIndex={0} role="region" aria-label={what}><code>{text}</code></pre>
       ) : (
         <>
           {prompt ? <span className="cmd__prompt" aria-hidden="true">$</span> : null}

@@ -1,7 +1,7 @@
 // /benchmarks/runs/:id — one run: live progress with telemetry overlaid, cancellation, then the completion moment,
 // results against the baseline, soak analysis, metadata, export, share card and delete.
-import { CircleSlash, Download, ImageDown, RotateCw, ScrollText, Square, Star, Trash2 } from 'lucide-react';
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { CircleSlash, Download, GitCompareArrows, ImageDown, RotateCw, ScrollText, Square, Star, Trash2 } from 'lucide-react';
+import { useEffect, useId, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { Link, useLocation } from 'wouter';
 import { AnimatedNumber } from '../../design/components/AnimatedNumber';
 import { ProblemBanner } from '../../design/components/Banner';
@@ -12,8 +12,9 @@ import { Panel } from '../../design/components/Panel';
 import { ProblemState } from '../../design/components/ProblemState';
 import { Skeleton } from '../../design/components/Skeleton';
 import { Table, type Column } from '../../design/components/Table';
+import { toast } from '../../design/components/Toast';
 import { useNow } from '../../design/useNow';
-import { benchApi, problemOf } from '../../lib/api';
+import { ApiError, benchApi, problemOf } from '../../lib/api';
 import type { BenchResult, BenchRun, BenchSpec, Problem } from '../../lib/types';
 import { useBench } from '../../store/bench';
 import { useCluster } from '../../store/cluster';
@@ -82,6 +83,7 @@ export function RunView({ id }: { id: string }) {
       };
       return (
         <div className="view">
+          <h1 className="visually-hidden">Benchmark run</h1>
           <BackLink />
           <Panel label="Benchmark run">
             <ProblemState
@@ -104,6 +106,7 @@ export function RunView({ id }: { id: string }) {
 function RunSkeleton() {
   return (
     <div className="view" aria-busy="true">
+      <h1 className="visually-hidden">Benchmark run</h1>
       <BackLink />
       <div className="bench-run__head">
         <Skeleton width={260} height={24} radius={8} />
@@ -189,6 +192,7 @@ function RunBody({ run, spec }: { run: BenchRun; spec: BenchSpec | undefined }) 
 
   return (
     <div className="view bench-run">
+      <h1 className="visually-hidden">{name} · Benchmark run</h1>
       <BackLink />
       <header className="bench-run__head">
         <div className="bench-run__titles">
@@ -452,10 +456,14 @@ function ResultsPanel({ run, regressionPct, onShare }: { run: BenchRun; regressi
     return undefined;
   });
   const [busy, setBusy] = useState(false);
+  const [exporting, setExporting] = useState<'json' | 'csv' | null>(null);
   const [problem, setProblem] = useState<Problem | null>(null);
   const multiNode = useMemo(() => new Set(run.results.map((r) => r.node_id)).size > 1, [run.results]);
   const marked = useMemo(() => modelledResults(run.results), [run.results]);
   const footnote = useId();
+  const baselineId = !run.baseline_for
+    ? (current?.id ?? (run.baseline_run_id && run.baseline_run_id !== run.id ? run.baseline_run_id : null))
+    : null;
 
   const setBaseline = () => {
     setBusy(true);
@@ -475,6 +483,44 @@ function ResultsPanel({ run, regressionPct, onShare }: { run: BenchRun; regressi
         setProblem(problemOf(e, 'set the baseline'));
       },
     );
+  };
+
+  const exportFile = async (e: MouseEvent<HTMLAnchorElement>, format: 'json' | 'csv') => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault();
+    if (exporting) return;
+    setExporting(format);
+    setProblem(null);
+    const url = benchApi.exportUrl(run.id, format);
+    try {
+      const res = await fetch(url, { credentials: 'same-origin' });
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        const kind = res.status === 401 ? 'unauthorized' : res.status >= 500 ? 'server' : 'client';
+        throw new ApiError(kind, res.status, `Export failed with status ${res.status}`, body);
+      }
+      const blob = await res.blob();
+      const cd = res.headers.get('content-disposition') ?? '';
+      const cdMatch = /filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i.exec(cd);
+      const filename = cdMatch?.[1] ? decodeURIComponent(cdMatch[1]) : `${run.bench_id}-${run.id}.${format}`;
+      const href = URL.createObjectURL(blob);
+      try {
+        const a = document.createElement('a');
+        a.href = href;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      } finally {
+        URL.revokeObjectURL(href);
+      }
+    } catch (err: unknown) {
+      const p = problemOf(err, `export the ${format.toUpperCase()} results`);
+      setProblem(p);
+      toast({ title: p.message, description: p.cause || p.fix, tone: 'crit' });
+    } finally {
+      setExporting(null);
+    }
   };
 
   const columns = useMemo<Column<BenchResult>[]>(
@@ -522,15 +568,33 @@ function ResultsPanel({ run, regressionPct, onShare }: { run: BenchRun; regressi
       flush
       actions={
         <div className="bench-res__actions">
+          {baselineId ? (
+            <Link href={`/benchmarks/compare?ids=${encodeURIComponent(baselineId)},${encodeURIComponent(run.id)}`} className="btn btn--secondary btn--sm">
+              <span className="btn__icon" aria-hidden="true"><GitCompareArrows /></span>
+              Compare with baseline
+            </Link>
+          ) : null}
           {succeeded && !run.baseline_for ? (
             <Button size="sm" variant="secondary" icon={<Star />} disabled={busy} onClick={setBaseline}>
               {busy ? 'Saving…' : 'Set as baseline'}
             </Button>
           ) : null}
-          <a className="btn btn--ghost btn--sm" href={benchApi.exportUrl(run.id, 'json')} download>
+          <a
+            className="btn btn--ghost btn--sm"
+            href={benchApi.exportUrl(run.id, 'json')}
+            download
+            aria-busy={exporting === 'json' || undefined}
+            onClick={(e) => { void exportFile(e, 'json'); }}
+          >
             <span className="btn__icon" aria-hidden="true"><Download /></span>JSON
           </a>
-          <a className="btn btn--ghost btn--sm" href={benchApi.exportUrl(run.id, 'csv')} download>
+          <a
+            className="btn btn--ghost btn--sm"
+            href={benchApi.exportUrl(run.id, 'csv')}
+            download
+            aria-busy={exporting === 'csv' || undefined}
+            onClick={(e) => { void exportFile(e, 'csv'); }}
+          >
             <span className="btn__icon" aria-hidden="true"><Download /></span>CSV
           </a>
           {succeeded ? <Button size="sm" variant="ghost" icon={<ImageDown />} onClick={onShare}>Share card</Button> : null}

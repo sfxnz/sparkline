@@ -149,6 +149,12 @@ describe('Memory tab by memory model', () => {
     expect(within(table).queryByRole('columnheader', { name: /^Total/ })).not.toBeInTheDocument();
     expect(within(table).getByRole('columnheader', { name: /Resident \(RSS\)/ })).toHaveAttribute('aria-sort', 'descending');
     expect(screen.getByRole('region', { name: 'Top memory consumers' })).toHaveTextContent('GPU memory sits on each card');
+    const emptyCells = table.querySelectorAll('.nproc__none');
+    expect(emptyCells.length).toBeGreaterThan(0);
+    for (const cell of emptyCells) {
+      expect(cell).not.toHaveAttribute('aria-label');
+      expect(cell.querySelector('.visually-hidden')).toHaveTextContent('none');
+    }
   });
 
   it('holds a skeleton for each VRAM bar until the first sample', () => {
@@ -224,6 +230,27 @@ describe('Memory tab by memory model', () => {
     open({ ...(oldAgentInfo as unknown as NodeInfo), node_id: NODE }, oldAgentSample);
     gb10Strings();
     expect(screen.getByRole('list', { name: 'Memory breakdown' })).toHaveTextContent('GPU-allocated80.0 GiB');
+  });
+
+  it('suppresses cramped < 12% bracket labels while keeping >= 12% labels and full legend', () => {
+    // Low utilisation: 8% used (< 12%), 92% available (>= 12%)
+    const lowUsed = sample(0);
+    lowUsed.mem = { ...lowUsed.mem, total: 100 * GiB, available: 92 * GiB, used: 8 * GiB, cache: 2 * GiB, anon: 4 * GiB, shmem: 1 * GiB, kernel: 2 * GiB, other: 1 * GiB };
+    open(info([]), lowUsed);
+    let groups = document.querySelectorAll('.membar__group');
+    expect(groups).toHaveLength(2);
+    expect(groups[0]?.textContent.trim()).toBe('');
+    expect(groups[1]?.textContent).toContain('Available');
+    expect(screen.getByRole('list', { name: 'Memory breakdown' })).toHaveTextContent('Processes');
+
+    // High utilisation: 92% used (>= 12%), 8% available (< 12%)
+    const lowAvail = sample(0);
+    lowAvail.mem = { ...lowAvail.mem, total: 100 * GiB, available: 8 * GiB, used: 92 * GiB, cache: 2 * GiB, anon: 80 * GiB, shmem: 4 * GiB, kernel: 4 * GiB, other: 4 * GiB };
+    cleanupAndOpen(info([]), lowAvail);
+    groups = document.querySelectorAll('.membar__group');
+    expect(groups).toHaveLength(2);
+    expect(groups[0]?.textContent).toContain('In use');
+    expect(groups[1]?.textContent.trim()).toBe('');
   });
 });
 

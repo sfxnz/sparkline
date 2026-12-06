@@ -23,6 +23,47 @@ function canRefreshNow(): boolean {
   return st !== 'offline' && st !== 'unauthorized' && st !== 'reconnecting';
 }
 
+function flushTickers(): void {
+  if (!canRefreshNow()) return;
+  const callbacks: (() => void)[] = [];
+  for (const t of tickers.values()) {
+    for (const f of t.views) callbacks.push(f);
+  }
+  for (const f of callbacks) f();
+}
+
+let recoveryActive = false;
+let offConnRecovery: (() => void) | null = null;
+let wasHidden = false;
+
+const onVisibilityRecovery = () => {
+  if (typeof document === 'undefined') return;
+  const hidden = document.hidden;
+  if (wasHidden && !hidden) flushTickers();
+  wasHidden = hidden;
+};
+
+function syncRecoveryListeners(): void {
+  const need = tickers.size > 0;
+  if (need && !recoveryActive) {
+    recoveryActive = true;
+    wasHidden = typeof document !== 'undefined' && document.hidden;
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibilityRecovery);
+    let prevStatus = useConnection.getState().status;
+    offConnRecovery = useConnection.subscribe((s) => {
+      const next = s.status;
+      const wasDown = prevStatus === 'offline' || prevStatus === 'reconnecting' || prevStatus === 'unauthorized';
+      prevStatus = next;
+      if (wasDown && next === 'live') flushTickers();
+    });
+  } else if (!need && recoveryActive) {
+    recoveryActive = false;
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityRecovery);
+    offConnRecovery?.();
+    offConnRecovery = null;
+  }
+}
+
 export function joinHistoryRefresh(range: HistoryRange, refresh: () => void): () => void {
   let ticker = tickers.get(range);
   if (!ticker) {
@@ -31,18 +72,20 @@ export function joinHistoryRefresh(range: HistoryRange, refresh: () => void): ()
       views,
       timer: setInterval(() => {
         if (!canRefreshNow()) return;
-        views.forEach((f) => { f(); });
+        for (const f of [...views]) f();
       }, historyRefreshMs(range)),
     };
     tickers.set(range, ticker);
   }
   const { views, timer } = ticker;
   views.add(refresh);
+  syncRecoveryListeners();
   return () => {
-    views.delete(refresh);
+    if (!views.delete(refresh)) return;
     if (views.size) return;
     clearInterval(timer);
     if (tickers.get(range) === ticker) tickers.delete(range);
+    syncRecoveryListeners();
   };
 }
 

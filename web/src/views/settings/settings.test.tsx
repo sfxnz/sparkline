@@ -1,7 +1,11 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { Router } from 'wouter';
+import { memoryLocation } from 'wouter/memory-location';
+import { clearToasts, ToastProvider } from '../../design/components/Toast';
 import type { ConsoleSettings, NodeInfo, NodeState } from '../../lib/types';
 import { useCluster } from '../../store/cluster';
+import { confirmDiscardIfDirty, hasUnsavedChanges, resolveDirtyPrompt, useUi } from '../../store/ui';
 import gb10Info from '../../test/fixtures/platforms/gb10/info.json';
 import wsInfo from '../../test/fixtures/platforms/workstation/info.json';
 import Settings from '../Settings';
@@ -10,12 +14,36 @@ import { DataSection } from './DataSection';
 import { PrometheusSection, scrapeConfig } from './PrometheusSection';
 
 const node = (id: string, status: NodeState['status']): NodeState => ({ node_id: id, url: '', status, since: 0, last_sample_ts: null, error: null, info: null, next_retry_ts: null });
+const defaultSettings: ConsoleSettings = { energy_rate_per_kwh: 0.28, currency: '£', stale_after_s: 5, offline_after_s: 30, regression_pct: 5 };
+
+function mockSettingsFetch(initial: ConsoleSettings = defaultSettings) {
+  const puts: ConsoleSettings[] = [];
+  const spy = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+    const url = typeof input === 'string' ? input : '';
+    if (url === '/api/v1/settings' && (!init?.method || init.method === 'GET')) {
+      return Promise.resolve(new Response(JSON.stringify(initial), { status: 200, headers: { 'content-type': 'application/json' } }));
+    }
+    if (url === '/api/v1/settings' && init?.method === 'PUT') {
+      const body = JSON.parse(init.body as string) as ConsoleSettings;
+      puts.push(body);
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } }));
+    }
+    return Promise.resolve(new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } }));
+  });
+  return { spy, puts };
+}
+
+afterEach(() => {
+  clearToasts();
+  resolveDirtyPrompt(false);
+  useUi.setState({ guideWanted: false, guideLeft: null });
+  vi.restoreAllMocks();
+});
 
 describe('Clear history', () => {
   beforeEach(() => {
     useCluster.setState({ order: ['spark1', 'spark3'], nodes: { spark1: node('spark1', 'online'), spark3: node('spark3', 'offline') } });
   });
-  afterEach(() => { vi.restoreAllMocks(); });
 
   it('states consequences, requires typing the node name, then calls DELETE with confirm', async () => {
     const user = userEvent.setup();
@@ -61,8 +89,72 @@ describe('About', () => {
     expect(within(screen.getByRole('row', { name: /^spark1 / })).getByRole('cell', { name: 'NVIDIA GB10' })).toBeInTheDocument();
     expect(within(screen.getByRole('row', { name: /^ws1 / })).getByRole('cell', { name: '4× NVIDIA RTX 6000 Ada Generation' })).toBeInTheDocument();
   });
-});
 
+  it('awaits reopenGuide() before navigating to overview, and surfaces errors + toast on failure', async () => {
+    const user = userEvent.setup();
+    let resolvePut!: () => void;
+    let mode: 'pending' | 'fail' = 'pending';
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : '';
+      if (url === '/api/v1/onboarding' && init?.method === 'PUT') {
+        if (mode === 'fail') {
+          return new Response(JSON.stringify({ detail: 'onboarding locked' }), { status: 500, headers: { 'content-type': 'application/json' } });
+        }
+        await new Promise<void>((r) => { resolvePut = r; });
+        return new Response(JSON.stringify({ started: 1, finished: null, reopened: true, seen: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+
+    useCluster.setState({
+      cluster: { nodes: [], settings: defaultSettings, demo: false, version: '0.5.0', server_time: 100 },
+      onboarding: { started: 1, finished: 10, reopened: false, seen: [] },
+      order: [],
+      nodes: {},
+    });
+
+    const loc = memoryLocation({ path: '/settings', record: true });
+    const view = render(
+      <ToastProvider>
+        <Router hook={loc.hook}>
+          <AboutSection />
+        </Router>
+      </ToastProvider>,
+    );
+
+    const btn = screen.getByRole('button', { name: 'Open getting started' });
+    await user.click(btn);
+    // Must not navigate until reopenGuide() resolves.
+    expect(loc.history.at(-1)).toBe('/settings');
+    expect(btn).toBeDisabled();
+
+    resolvePut();
+    await waitFor(() => { expect(loc.history.at(-1)).toBe('/'); });
+
+    // Now verify error handling when reopenGuide() fails (rolls back finished state).
+    view.unmount();
+    mode = 'fail';
+    useCluster.setState({
+      cluster: { nodes: [], settings: defaultSettings, demo: false, version: '0.5.0', server_time: 100 },
+      onboarding: { started: 1, finished: 10, reopened: false, seen: [] },
+      order: [],
+      nodes: {},
+    });
+    const failLoc = memoryLocation({ path: '/settings', record: true });
+    render(
+      <ToastProvider>
+        <Router hook={failLoc.hook}>
+          <AboutSection />
+        </Router>
+      </ToastProvider>,
+    );
+    await user.click(screen.getByRole('button', { name: 'Open getting started' }));
+    await waitFor(() => { expect(screen.getByText('Could not reopen guide')).toBeInTheDocument(); });
+    expect(screen.getByRole('button', { name: 'Open getting started' })).toBeEnabled();
+    expect(failLoc.history.at(-1)).toBe('/settings');
+  });
+});
 
 describe('Prometheus', () => {
   it('writes the scrape job for this console, as the README does', () => {
@@ -108,9 +200,94 @@ describe('Prometheus', () => {
   });
 });
 
-describe('Server settings concurrency and in-flight edits', () => {
-  afterEach(() => { vi.restoreAllMocks(); });
+describe('Settings landmarks, deep linking, dirty guard, and forms', () => {
+  it('renders a semantic <h1> heading and enforces maxLength=8 with FormField validation on Currency', async () => {
+    const user = userEvent.setup();
+    mockSettingsFetch();
+    render(<Settings />);
 
+    expect(screen.getByRole('heading', { level: 1, name: 'Settings' })).toBeInTheDocument();
+
+    const currencyInput = await screen.findByLabelText('Currency');
+    expect(currencyInput).toHaveAttribute('maxLength', '8');
+
+    await user.clear(currencyInput);
+    expect(currencyInput).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('alert')).toHaveTextContent('Enter a currency symbol or code, for example £ or EUR.');
+  });
+
+  it('deep-links via ?section=<section> by scrolling, focusing, and highlighting the target panel', async () => {
+    const scrolled = vi.fn();
+    Element.prototype.scrollIntoView = scrolled;
+    mockSettingsFetch();
+    const loc = memoryLocation({ path: '/settings', searchPath: 'section=energy', record: true });
+
+    render(
+      <Router hook={loc.hook}>
+        <Settings />
+      </Router>,
+    );
+
+    const energyRegion = await screen.findByRole('region', { name: 'Energy' });
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 2, name: 'Energy' })).toHaveFocus();
+    });
+    expect(energyRegion).toHaveClass('set-panel--highlight');
+    expect(scrolled).toHaveBeenCalled();
+  });
+
+  it('registers unsaved server edits in ui dirty guard and clears on Revert or unmount', async () => {
+    const user = userEvent.setup();
+    mockSettingsFetch();
+    const view = render(<Settings />);
+
+    const rateInput = await screen.findByLabelText('Electricity price');
+    expect(hasUnsavedChanges()).toBe(false);
+
+    await user.clear(rateInput);
+    await user.type(rateInput, '0.35');
+    expect(hasUnsavedChanges()).toBe(true);
+
+    const proceed = vi.fn();
+    confirmDiscardIfDirty(proceed);
+    expect(proceed).not.toHaveBeenCalled();
+    expect(useUi.getState().dirtyPrompt).toMatchObject({ open: true, label: 'Settings' });
+    act(() => { resolveDirtyPrompt(false); });
+
+    const energyRegion = screen.getByRole('region', { name: 'Energy' });
+    await user.click(within(energyRegion).getByRole('button', { name: 'Revert' }));
+    expect(hasUnsavedChanges()).toBe(false);
+
+    await user.clear(rateInput);
+    await user.type(rateInput, '0.42');
+    expect(hasUnsavedChanges()).toBe(true);
+    view.unmount();
+    expect(hasUnsavedChanges()).toBe(false);
+  });
+
+  it('submits server settings when pressing Enter inside an input and emits a polite toast', async () => {
+    const user = userEvent.setup();
+    const { puts } = mockSettingsFetch();
+    render(
+      <ToastProvider>
+        <Settings />
+      </ToastProvider>,
+    );
+
+    const regInput = await screen.findByLabelText('Regression threshold');
+    await user.clear(regInput);
+    await user.type(regInput, '8{Enter}');
+
+    await waitFor(() => { expect(puts).toHaveLength(1); });
+    expect(puts[0]).toMatchObject({ regression_pct: 8 });
+    expect(await screen.findByText('Benchmark settings saved')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(within(screen.getByRole('region', { name: 'Benchmarks' })).getByText('Saved')).toBeInTheDocument();
+    });
+  });
+});
+
+describe('Server settings concurrency and in-flight edits', () => {
   it('serializes concurrent section saves so later saves merge onto latest state, and preserves in-flight edits', async () => {
     const user = userEvent.setup();
     const initial: ConsoleSettings = { energy_rate_per_kwh: 0.28, currency: '£', stale_after_s: 5, offline_after_s: 30, regression_pct: 5 };

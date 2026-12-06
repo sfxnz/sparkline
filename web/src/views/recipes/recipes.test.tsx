@@ -1,11 +1,13 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useCluster } from '../../store/cluster';
 import { useConnection } from '../../store/connection';
 import { dispatch } from '../../store/session';
 import { useServes } from '../../store/serve';
 import Recipes from '../Recipes';
 import { BASALT, BLOCKED, LUMEN, NEW_SHA, nodeState, preflight, QUARTZ, RATE_LIMITED, serve, SHA, VIEW, WARNING } from './fixtures';
-import { commandText, serveAddress } from './model';
+import { commandText, recentEndedServes, serveAddress, shownServes, swapAssignmentRank } from './model';
 
 type Answer = { status?: number; body: unknown } | Promise<never>;
 type Routes = Record<string, Answer | (() => Answer)>;
@@ -42,11 +44,18 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.unstubAllGlobals();
+  window.history.replaceState(null, '', '/');
+  useCluster.setState({ cluster: null, order: [], nodes: {} });
   useServes.setState({ serves: {} });
   useConnection.setState({ status: 'connecting', everLive: false });
 });
 
 describe('the recipe list', () => {
+  it('exposes a semantic <h1> heading', async () => {
+    consoleWith(LIST);
+    render(<Recipes />);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Recipes' })).toBeInTheDocument();
+  });
   it('says it is loading, then shows what each recipe serves and needs, with a link to its repository', async () => {
     consoleWith(LIST);
     render(<Recipes />);
@@ -367,5 +376,83 @@ describe('serveAddress', () => {
   it('falls back to the node id when the node has no usable URL', () => {
     expect(serveAddress(s)).toBe('http://spark1:8000/v1');
     expect(serveAddress(s, 'not a url')).toBe('http://spark1:8000/v1');
+  });
+});
+
+describe('workflow deep links, URL filters, recent serves and rank swaps', () => {
+  it('links RecipeCard to /fit?repo= and active ServePanel to /benchmarks?configure=1&node=', async () => {
+    consoleWith({ ...LIST, 'GET /api/v1/serves': { body: [serve({ status: 'serving', phase: '' })] } });
+    render(<Recipes />);
+    const lumen = await card('Lumen 7B NVFP4');
+    expect(within(lumen).getByRole('link', { name: 'Check fit' })).toHaveAttribute('href', '/fit?repo=example-labs%2FLumen-7B-NVFP4');
+
+    const panel = await screen.findByRole('region', { name: 'Quartz 70B' });
+    expect(within(panel).getByRole('link', { name: 'Run benchmark' })).toHaveAttribute('href', '/benchmarks?configure=1&node=spark1');
+  });
+
+  it('supports ?q= and ?family= URL filtering', async () => {
+    window.history.replaceState(null, '', '/recipes?q=Quartz&family=Quartz');
+    consoleWith(LIST);
+    render(<Recipes />);
+    expect(await card('Quartz 70B')).toBeInTheDocument();
+    expect(screen.queryByRole('article', { name: 'Lumen 7B NVFP4' })).not.toBeInTheDocument();
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Clear recipe search' }));
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Filter by family' }), 'Lumen');
+    expect(await card('Lumen 7B NVFP4')).toBeInTheDocument();
+    expect(screen.queryByRole('article', { name: 'Quartz 70B' })).not.toBeInTheDocument();
+    expect(window.location.search).toContain('family=Lumen');
+  });
+
+  it('keeps a recent failed serve visible even after a newer serve starts, and keeps older serves inspectable under Recent serves', async () => {
+    const failed = serve({ id: 'fail1', name: 'Lumen 7B NVFP4', status: 'failed', created_ts: 40, finished_ts: 45 });
+    const older = serve({ id: 'old1', name: 'Basalt 120B', status: 'stopped', created_ts: 10, finished_ts: 15 });
+    const active = serve({ id: 'run1', name: 'Quartz 70B', status: 'serving', created_ts: 60 });
+
+    expect(shownServes({ fail1: failed, old1: older, run1: active }).map((s) => s.id)).toEqual(['run1', 'fail1']);
+    expect(recentEndedServes({ fail1: failed, old1: older, run1: active }).map((s) => s.id)).toEqual(['old1']);
+
+    consoleWith({ ...LIST, 'GET /api/v1/serves': { body: [older, failed, active] } });
+    render(<Recipes />);
+    expect(await screen.findByRole('region', { name: 'Quartz 70B' })).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Lumen 7B NVFP4' })).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Basalt 120B' })).not.toBeInTheDocument();
+
+    const user = userEvent.setup();
+    await user.click(screen.getByText('Recent serves (1)'));
+    expect(await screen.findByRole('region', { name: 'Basalt 120B' })).toBeInTheDocument();
+  });
+
+  it('allows swapping Head/Worker ranks and surplus eligible nodes in ServeDialog', async () => {
+    expect(swapAssignmentRank({ spark1: 0, spark2: 1 }, 0, 'spark2')).toEqual({ spark1: 1, spark2: 0 });
+    expect(swapAssignmentRank({ spark1: 0, spark2: 1 }, 1, 'spark3')).toEqual({ spark1: 0, spark3: 1 });
+
+    useCluster.setState({
+      order: ['spark1', 'spark2', 'spark3'],
+      nodes: {
+        spark1: { node_id: 'spark1', url: '', status: 'online', since: 0, last_sample_ts: 1, error: null, info: null, next_retry_ts: null },
+        spark2: { node_id: 'spark2', url: '', status: 'online', since: 0, last_sample_ts: 1, error: null, info: null, next_retry_ts: null },
+        spark3: { node_id: 'spark3', url: '', status: 'online', since: 0, last_sample_ts: 1, error: null, info: null, next_retry_ts: null },
+      },
+    });
+    const calls = consoleWith({ ...LIST, [PREFLIGHT]: { body: preflight() }, 'POST /api/v1/serves': { status: 201, body: serve({ head: 'spark2' }) } });
+    render(<Recipes />);
+    const dialog = await openDialog();
+    await within(dialog).findByText(SHA.slice(0, 7));
+
+    const user = userEvent.setup();
+    await user.selectOptions(within(dialog).getByRole('combobox', { name: 'Head (rank 0)' }), 'spark2');
+    await user.selectOptions(within(dialog).getByRole('combobox', { name: 'Worker (rank 1)' }), 'spark3');
+    expect(within(dialog).getByText('Assignments updated; starting uses the ranks shown above.')).toBeInTheDocument();
+
+    await user.click(startButton(dialog));
+    await screen.findByRole('region', { name: 'Quartz 70B' });
+    expect(calls.find((c) => c.key === 'POST /api/v1/serves')?.body).toEqual({
+      repo: QUARTZ.repo,
+      sha: SHA,
+      assignments: { spark2: 0, spark3: 1 },
+      confirm: true,
+    });
   });
 });

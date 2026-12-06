@@ -1,6 +1,7 @@
 import { Activity, Bell, Blend, BookOpen, Compass, CornerDownLeft, Gauge, Keyboard, LayoutGrid, Lightbulb, Monitor, PanelLeft, Scale, Search, Server, Settings, SunMoon, type LucideIcon } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
 import { useLocation } from 'wouter';
+import { Button } from '../design/components/Button';
 import { Dialog } from '../design/components/Dialog';
 import { Kbd } from '../design/components/Kbd';
 import { benchApi } from '../lib/api';
@@ -13,7 +14,7 @@ import { useCluster } from '../store/cluster';
 import { reopenGuide } from '../store/guide';
 import { usePrefs } from '../store/prefs';
 import { onSessionChange } from '../store/session';
-import { useUi } from '../store/ui';
+import { confirmDiscardIfDirty, useUi } from '../store/ui';
 import { NODE_TABS, paths, type NodeTab } from './routes';
 import './CommandPalette.css';
 
@@ -67,7 +68,7 @@ function useCatalog(): BenchSpec[] {
 }
 
 function useCommands(query: string): Command[] {
-  const [, navigate] = useLocation();
+  const [location, navigate] = useLocation();
   const order = useCluster((s) => s.order);
   const nodes = useCluster((s) => s.nodes);
   const theme = usePrefs((s) => s.theme);
@@ -82,13 +83,17 @@ function useCommands(query: string): Command[] {
   const typing = query.trim() !== '';
 
   return useMemo(() => {
-    const go = (to: string) => () => { navigate(to); };
+    const go = (to: string) => () => {
+      const currentFull = `${location}${typeof window !== 'undefined' ? window.location.search : ''}`;
+      if (to === currentFull) return;
+      confirmDiscardIfDirty(() => { navigate(to); });
+    };
     const cmds: Command[] = [
       { id: 'go-overview', group: 'Go to', label: 'Overview', icon: LayoutGrid, hint: 'G O', run: go(paths.overview) },
       { id: 'go-alerts', group: 'Go to', label: 'Alerts', keywords: 'events timeline rules', icon: Bell, hint: 'G A', run: go(paths.alerts) },
       { id: 'go-benchmarks', group: 'Go to', label: 'Benchmarks', keywords: 'bench runs results', icon: Gauge, hint: 'G B', run: go(paths.benchmarks) },
-      { id: 'go-recommendations', group: 'Go to', label: 'Recommendations', keywords: 'community settings tune cooler quieter memory', icon: Lightbulb, run: go(paths.recommendations) },
-      { id: 'go-fit', group: 'Go to', label: 'Will it fit?', keywords: 'model memory estimate context hugging face', icon: Scale, run: go(paths.fit) },
+      { id: 'go-recommendations', group: 'Go to', label: 'Recommendations', keywords: 'community settings tune cooler quieter memory', icon: Lightbulb, hint: 'G C', run: go(paths.recommendations) },
+      { id: 'go-fit', group: 'Go to', label: 'Will it fit?', keywords: 'model memory estimate context hugging face', icon: Scale, hint: 'G F', run: go(paths.fit) },
       { id: 'go-recipes', group: 'Go to', label: 'Recipes', keywords: 'serve model github', icon: BookOpen, hint: 'G R', run: go(paths.recipes) },
       { id: 'go-settings', group: 'Go to', label: 'Settings', keywords: 'preferences energy rate', icon: Settings, hint: 'G S', run: go(paths.settings) },
     ];
@@ -119,9 +124,25 @@ function useCommands(query: string): Command[] {
       { id: 'act-shortcuts', group: 'Actions', label: 'Keyboard shortcuts', keywords: 'help keys', icon: Keyboard, hint: '?', run: () => { setHelp(true); } },
       { id: 'act-single-keys', group: 'Actions', label: singleKeys ? 'Turn off single-key shortcuts' : 'Turn on single-key shortcuts', keywords: 'keyboard keys speech accessibility', icon: Keyboard, run: () => { setPrefs({ singleKeyShortcuts: !singleKeys }); } },
     );
-    if (hasGuide) cmds.push({ id: 'act-guide', group: 'Actions', label: 'Open getting started', keywords: 'guide welcome onboarding tour help first steps', icon: Compass, run: () => { void reopenGuide(); navigate(paths.overview); } });
+    if (hasGuide) {
+      cmds.push({
+        id: 'act-guide',
+        group: 'Actions',
+        label: 'Open getting started',
+        keywords: 'guide welcome onboarding tour help first steps',
+        icon: Compass,
+        run: () => {
+          const openOverviewGuide = () => {
+            void reopenGuide();
+            if (location !== paths.overview) navigate(paths.overview);
+          };
+          if (location === paths.overview) openOverviewGuide();
+          else confirmDiscardIfDirty(openOverviewGuide);
+        },
+      });
+    }
     return cmds;
-  }, [hasGuide, order, nodes, theme, reduceTransparency, collapsed, singleKeys, navigate, setPrefs, cycleTheme, setHelp, specs, typing]);
+  }, [hasGuide, order, nodes, theme, reduceTransparency, collapsed, singleKeys, location, navigate, setPrefs, cycleTheme, setHelp, specs, typing]);
 }
 
 /** ⌘K / Ctrl+K palette: combobox + listbox with grouped options and fuzzy filtering. */
@@ -133,7 +154,7 @@ export function CommandPalette() {
   return (
     <Dialog open={open} onClose={close} title="Command palette" hideTitle size="md" initialFocus={inputRef} className="palette">
       {/* Mounted only while open, so the query starts empty each time. */}
-      <PaletteBody close={close} inputRef={inputRef} />
+      {open ? <PaletteBody close={close} inputRef={inputRef} /> : null}
     </Dialog>
   );
 }
@@ -199,7 +220,7 @@ function PaletteBody({ close, inputRef }: { close: () => void; inputRef: RefObje
           ref={inputRef}
           className="palette__input"
           role="combobox"
-          aria-expanded="true"
+          aria-expanded={flat.length > 0}
           aria-controls={listId}
           aria-autocomplete="list"
           aria-activedescendant={currentId}
@@ -212,8 +233,11 @@ function PaletteBody({ close, inputRef }: { close: () => void; inputRef: RefObje
           spellCheck={false}
         />
         <Kbd>esc</Kbd>
+        <Button variant="ghost" size="sm" className="palette__cancel" onClick={close}>
+          Cancel
+        </Button>
       </div>
-      <ul id={listId} role="listbox" aria-label="Results" className="palette__list">
+      <ul id={listId} role="listbox" aria-label="Results" className="palette__list" tabIndex={-1}>
         {groups.map(([group, cs], gi) => (
           <li key={group} role="presentation">
             {/* Index-based id: group names contain spaces, which would split an IDREF list. */}

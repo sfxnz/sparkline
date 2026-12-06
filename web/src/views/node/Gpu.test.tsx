@@ -621,3 +621,53 @@ describe('GPU processes panel while the node cannot tell which processes use its
     expect(within(panel()).getByText('No processes are using the GPU right now.')).toBeInTheDocument();
   });
 });
+
+describe('Collapsible per-GPU cards and jump bar when gpus.length >= 4', () => {
+  it('renders jump bar and collapsible cards on a 4-GPU node and supports Collapse all / Expand all', async () => {
+    show(workstation);
+    const nav = screen.getByRole('navigation', { name: 'GPU quick jump' });
+    expect(within(nav).getByRole('button', { name: 'All GPUs charts' })).toBeInTheDocument();
+    const toggle0 = screen.getByRole('button', { name: 'Collapse GPU 0' });
+    expect(toggle0).toHaveAttribute('aria-expanded', 'true');
+
+    await userEvent.click(toggle0);
+    expect(screen.getByRole('button', { name: 'Expand GPU 0' })).toHaveAttribute('aria-expanded', 'false');
+    expect(within(section(0)).queryByText('SM clock', { selector: '.stat__label' })).not.toBeInTheDocument();
+    expect(within(section(0)).getByText(/Util \d+%/)).toBeInTheDocument();
+
+    await userEvent.click(within(nav).getByRole('button', { name: 'Expand all' }));
+    expect(screen.getByRole('button', { name: 'Collapse GPU 0' })).toHaveAttribute('aria-expanded', 'true');
+
+    await userEvent.click(within(nav).getByRole('button', { name: 'Collapse all' }));
+    for (const g of workstation.info.gpus) {
+      expect(screen.getByRole('button', { name: `Expand GPU ${g.index}` })).toHaveAttribute('aria-expanded', 'false');
+    }
+  });
+
+  it('defaults per-GPU cards to collapsed on an 8-GPU host and expands a card when jumped to', async () => {
+    const gpus8 = Array.from({ length: 8 }, (_, i) => gpuInfo(i, `NVIDIA H100`, 'nvidia', 'nvml'));
+    const info8: NodeInfo = { ...workstation.info, node_id: 'h8', gpus: gpus8 };
+    const sample8: Sample = {
+      ...workstation.sample,
+      node_id: 'h8',
+      gpu: gpus8.map((g) => reading(g.index, 50 + g.index, 60 + g.index, 200 + g.index)),
+    };
+    const scrolled: Element[] = [];
+    Element.prototype.scrollIntoView = function (this: Element) { scrolled.push(this); };
+    try {
+      show({ info: info8, sample: sample8 });
+      const nav = screen.getByRole('navigation', { name: 'GPU quick jump' });
+      expect(screen.getByRole('heading', { name: 'All GPUs' })).toBeInTheDocument();
+      for (const g of gpus8) {
+        expect(screen.getByRole('button', { name: `Expand GPU ${g.index}` })).toHaveAttribute('aria-expanded', 'false');
+      }
+
+      await userEvent.click(within(nav).getByRole('button', { name: 'GPU 5' }));
+      expect(screen.getByRole('button', { name: 'Collapse GPU 5' })).toHaveAttribute('aria-expanded', 'true');
+      expect(stat(section(5), 'Utilisation')).toHaveTextContent('55%');
+      expect(scrolled).toContain(section(5));
+    } finally {
+      Reflect.deleteProperty(Element.prototype, 'scrollIntoView');
+    }
+  });
+});

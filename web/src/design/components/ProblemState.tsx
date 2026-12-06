@@ -51,7 +51,7 @@ export function ProblemState({ message, cause, fix, onRetry, retryLabel = 'Retry
           </Button>
         </div>
       ) : null}
-      {footnote ? <p className="state__footnote">{footnote}</p> : null}
+      {footnote ? <div className="state__footnote">{footnote}</div> : null}
     </div>
   );
 }

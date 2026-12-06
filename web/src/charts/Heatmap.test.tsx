@@ -1,8 +1,11 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import sampleJson from '../test/fixtures/sample.json';
 import type { CoreInfo, Sample } from '../lib/types';
+import { formatClock } from '../lib/format';
+import { useCluster } from '../store/cluster';
+import { useConnection } from '../store/connection';
 import { LiveStore } from '../store/live';
-import { cellEdges, Heatmap } from './Heatmap';
+import { cellEdges, computeHeatmapLayout, Heatmap } from './Heatmap';
 
 const base = sampleJson as unknown as Sample;
 const mk = (ts: number, util: number): Sample => ({ ...base, node_id: 'spark1', ts, cpu: { ...base.cpu, per_core: [util, util, util] } });
@@ -104,5 +107,119 @@ describe('cellEdges', () => {
   it('centres history buckets on their timestamp and spans the full bucket width', () => {
     const e = cellEdges([1000, 1180, 1360], 180, 'center', (t) => t / 10, 0, 1e9);
     expect([e[0], e[1], e[2], e[3], e[4], e[5]]).toEqual([91, 109, 109, 127, 127, 145]);
+  });
+});
+
+describe('M4 Heatmap layout, pointer/tap inspection & offline freeze', () => {
+  const core = (id: number, kind: CoreInfo['kind']): CoreInfo => ({ id, kind, model: null, max_mhz: null, cluster: null });
+
+  beforeEach(() => {
+    useConnection.setState({ status: 'live', everLive: true });
+    useCluster.setState({
+      clockOffset: 0,
+      nodes: { spark1: { node_id: 'spark1', url: '', status: 'online', since: 0, last_sample_ts: null, error: null, info: null, next_retry_ts: null } },
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('expands LABEL_W for 3-digit core IDs at desktop and stacks group headers on narrow 390px screens', () => {
+    const rows = [
+      { core: core(128, 'performance'), group: { kind: 'performance' as const, name: 'Performance', cores: [] } },
+      { core: core(129, 'efficiency'), group: { kind: 'efficiency' as const, name: 'Efficiency', cores: [] } },
+    ];
+    const measure = (s: string) => s.length * 7;
+    const desktop = computeHeatmapLayout(rows, 13, 1, 600, measure);
+    expect(desktop.stackedGroups).toBe(false);
+    // Performance (11*7=77) + 12 gap + 128 (3*7=21) + 8 pad = 118 > 92
+    expect(desktop.labelW).toBeGreaterThanOrEqual(77 + 12 + 21 + 8);
+
+    const mobile = computeHeatmapLayout(rows, 13, 1, 240, measure);
+    expect(mobile.stackedGroups).toBe(true);
+    expect(mobile.headerYs.map((h) => h.name)).toEqual(['Performance', 'Efficiency']);
+    expect(mobile.labelW).toBeLessThan(desktop.labelW);
+  });
+
+  it('inspects cells on pointer hover and tap/click inside .heatmap__foot', () => {
+    const ctx = new Proxy({}, { get: () => () => undefined, set: () => true });
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(ctx as CanvasRenderingContext2D);
+    vi.spyOn(HTMLCanvasElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      left: 0, top: 0, right: 600, bottom: 39, width: 600, height: 39, x: 0, y: 0, toJSON: () => ({}),
+    });
+    vi.stubGlobal('ResizeObserver', class {
+      private readonly cb: ResizeObserverCallback;
+      constructor(cb: ResizeObserverCallback) { this.cb = cb; }
+      observe() { this.cb([{ contentRect: { width: 600 } } as ResizeObserverEntry], this as unknown as ResizeObserver); }
+      disconnect() {}
+    });
+
+    const t0 = Math.floor(Date.now() / 1000);
+    const expectedTime = formatClock(t0);
+    const data = {
+      ts: [t0 - 120, t0 - 60, t0],
+      values: [
+        [10, 20, 30],
+        [40, 50, 60],
+        [70, 80, 90],
+      ],
+      stepS: 60,
+    };
+    const { container } = render(<Heatmap node="spark1" cores={cores} windowS={180} data={data} cellAlign="end" />);
+    const wrap = screen.getByRole('img');
+    const foot = container.querySelector('.heatmap__foot');
+    expect(foot).toBeTruthy();
+
+    // Pointer hover over row 1 (y=18) near the right edge (latest sample x=595)
+    fireEvent.pointerMove(wrap, { clientX: 595, clientY: 18, pointerType: 'mouse' });
+    expect(foot).toHaveTextContent(`Core 1 · Performance · ${expectedTime} · 60%`);
+
+    // Pointer leave clears hover readout
+    fireEvent.pointerLeave(wrap);
+    expect(foot?.querySelector('.heatmap__readout')).toHaveTextContent('');
+
+    // Click/tap pins cell readout and announces via aria-live
+    fireEvent.click(wrap, { clientX: 595, clientY: 30 });
+    expect(foot).toHaveTextContent(`Core 2 · Performance · ${expectedTime} · 90%`);
+    expect(foot?.querySelector('[aria-live="polite"]')).toHaveTextContent(`Core 2 · Performance · ${expectedTime} · 90%`);
+
+    // Clicking the same cell again unpins it
+    fireEvent.click(wrap, { clientX: 595, clientY: 30 });
+    expect(foot?.querySelector('.heatmap__readout')).toHaveTextContent('');
+  });
+
+  it('freezes right edge at store.lastTs(node) when offline (notNow) so samples stay visible', () => {
+    const rects: { x: number; y: number; w: number; h: number }[] = [];
+    const ctx = new Proxy(
+      {},
+      {
+        get: (_, key) => (key === 'fillRect' ? (x: number, y: number, w: number, h: number) => { rects.push({ x, y, w, h }); } : () => undefined),
+        set: () => true,
+      },
+    );
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(ctx as CanvasRenderingContext2D);
+    vi.stubGlobal('ResizeObserver', class {
+      private readonly cb: ResizeObserverCallback;
+      constructor(cb: ResizeObserverCallback) { this.cb = cb; }
+      observe() { this.cb([{ contentRect: { width: 600 } } as ResizeObserverEntry], this as unknown as ResizeObserver); }
+      disconnect() {}
+    });
+
+    const store = new LiveStore(16, () => undefined);
+    const oldTs = Date.now() / 1000 - 1000; // far older than 180s window
+    store.pushSample(mk(oldTs, 75));
+    store.flush();
+    useCluster.setState({
+      clockOffset: 0,
+      nodes: { spark1: { node_id: 'spark1', url: '', status: 'offline', since: 0, last_sample_ts: oldTs, error: null, info: null, next_retry_ts: null } },
+    });
+
+    render(<Heatmap node="spark1" cores={cores} windowS={180} store={store} />);
+    // Cell rects for the old sample must still be drawn near the right edge of the 600px canvas
+    const cellRects = rects.filter((r) => r.w > 0 && r.w < 20 && r.h === 11);
+    expect(cellRects.length).toBeGreaterThan(0);
+    expect(Math.max(...cellRects.map((r) => r.x + r.w))).toBe(600);
   });
 });

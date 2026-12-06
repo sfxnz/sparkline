@@ -3,10 +3,12 @@ import { useConnection } from '../store/connection';
 import { useQuery } from './useQuery';
 
 function Harness({ qKey, fetcher, pollMs }: { qKey: string; fetcher: (signal: AbortSignal) => Promise<string>; pollMs?: number }) {
-  const { load, reload } = useQuery(qKey, fetcher, { pollMs });
+  const { load, reload, isLoading, isFetching } = useQuery(qKey, fetcher, { pollMs });
   return (
     <div>
       <span data-testid="state">{load.state}</span>
+      <span data-testid="loading">{String(isLoading)}</span>
+      <span data-testid="fetching">{String(isFetching)}</span>
       <span data-testid="data">{'data' in load ? load.data : ''}</span>
       <button type="button" onClick={reload}>Reload</button>
     </div>
@@ -73,6 +75,59 @@ describe('useQuery', () => {
       await Promise.resolve();
     });
     expect(fetcher).toHaveBeenCalledTimes(2);
+    unmount();
+  });
+
+  it('gates initial mount fetch when offline or unauthorized, then fetches on recovery', async () => {
+    useConnection.setState({ status: 'offline', everLive: false, retryAt: null, attempts: 0, lastError: null });
+    const fetcher = vi.fn(() => Promise.resolve('recovered'));
+    const { unmount } = render(<Harness qKey="gated" fetcher={fetcher} />);
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(screen.getByTestId('loading')).toHaveTextContent('true');
+    expect(screen.getByTestId('fetching')).toHaveTextContent('false');
+
+    useConnection.setState({ status: 'unauthorized', everLive: false, retryAt: null, attempts: 0, lastError: null });
+    expect(fetcher).not.toHaveBeenCalled();
+
+    await act(async () => {
+      useConnection.setState({ status: 'live', everLive: true, retryAt: null, attempts: 0, lastError: null });
+      await Promise.resolve();
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('data')).toHaveTextContent('recovered');
+    unmount();
+  });
+
+  it('exposes isFetching independently from isLoading during background reloads', async () => {
+    const resolvers: ((v: string) => void)[] = [];
+    const fetcher = vi.fn(
+      () => new Promise<string>((resolve) => { resolvers.push(resolve); }),
+    );
+    const { unmount } = render(<Harness qKey="bg" fetcher={fetcher} />);
+    expect(screen.getByTestId('loading')).toHaveTextContent('true');
+    expect(screen.getByTestId('fetching')).toHaveTextContent('true');
+
+    await act(async () => {
+      resolvers[0]?.('v1');
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('state')).toHaveTextContent('ready');
+    expect(screen.getByTestId('loading')).toHaveTextContent('false');
+    expect(screen.getByTestId('fetching')).toHaveTextContent('false');
+
+    act(() => {
+      screen.getByRole('button', { name: 'Reload' }).click();
+    });
+    expect(screen.getByTestId('state')).toHaveTextContent('ready');
+    expect(screen.getByTestId('loading')).toHaveTextContent('false');
+    expect(screen.getByTestId('fetching')).toHaveTextContent('true');
+
+    await act(async () => {
+      resolvers[1]?.('v2');
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('data')).toHaveTextContent('v2');
+    expect(screen.getByTestId('fetching')).toHaveTextContent('false');
     unmount();
   });
 });

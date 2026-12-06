@@ -22,7 +22,7 @@ export function Hero() {
   return (
     <header className="ov-hero">
       <div className="ov-hero__line">
-        <h2 className="ov-hero__sentence">{health.welcome ?? health.sentence}</h2>
+        <h1 className="ov-hero__sentence">{health.welcome ?? health.sentence}</h1>
         <StatusPill status={health.status} label={health.label} />
       </div>
       <Activity />
@@ -31,7 +31,7 @@ export function Hero() {
   );
 }
 
-/** "Serving X across 2 nodes · GPU 91% at 58 W". Re-renders when the words change; numbers animate in place. */
+/** "Serving X across 2 nodes · GPU 91% avg · 58 W total". Re-renders when the words change; numbers animate in place. */
 function Activity() {
   const online = useOnlineIds();
   const nodesKey = useCluster((s) =>
@@ -69,7 +69,7 @@ function Activity() {
   if (a.util === null && a.workload === null) {
     return (
       <p className="ov-hero__activity" aria-hidden="true">
-        <Skeleton width={360} height={14} />
+        <Skeleton width="min(100%, 22.5rem)" height="0.875rem" />
       </p>
     );
   }
@@ -79,12 +79,12 @@ function Activity() {
       {a.util !== null ? (
         <span className="ov-hero__numbers">
           {a.workload ? <span className="ov-hero__sep" aria-hidden="true">· </span> : null}
-          GPU <AnimatedNumber value={a.util} format={intText} />%
+          GPU <AnimatedNumber value={a.util} format={intText} />% avg
           {a.utilFrom ? ` (${a.utilFrom})` : null}
           {a.power !== null ? (
             <>
-              {' '}at <AnimatedNumber value={a.power} format={wattsText} />{' '}W
-              {a.dropped ? ` · ${excl(a.dropped.split('\n'))}` : null}
+              {'\u00a0'}· <AnimatedNumber value={a.power} format={wattsText} />{' '}W total
+              {a.dropped ? `\u00a0· ${excl(a.dropped.split('\n'))}` : null}
             </>
           ) : null}
         </span>
@@ -97,11 +97,11 @@ export function HeroSkeleton() {
   return (
     <header className="ov-hero" aria-hidden="true">
       <div className="ov-hero__line">
-        <Skeleton width={300} height={24} radius={7} />
-        <Skeleton width={78} height={24} radius={12} />
+        <Skeleton width="min(100%, 18.75rem)" height="1.5rem" radius="0.4375rem" />
+        <Skeleton width="4.875rem" height="1.5rem" radius="0.75rem" />
       </div>
       <p className="ov-hero__activity">
-        <Skeleton width={360} height={14} />
+        <Skeleton width="min(100%, 22.5rem)" height="0.875rem" />
       </p>
     </header>
   );

@@ -3,9 +3,14 @@
 (function () {
   var p = {};
   try { p = JSON.parse(localStorage.getItem('sparkline.prefs') || '{}') || {}; } catch (e) {}
-  var t = p.theme === 'light' || p.theme === 'dark' ? p.theme
-    : (window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+  var qTheme = null;
+  try { qTheme = new URLSearchParams(window.location.search).get('theme'); } catch (e) {}
+  var t = qTheme === 'light' || qTheme === 'dark' ? qTheme
+    : (p.theme === 'light' || p.theme === 'dark' ? p.theme
+      : (window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'));
   var root = document.documentElement;
   root.setAttribute('data-theme', t);
   if (p.reduceTransparency) root.setAttribute('data-reduce-transparency', '');
+  if (typeof p.density === 'string' && p.density) root.setAttribute('data-density', p.density);
+  if (p.dir === 'rtl' || p.dir === 'ltr') root.setAttribute('dir', p.dir);
 })();

@@ -5,6 +5,7 @@ import { useCluster } from '../../../store/cluster';
 import { useConnection } from '../../../store/connection';
 import { liveStore } from '../../../store/live';
 import { usePrefs } from '../../../store/prefs';
+import { clearAlertRulesCacheForTests } from './hooks';
 import Cpu from '../Cpu';
 import Gpu from '../Gpu';
 import Network from '../Network';
@@ -205,6 +206,7 @@ describe('Network tab', () => {
 
 describe('Storage tab', () => {
   it('flags filling filesystems with icon and label, not colour alone, at the alert rules\' thresholds', async () => {
+    clearAlertRulesCacheForTests();
     const rule = { enabled: true, kind: 'threshold', op: '>', for_s: 60, nodes: null };
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(JSON.stringify([
@@ -227,6 +229,21 @@ describe('Storage tab', () => {
     // The tab opens with the same stat row as every other tab.
     expect(within(screen.getByRole('region', { name: 'Storage now' })).getByText('Root disk used').parentElement).toHaveTextContent('90%');
     expect(screen.getByText('Drive reports critical at 85 °C')).toBeInTheDocument();
+    // Threshold tick legend explains warning and critical capacity marks.
+    const legend = screen.getByRole('list', { name: 'Capacity threshold legend' });
+    expect(legend).toHaveTextContent('Warning mark at 85%');
+    expect(legend).toHaveTextContent('Critical mark at 95%');
+  });
+
+  it('omits the threshold tick legend when no capacity alert rules apply', async () => {
+    clearAlertRulesCacheForTests();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } }),
+    );
+    push(sample());
+    render(<Storage nodeId={NODE} />);
+    expect(await screen.findByText('No disk-space alert is set on /')).toBeInTheDocument();
+    expect(screen.queryByRole('list', { name: 'Capacity threshold legend' })).not.toBeInTheDocument();
   });
 
   it('shows filesystem capacity and says why disks are not reported when the agent declares only disk', () => {

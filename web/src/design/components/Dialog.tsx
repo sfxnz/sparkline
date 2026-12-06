@@ -1,7 +1,10 @@
-import { X } from 'lucide-react';
+import { LoaderCircle, X } from 'lucide-react';
 import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { prefersReducedMotion } from '../motion';
 import { Button, IconButton } from './Button';
 import './Dialog.css';
+
+const EXIT_MS = 150;
 
 interface DialogProps {
   open: boolean;
@@ -16,20 +19,44 @@ interface DialogProps {
   className?: string;
   /** Hide the visible title (still the accessible name). */
   hideTitle?: boolean;
+  /** When true, marks sheet busy and prevents scrim/Escape/close dismissal. */
+  busy?: boolean;
 }
 
 /** Modal built on native <dialog>: inert background, Escape closes, focus returns to the opener. */
-export function Dialog({ open, onClose, title, description, children, footer, size = 'md', initialFocus, className, hideTitle }: DialogProps) {
+export function Dialog({ open, onClose, title, description, children, footer, size = 'md', initialFocus, className, hideTitle, busy }: DialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
   const opener = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
+  const busyRef = useRef(Boolean(busy));
   const backdropDownRef = useRef(false);
   const titleId = useId();
   const descId = useId();
+  const [wasOpen, setWasOpen] = useState(open);
+  const [closing, setClosing] = useState(false);
+
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open) {
+      setClosing(false);
+    } else if (!prefersReducedMotion()) {
+      setClosing(true);
+    }
+  }
 
   useEffect(() => {
     onCloseRef.current = onClose;
   }, [onClose]);
+
+  useEffect(() => {
+    busyRef.current = Boolean(busy);
+  }, [busy]);
+
+  useEffect(() => {
+    if (!closing) return;
+    const t = setTimeout(() => { setClosing(false); }, EXIT_MS);
+    return () => { clearTimeout(t); };
+  }, [closing]);
 
   useEffect(() => {
     const d = ref.current;
@@ -48,7 +75,7 @@ export function Dialog({ open, onClose, title, description, children, footer, si
     if (!d) return;
     const onCancel = (e: Event) => {
       e.preventDefault(); // keep React in control of `open`
-      onCloseRef.current();
+      if (!busyRef.current) onCloseRef.current();
     };
     const onClosed = () => {
       const el = opener.current;
@@ -88,14 +115,23 @@ export function Dialog({ open, onClose, title, description, children, footer, si
       onClick={(e) => {
         const originatedOnBackdrop = backdropDownRef.current;
         backdropDownRef.current = false;
-        if (originatedOnBackdrop && e.target === e.currentTarget) onCloseRef.current();
+        if (!busyRef.current && originatedOnBackdrop && e.target === e.currentTarget) onCloseRef.current();
       }}
     >
-      {open ? (
-        <div className="dialog__sheet material-thick">
+      {open || closing ? (
+        <div
+          className="dialog__sheet material-thick"
+          aria-busy={busy || undefined}
+          data-closing={closing && !open ? 'true' : undefined}
+          onTransitionEnd={(e) => {
+            if (closing && !open && e.target === e.currentTarget && e.propertyName === 'opacity') {
+              setClosing(false);
+            }
+          }}
+        >
           <header className={`dialog__header${hideTitle ? ' dialog__header--hidden' : ''}`}>
             <h2 id={titleId} className="dialog__title">{title}</h2>
-            <IconButton aria-label="Close" icon={<X />} size="sm" onClick={onClose} className="dialog__close" />
+            <IconButton aria-label="Close" icon={<X />} size="sm" disabled={busy} onClick={() => { if (!busy) onClose(); }} className="dialog__close" />
           </header>
           {description ? <div id={descId} className="dialog__description">{description}</div> : null}
           {children ? <div className="dialog__body">{children}</div> : null}
@@ -138,10 +174,12 @@ export function ConfirmDialog({ open, onCancel, onConfirm, title, consequences, 
   const ready = !confirmPhrase || typed.trim() === confirmPhrase;
 
   const cancel = () => {
+    if (busy) return;
     setTyped('');
     onCancel();
   };
   const confirm = () => {
+    if (busy) return;
     setTyped('');
     onConfirm();
   };
@@ -153,6 +191,7 @@ export function ConfirmDialog({ open, onCancel, onConfirm, title, consequences, 
       title={title}
       size="sm"
       initialFocus={cancelRef}
+      busy={busy}
       description={
         <>
           <p>This will:</p>
@@ -163,8 +202,14 @@ export function ConfirmDialog({ open, onCancel, onConfirm, title, consequences, 
       }
       footer={
         <>
-          <Button ref={cancelRef} variant="secondary" onClick={cancel}>Cancel</Button>
-          <Button variant={destructive ? 'destructive' : 'primary'} disabled={!ready || busy} onClick={confirm}>
+          <Button ref={cancelRef} variant="secondary" disabled={busy} onClick={cancel}>Cancel</Button>
+          <Button
+            variant={destructive ? 'destructive' : 'primary'}
+            disabled={!ready || busy}
+            aria-busy={busy || undefined}
+            icon={busy ? <LoaderCircle className="dialog__spinner" /> : undefined}
+            onClick={confirm}
+          >
             {confirmLabel}
           </Button>
         </>

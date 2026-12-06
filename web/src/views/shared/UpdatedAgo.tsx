@@ -1,6 +1,7 @@
 // Single unified "Updated X ago" indicator driven by the shared visibility-aware clock.
 // Replaces the 4 duplicate StaleAge / StaleSince / UpdatedAgo components across Node tabs.
 import { Clock } from 'lucide-react';
+import { useCallback, useSyncExternalStore } from 'react';
 import { useNow } from '../../design/useNow';
 import '../../design/components/StatusPill.css';
 import { formatAgo } from '../../lib/format';
@@ -27,6 +28,8 @@ export interface UpdatedAgoProps {
   className?: string;
 }
 
+const noopSubscribe = () => () => undefined;
+
 export function UpdatedAgo({
   node,
   ts,
@@ -38,9 +41,19 @@ export function UpdatedAgo({
   variant = 'inline',
   className,
 }: UpdatedAgoProps) {
-  const last = ts !== undefined ? ts : (node ? liveStore.lastTs(node) : null);
+  const subscribeLast = useCallback(
+    (cb: () => void) => (ts === undefined && node ? liveStore.subscribeSample(node, cb) : () => undefined),
+    [ts, node],
+  );
+  const liveLast = useSyncExternalStore(
+    ts === undefined && node ? subscribeLast : noopSubscribe,
+    () => (node ? liveStore.lastTs(node) : null),
+    () => (node ? liveStore.lastTs(node) : null),
+  );
+  const last = ts !== undefined ? ts : liveLast;
   const nowMs = useNow(1000, last != null);
-  const now = nowMs / 1000 + useCluster.getState().clockOffset;
+  const clockOffset = useCluster((s) => s.clockOffset);
+  const now = nowMs / 1000 + clockOffset;
   const text = last ? `${label} ${formatAgo(last, now)}` : empty;
 
   if (variant === 'pill') {

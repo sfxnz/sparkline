@@ -102,7 +102,7 @@ describe('a node that cannot be reached on a first run', () => {
     expect(within(card).getAllByRole('button', { name: 'Copy command' })).toHaveLength(3);
     // The agent answers every try the same way until the fix is done, so the card does not read as a wait.
     const status = card.querySelector('.setup-retry__status');
-    expect(status).toHaveTextContent('It goes live once the fix above is done. Until then every try gets the same answer (next in 30 s).');
+    expect(status).toHaveTextContent('It goes live once the fix shown is done. Until then every try gets the same answer (next in 30 s).');
     expect(status?.textContent).not.toMatch(/Trying again/);
     expect(card.querySelector<HTMLElement>('.setup-retry__bar i')?.style.transform).toBe('scaleX(0)');
     expect(within(card).getByRole('button', { name: 'Retry' })).toBeInTheDocument();
@@ -110,7 +110,7 @@ describe('a node that cannot be reached on a first run', () => {
 
   it('never calls it offline, critical or an error, anywhere on the page', () => {
     const { container } = show([refused('spark1'), rejected('spark2')]);
-    expect(screen.getByRole('heading', { level: 2, name: 'Welcome to Sparkline. spark1 and spark2 haven’t connected yet.' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 1, name: 'Welcome to Sparkline. spark1 and spark2 haven’t connected yet.' })).toBeInTheDocument();
     expect(container.querySelector('.tone-crit, .tone-warn')).toBeNull();
     for (const pill of container.querySelectorAll('.status')) expect(pill.textContent).not.toMatch(ALARM);
     // An agent that answered and said no is drawn as reached.
@@ -181,7 +181,7 @@ describe('a node that cannot be reached on a first run', () => {
 
   it('says where it is looking while the first connection is being made', () => {
     show([fresh('spark1')]);
-    expect(screen.getByRole('heading', { level: 2, name: 'Welcome to Sparkline. Connecting to spark1…' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 1, name: 'Welcome to Sparkline. Connecting to spark1…' })).toBeInTheDocument();
     expect(within(screen.getByRole('region', { name: 'Node spark1' })).getByText('Reaching 192.168.1.11:9750')).toBeInTheDocument();
     expect(screen.getByText('Waiting for the first reading. Nothing to do here.')).toBeInTheDocument();
   });
@@ -193,7 +193,7 @@ describe('a node that cannot be reached on a first run', () => {
       liveStore.pushSample({ ...(sampleJson as unknown as Sample), node_id: 'spark1', ts: now });
       liveStore.flush();
     });
-    expect(screen.getByRole('heading', { level: 2, name: 'Welcome to Sparkline. spark1 is live.' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 1, name: 'Welcome to Sparkline. spark1 is live.' })).toBeInTheDocument();
     expect(screen.queryByRole('region', { name: 'Node spark1, not connected yet' })).toBeNull();
     expect(within(screen.getByRole('region', { name: 'Node spark1' })).getByText('Healthy')).toBeInTheDocument();
     expect(screen.getByRole('region', { name: 'Cluster totals' })).toBeInTheDocument();
@@ -207,7 +207,7 @@ describe('a node that cannot be reached on a first run', () => {
       liveStore.flush();
     });
     render(<Overview />);
-    expect(screen.getByRole('heading', { level: 2, name: 'Welcome to Sparkline. spark1 is live, one more to connect.' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 1, name: 'Welcome to Sparkline. spark1 is live, one more to connect.' })).toBeInTheDocument();
     expect(screen.getByText('1 of 2 connected')).toBeInTheDocument();
     expect(screen.getByRole('region', { name: 'Node spark1' })).toBeInTheDocument();
     expect(screen.getByRole('region', { name: 'Node spark2, not connected yet' })).toBeInTheDocument();
@@ -230,7 +230,7 @@ describe('a node that cannot be reached on a first run', () => {
     render(<Router hook={memoryLocation({ path: '/node/spark2' }).hook}><Route path="/node/:id/:tab?" component={Node} /></Router>);
     expect(screen.getByRole('region', { name: 'spark2 is not connected yet' })).toBeInTheDocument();
     // The agent answered and said no: the fix is what needs doing, and the card already says what it brings.
-    expect(screen.getByText(/It goes live once the fix above is done/)).toBeInTheDocument();
+    expect(screen.getByText(/It goes live once the fix shown is done/)).toBeInTheDocument();
     expect(document.body.textContent).not.toMatch(/fills in by itself/);
   });
 });

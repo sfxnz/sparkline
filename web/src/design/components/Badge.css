@@ -1,0 +1,60 @@
+.ds-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  border-radius: var(--radius-full);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  vertical-align: middle;
+  border: var(--hairline) solid transparent;
+  background: var(--tone-bg, var(--fill-2));
+  color: var(--tone-text, var(--text-2));
+}
+.ds-badge--sm {
+  min-height: 1.25rem;
+  padding-block: 0;
+  padding-inline: var(--space-2);
+  font-size: var(--fs-caption);
+  line-height: var(--lh-caption);
+}
+.ds-badge--md {
+  min-height: 1.5rem;
+  padding-block: 0;
+  padding-inline: 0.625rem;
+  font-size: var(--fs-footnote);
+  line-height: var(--lh-footnote);
+}
+.ds-badge--neutral {
+  background: var(--fill-2);
+  color: var(--text-2);
+  border-color: var(--separator);
+}
+.ds-badge--accent {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.ds-badge__dot {
+  width: 0.375rem;
+  height: 0.375rem;
+  border-radius: 50%;
+  flex: none;
+  background: var(--tone, currentColor);
+}
+.ds-badge--accent .ds-badge__dot {
+  background: var(--accent);
+}
+.ds-badge--neutral .ds-badge__dot {
+  background: var(--text-3);
+}
+
+@media (forced-colors: active) {
+  .ds-badge {
+    border: 1px solid CanvasText;
+  }
+  .ds-badge__dot {
+    background: currentColor;
+    forced-color-adjust: none;
+  }
+}

@@ -11,7 +11,7 @@ interface Props {
 
 /** Placeholder block with exact dimensions so the loaded layout does not shift. Decorative: hidden from AT
  *  (wrap loading regions with aria-busy instead). Shimmer stops under reduced motion. */
-export function Skeleton({ width = '100%', height = 14, radius = 6, className, style }: Props) {
+export function Skeleton({ width = '100%', height = '0.875rem', radius = '0.375rem', className, style }: Props) {
   return (
     <span
       aria-hidden="true"

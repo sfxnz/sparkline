@@ -1,6 +1,7 @@
 // Unified process tables shared by the Processes, GPU and Memory tabs.
 import { Box, ChevronDown, ChevronRight, ChevronUp, ChevronsUpDown, Sparkles } from 'lucide-react';
 import { Fragment, useId, useState, type ReactNode } from 'react';
+import { Badge as DsBadge } from '../../../design/components/Badge';
 import { Table, type Column } from '../../../design/components/Table';
 import '../../../design/components/Table.css';
 import { Tooltip } from '../../../design/components/Tooltip';
@@ -123,16 +124,16 @@ export function ProcessTable({ rows, sort, onSort, info, empty }: ProcessTablePr
                         </div>
                       </div>
                     </td>
-                    <td>{p.container ? <Badge icon={<Box />} text={p.container} label="Container" /> : <span className="procs__none">{DASH}</span>}</td>
-                    <td>{p.model ? <Badge icon={<Sparkles />} text={p.model} label="Model" model /> : <span className="procs__none">{DASH}</span>}</td>
-                    <td className="is-end"><GpuMem bytes={p.gpu_mem} total={memTotal} /></td>
-                    <td className="is-end num"><GpuUtil p={p} /></td>
-                    <td className="is-end num"><CpuCores pct={p.cpu_pct} /></td>
-                    <td className="is-end num">{formatBytes(p.rss)}</td>
+                    <td data-label="Container">{p.container ? <Badge icon={<Box />} text={p.container} label="Container" /> : <span className="procs__none">{DASH}</span>}</td>
+                    <td data-label="Model">{p.model ? <Badge icon={<Sparkles />} text={p.model} label="Model" model /> : <span className="procs__none">{DASH}</span>}</td>
+                    <td data-label="GPU memory" className="is-end"><GpuMem bytes={p.gpu_mem} total={memTotal} /></td>
+                    <td data-label="GPU util" className="is-end num"><GpuUtil p={p} /></td>
+                    <td data-label="CPU cores" className="is-end num"><CpuCores pct={p.cpu_pct} /></td>
+                    <td data-label="Memory (RSS)" className="is-end num">{formatBytes(p.rss)}</td>
                   </tr>
                   {isOpen ? (
                     <tr className="procs__detail procs__row--open" id={detailId}>
-                      <td colSpan={COLS.length} className="procs__proc-cell">
+                      <td colSpan={COLS.length} className="procs__detail-cell">
                         <dl>
                           <dt>Command line</dt>
                           <dd><code>{p.cmdline || DASH}</code></dd>
@@ -159,11 +160,16 @@ export function ProcessTable({ rows, sort, onSort, info, empty }: ProcessTablePr
 /** Container / model chip: the same look wherever a process row appears (Processes, GPU and Memory tabs). */
 export function Badge({ icon, text, label, model }: { icon: ReactNode; text: string; label: string; model?: boolean }) {
   return (
-    <span className={`procs__badge${model ? ' procs__badge--model' : ''}`} title={`${label}: ${text}`}>
+    <DsBadge
+      tone={model ? 'accent' : 'neutral'}
+      size="sm"
+      className={`procs__badge${model ? ' procs__badge--model' : ''}`}
+      title={`${label}: ${text}`}
+    >
       <span aria-hidden="true" style={{ display: 'contents' }}>{icon}</span>
       <span className="visually-hidden">{label}: </span>
       <span>{text}</span>
-    </span>
+    </DsBadge>
   );
 }
 
@@ -206,7 +212,12 @@ function GpuUtil({ p }: { p: ProcSample }) {
 
 // ------------------------------------------------------------------ GPU / Memory embedded table
 
-const dash = <span className="nproc__none" aria-label="none">—</span>;
+const dash = (
+  <span className="nproc__none">
+    <span aria-hidden="true">{DASH}</span>
+    <span className="visually-hidden">none</span>
+  </span>
+);
 
 const nameCol: Column<ProcSample> = {
   id: 'name',

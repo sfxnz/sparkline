@@ -94,4 +94,18 @@ describe('Summary GPU stats while a GPU sends nothing', () => {
     const stat = screen.getByText('GPU power', { selector: '.stat__label' }).closest('.stat') as HTMLElement;
     expect(within(stat).getByRole('button', { name: 'Why is this not reported?' })).toHaveAccessibleDescription('GPU 2 has sent no reading for 40\u00a0s, so a sum would understate.');
   });
+
+  it('renders .nstat-link KPI links on Summary targeting each detail tab', () => {
+    open(ws1(), wsSample);
+    const links = Array.from(document.querySelectorAll<HTMLAnchorElement>('.nstats--8 .nstat-link'));
+    expect(links.length).toBeGreaterThanOrEqual(6);
+    expect(links.map((a) => a.getAttribute('href'))).toEqual(
+      expect.arrayContaining([
+        `/node/${NODE}/gpu`,
+        `/node/${NODE}/memory`,
+        `/node/${NODE}/cpu`,
+        `/node/${NODE}/storage`,
+      ]),
+    );
+  });
 });

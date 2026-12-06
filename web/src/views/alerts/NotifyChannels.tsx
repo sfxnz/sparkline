@@ -1,5 +1,6 @@
 import { BellOff, Send } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Badge } from '../../design/components/Badge';
 import { Banner, ProblemBanner } from '../../design/components/Banner';
 import { Button } from '../../design/components/Button';
 import { CommandLine } from '../../design/components/CommandLine';
@@ -200,7 +201,7 @@ export function NotifyChannels() {
       render: (r) => (
         <div className="notify-channel">
           <span className="notify-channel__name">{r.name}</span>
-          <span className="t-footnote">{KIND_LABEL[r.kind]}</span>
+          <Badge tone="neutral" size="sm" className="notify-channel__kind">{KIND_LABEL[r.kind]}</Badge>
         </div>
       ),
     },
@@ -246,10 +247,10 @@ export function NotifyChannels() {
       ) : rows && rows.length === 0 ? (
         <EmptyState compact icon={BellOff} title="No notification channels">
           <p>
-            Add a <code>[[notify]]</code> table to <code>/etc/sparkline/console.toml</code> and restart the console. The README section
-            &ldquo;Notifications&rdquo; describes each kind.
+            Add a <code>[[notify]]</code> table to <code>/etc/sparkline/console.toml</code> and restart the console.
           </p>
           <div className="notify-snippet"><CommandLine text={SNIPPET} what="notify table" /></div>
+          <ChannelDocs />
         </EmptyState>
       ) : rows ? (
         <>
@@ -265,14 +266,12 @@ export function NotifyChannels() {
           {tested ? (
             <div className="notify-tested">
               {tested.ok ? (
-                <div role="status">
-                  <Banner
-                    tone="ok"
-                    title={`Test sent to ${tested.name}`}
-                    text="The channel accepted it."
-                    action={<Button size="sm" variant="ghost" onClick={() => { setTested(null); }}>Dismiss</Button>}
-                  />
-                </div>
+                <Banner
+                  tone="ok"
+                  title={`Test sent to ${tested.name}`}
+                  text="The channel accepted it."
+                  action={<Button size="sm" variant="ghost" onClick={() => { setTested(null); }}>Dismiss</Button>}
+                />
               ) : (
                 <ProblemBanner
                   problem={tested.problem}
@@ -281,8 +280,39 @@ export function NotifyChannels() {
               )}
             </div>
           ) : null}
+          <details className="notify-guide">
+            <summary className="t-footnote">Supported channel types &amp; config options</summary>
+            <ChannelDocs />
+          </details>
         </>
       ) : null}
     </Panel>
+  );
+}
+
+function ChannelDocs() {
+  return (
+    <dl className="notify-docs">
+      <div>
+        <dt><code>ntfy</code></dt>
+        <dd><code>url</code> must include the topic path (e.g. <code>https://ntfy.sh/&lt;topic&gt;</code>); optional <code>token</code> for Bearer auth.</dd>
+      </div>
+      <div>
+        <dt><code>discord</code></dt>
+        <dd>Discord webhook <code>url</code> (<code>https://discord.com/api/webhooks/...</code>).</dd>
+      </div>
+      <div>
+        <dt><code>slack</code></dt>
+        <dd>Slack incoming webhook <code>url</code> (<code>https://hooks.slack.com/services/...</code>).</dd>
+      </div>
+      <div>
+        <dt><code>webhook</code></dt>
+        <dd>Generic HTTP/HTTPS JSON <code>POST</code> endpoint <code>url</code>; optional <code>token</code> for Bearer auth.</dd>
+      </div>
+      <div>
+        <dt>Options</dt>
+        <dd><code>name</code> (unique), <code>min_severity</code> (<code>&quot;info&quot;</code>, <code>&quot;warning&quot;</code>, <code>&quot;critical&quot;</code>; default <code>&quot;warning&quot;</code>), <code>send_resolved</code> (default <code>true</code>).</dd>
+      </div>
+    </dl>
   );
 }

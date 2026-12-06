@@ -1,16 +1,47 @@
 import { Search } from 'lucide-react';
-import { useRef, useState, type ReactNode, type SyntheticEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type SyntheticEvent } from 'react';
+import { useLocation, useSearch } from 'wouter';
+import { Badge } from '../design/components/Badge';
 import { Banner, ProblemBanner } from '../design/components/Banner';
 import { Button } from '../design/components/Button';
+import { FormField } from '../design/components/FormField';
 import { NumberField } from '../design/components/NumberField';
 import { Panel } from '../design/components/Panel';
 import { Select } from '../design/components/Select';
 import { StatusPill } from '../design/components/StatusPill';
 import { Table, type Column } from '../design/components/Table';
-import { api, problemOf } from '../lib/api';
+import { api, problemOf, recipesApi } from '../lib/api';
 import { formatBytes } from '../lib/format';
-import type { FitRequest, FitResponse, KvDtype, ModelFacts, ModelShape, NodeFit, Problem } from '../lib/types';
-import { budgetText, EMPTY_DRAFT, fromLookup, hasNvidiaUnifiedMemory, headDimWorkedOut, KV_DTYPES, maxContextOf, rangeText, readFrom, refusalOf, sameRequest, SIZE_UNITS, toRequest, VERDICTS, WORKED_OUT, type Draft, type ReadFrom, type SizeUnit } from './fit/model';
+import { updateSearchParams } from '../lib/prefs';
+import type { FitEstimate, FitRequest, FitResponse, KvDtype, ModelFacts, ModelShape, NodeFit, Problem } from '../lib/types';
+import { useQuery } from '../lib/useQuery';
+import { useCluster } from '../store/cluster';
+import { useConnection } from '../store/connection';
+import { liveStore } from '../store/live';
+import { useServes } from '../store/serve';
+import {
+  budgetText,
+  collectFitPresets,
+  EMPTY_DRAFT,
+  fromLookup,
+  hasNvidiaUnifiedMemory,
+  headDimWorkedOut,
+  headroomBar,
+  KV_DTYPES,
+  maxContextOf,
+  rangeText,
+  readFrom,
+  refusalOf,
+  sameRequest,
+  SIZE_UNITS,
+  toRequest,
+  VERDICTS,
+  WORKED_OUT,
+  type Draft,
+  type FitPreset,
+  type ReadFrom,
+  type SizeUnit,
+} from './fit/model';
 import './fit/fit.css';
 import './views.css';
 
@@ -21,25 +52,64 @@ function sourceNote({ size, shape }: ReadFrom): string | null {
   return shape !== null ? `Shape read from ${shape}. The size is typed by hand.` : null;
 }
 
-/**
- * What a size a lookup filled in covers, and what it leaves out. Said wherever the number is shown. It names
- * the safetensors files because those are what the lookup counted: a repo can hold the same weights again in
- * another format, and a GGUF copy is not in the number.
- */
-const SCOPE = "This is the size of this repo's safetensors files.";
 const NOT_COUNTED = "A second model the repo loads, a draft model's target and the base model under an adapter are not counted: a server loads those as well, and the lookup cannot see them.";
 
 type Lookup = { status: 'idle' } | { status: 'loading' } | { status: 'error'; problem: Problem };
 type Run = { status: 'idle' } | { status: 'loading' } | { status: 'error'; problem: Problem } | { status: 'done'; from: ReadFrom; request: FitRequest; response: FitResponse };
 
+function useFitPresets(focusNode: string | null): FitPreset[] {
+  const order = useCluster((s) => s.order);
+  const serves = useServes((s) => s.serves);
+  const canFetchRecipes = useConnection((s) => s.everLive && s.status === 'live');
+  const { load: recipesLoad } = useQuery('fit-recipes', () => recipesApi.list(), { enabled: canFetchRecipes });
+  const recipes = useMemo(() => (recipesLoad.state === 'ready' || recipesLoad.state === 'refresh-failed' ? recipesLoad.data.recipes : []), [recipesLoad]);
+
+  const subscribeSamples = useCallback(
+    (cb: () => void) => {
+      const unsubs = order.map((id) => liveStore.subscribeSample(id, cb));
+      return () => {
+        for (const u of unsubs) u();
+      };
+    },
+    [order],
+  );
+  const sampleRev = useSyncExternalStore(
+    subscribeSamples,
+    () => order.map((id) => `${id}:${liveStore.revision(id)}`).join('|'),
+    () => '',
+  );
+
+  return useMemo(
+    () =>
+      collectFitPresets({
+        order,
+        latestByNode: (id) => liveStore.latest(id),
+        serves,
+        recipes,
+        focusNode,
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [order, serves, recipes, focusNode, sampleRev],
+  );
+}
+
 export default function Fit() {
-  const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT);
+  const search = useSearch();
+  const [pathname, navigate] = useLocation();
+  const params = useMemo(() => new URLSearchParams(search), [search]);
+  const urlRepo = params.get('repo')?.trim() ?? '';
+  const focusNode = params.get('node')?.trim() || null;
+
+  const [draft, setDraft] = useState<Draft>(() => (urlRepo ? { ...EMPTY_DRAFT, repo: urlRepo } : EMPTY_DRAFT));
   const [lookup, setLookup] = useState<Lookup>({ status: 'idle' });
   const [run, setRun] = useState<Run>({ status: 'idle' });
   const [submitted, setSubmitted] = useState(false);
   // Counts the lookups that have answered. An estimate asked for before one of them is for a model the form
   // no longer holds, so its answer is dropped.
   const lookups = useRef(0);
+  const syncedUrlRepoRef = useRef<string>('');
+  const presets = useFitPresets(focusNode);
+
   const parsed = toRequest(draft);
   const errors = submitted && !parsed.ok ? parsed.errors : {};
   const set = (patch: Partial<Draft>) => { setDraft((d) => ({ ...d, ...patch })); };
@@ -58,28 +128,78 @@ export default function Fit() {
   const maxContext = maxContextOf(draft);
   const staleResult = run.status === 'done' && (!parsed.ok || !sameRequest(parsed.request, run.request));
 
-  const lookUp = async () => {
+  const syncUrl = useCallback(
+    (patch: { repo?: string | null; node?: string | null }) => {
+      const nextSearch = updateSearchParams(patch, search);
+      navigate(`${pathname}${nextSearch}`, { replace: true });
+    },
+    [navigate, pathname, search],
+  );
+
+  const performLookup = useCallback(
+    async (targetRepo: string, opts?: { syncToUrl?: boolean; isCancelled?: () => boolean; contextOverride?: number | null }) => {
+      const clean = targetRepo.trim();
+      if (!clean) return;
+      if (opts?.syncToUrl) {
+        syncedUrlRepoRef.current = clean;
+        syncUrl({ repo: clean });
+      }
+      setLookup({ status: 'loading' });
+      let read: ModelFacts | ModelShape | null;
+      try {
+        read = await api.fitLookup(clean);
+        if (opts?.isCancelled?.()) return;
+        setLookup({ status: 'idle' });
+      } catch (e) {
+        if (opts?.isCancelled?.()) return;
+        setLookup({ status: 'error', problem: problemOf(e, 'look up the model') });
+        // An answer given without a lookup is about no model, so the model on the form and its result stay.
+        const refusal = refusalOf(e);
+        if (refusal === null) return;
+        // A refusal fills in the shape it sends, and nothing when it sends none: no earlier repo's numbers
+        // stay on a form that now names this one.
+        read = refusal.shape;
+      }
+      setDraft((d) => {
+        const next = fromLookup({ ...d, repo: clean }, clean, read);
+        return opts?.contextOverride && opts.contextOverride > 0 ? { ...next, context: String(opts.contextOverride) } : next;
+      });
+      // Reset validation state so freshly cleared fields from a lookup/refusal don't immediately show red errors.
+      setSubmitted(false);
+      // The result on the page was built from the model this lookup has just replaced, so it goes too.
+      lookups.current += 1;
+      setRun({ status: 'idle' });
+    },
+    [syncUrl],
+  );
+
+  useEffect(() => {
+    if (!urlRepo) return;
+    if (urlRepo === syncedUrlRepoRef.current) return;
+    syncedUrlRepoRef.current = urlRepo;
+    let cancelled = false;
+    setDraft((d) => (d.repo.trim() === urlRepo ? d : { ...d, repo: urlRepo }));
+    void performLookup(urlRepo, { isCancelled: () => cancelled });
+    return () => {
+      cancelled = true;
+    };
+  }, [urlRepo, performLookup]);
+
+  const lookUp = () => {
     if (!repo || lookup.status === 'loading') return;
-    setLookup({ status: 'loading' });
-    let read: ModelFacts | ModelShape | null;
-    try {
-      read = await api.fitLookup(repo);
-      setLookup({ status: 'idle' });
-    } catch (e) {
-      setLookup({ status: 'error', problem: problemOf(e, 'look up the model') });
-      // An answer given without a lookup is about no model, so the model on the form and its result stay.
-      const refusal = refusalOf(e);
-      if (refusal === null) return;
-      // A refusal fills in the shape it sends, and nothing when it sends none: no earlier repo's numbers
-      // stay on a form that now names this one.
-      read = refusal.shape;
-    }
-    setDraft((d) => fromLookup(d, repo, read));
-    // Reset validation state so freshly cleared fields from a lookup/refusal don't immediately show red errors.
-    setSubmitted(false);
-    // The result on the page was built from the model this lookup has just replaced, so it goes too.
-    lookups.current += 1;
-    setRun({ status: 'idle' });
+    void performLookup(repo, { syncToUrl: true });
+  };
+
+  const applyPreset = (preset: FitPreset) => {
+    if (lookup.status === 'loading') return;
+    syncedUrlRepoRef.current = preset.repo;
+    syncUrl({ repo: preset.repo, node: preset.nodeId ?? focusNode ?? null });
+    setDraft((d) => ({
+      ...d,
+      repo: preset.repo,
+      context: preset.contextLen && preset.contextLen > 0 ? String(preset.contextLen) : d.context,
+    }));
+    void performLookup(preset.repo, { contextOverride: preset.contextLen });
   };
 
   const submit = async (e: SyntheticEvent) => {
@@ -99,76 +219,120 @@ export default function Fit() {
 
   return (
     <div className="view view--narrow fit-view">
-      <Panel title="Model" subtitle="A model needs its weights plus a KV cache that grows with the context length. Look the model up, or enter its facts by hand.">
-        <form className="fit-form" onSubmit={(e) => { void submit(e); }} noValidate>
-          <Field id="fit-repo" label="Hugging Face repo" wide hint="Optional. Look up makes the console read this public repo from huggingface.co. Safetensors repos only.">
-            <div className="fit-repo">
-              <input
-                id="fit-repo"
-                className="input"
-                placeholder="Qwen/Qwen3-8B"
-                autoComplete="off"
-                spellCheck={false}
-                aria-describedby="fit-repo-hint"
-                value={draft.repo}
-                onChange={(e) => { set({ repo: e.target.value }); }}
-                onKeyDown={(e) => {
-                  if (e.key !== 'Enter') return;
-                  e.preventDefault();
-                  void lookUp();
-                }}
-              />
-              <Button icon={<Search />} disabled={!repo || lookup.status === 'loading'} onClick={() => { void lookUp(); }}>
-                {lookup.status === 'loading' ? 'Looking up…' : 'Look up'}
-              </Button>
+      <h1 className="visually-hidden">Will it fit?</h1>
+      <Panel title="Model" subtitle="Weights plus a KV cache that grows with context length. Look a repo up, or enter its facts.">
+        {presets.length > 0 ? (
+          <div className="fit-presets" role="group" aria-label="Active model presets">
+            <span className="fit-presets__label">Quick fill</span>
+            <div className="fit-presets__list">
+              {presets.map((p) => (
+                <Button
+                  key={p.repo}
+                  size="sm"
+                  variant={repo === p.repo ? 'primary' : 'secondary'}
+                  disabled={lookup.status === 'loading'}
+                  onClick={() => { applyPreset(p); }}
+                >
+                  <span>{p.repo}</span>
+                  <Badge tone="neutral" size="sm">{p.source}</Badge>
+                </Button>
+              ))}
             </div>
-            <p className="fit-note" role="status">{sourceNote(from)}</p>
-          </Field>
+          </div>
+        ) : null}
+
+        <form className="fit-form" onSubmit={(e) => { void submit(e); }} noValidate>
+          <FormField
+            id="fit-repo"
+            label="Hugging Face repo"
+            hint="Optional public repo ID — press Enter or Look up to fill facts (safetensors only)."
+            className="fit-wide fit-field"
+          >
+            {(props) => (
+              <>
+                <div className="fit-repo">
+                  <input
+                    id={props.id}
+                    className="input"
+                    placeholder="Qwen/Qwen3-8B"
+                    autoComplete="off"
+                    spellCheck={false}
+                    enterKeyHint="search"
+                    aria-describedby={props['aria-describedby']}
+                    value={draft.repo}
+                    onChange={(e) => { set({ repo: e.target.value }); }}
+                    onKeyDown={(e) => {
+                      if (e.key !== 'Enter') return;
+                      e.preventDefault();
+                      lookUp();
+                    }}
+                  />
+                  <Button icon={<Search />} disabled={!repo || lookup.status === 'loading'} onClick={lookUp}>
+                    {lookup.status === 'loading' ? 'Looking up…' : 'Look up'}
+                  </Button>
+                </div>
+                {sourceNote(from) ? <p className="fit-note" role="status">{sourceNote(from)}</p> : null}
+              </>
+            )}
+          </FormField>
           {lookup.status === 'error' ? <div className="fit-wide"><ProblemBanner problem={lookup.problem} /></div> : null}
 
           {weights.from === 'lookup' ? (
-            <Field
+            <FormField
               id="fit-weights"
               label="Weights"
               hint={
                 weights.upperBound
-                  ? `${SCOPE} It is the total of every safetensors file in the repo, which are one set of shards, because the lookup could not read the repo's index: it is too large, so a server may load fewer of these files and never more. ${NOT_COUNTED}`
-                  : `${SCOPE} They are the files a server that reads safetensors loads from it, so quantised weights count as they are stored. ${NOT_COUNTED}`
+                  ? 'Total of every safetensors shard (index unread; adapters/drafts excluded).'
+                  : 'Safetensors weight total read from this repo (adapters/drafts excluded).'
               }
+              className="fit-field"
             >
-              <div className="fit-weights fit-weights--files">
-                <output id="fit-weights" className="num" aria-describedby="fit-weights-hint">{formatBytes(weights.bytes)}</output>
-                <Button size="sm" onClick={() => { set({ weights: EMPTY_DRAFT.weights }); }}>Enter a size</Button>
-              </div>
-            </Field>
+              {(props) => (
+                <div className="fit-weights fit-weights--files">
+                  <output id={props.id} className="num" aria-describedby={props['aria-describedby']}>{formatBytes(weights.bytes)}</output>
+                  <Button size="sm" onClick={() => { set({ weights: EMPTY_DRAFT.weights }); }}>Enter a size</Button>
+                </div>
+              )}
+            </FormField>
           ) : (
-            <Field
+            <FormField
               id="fit-size"
               label="Weights"
-              hint="Type the total of every weight file the server loads, in every folder of the repo and in any other repo. Where a repo holds the same weights more than once, count them once. This page shows sizes in GiB, so switch the unit beside the box to type a size given in GB. A parameter count is not a size: for a 16-bit model the count in GB is half of what its files hold, and a quantised model has no fixed ratio."
+              hint="Total weight files loaded in GiB or GB (not parameter count)."
+              className="fit-field"
             >
-              <div className="fit-weights">
-                <NumberField id="fit-size" describedBy="fit-size-hint" value={weights.size} onChange={(size) => { typeSize({ size }); }} error={errors.size} width="9rem" />
-                <Select aria-label="Unit of the size" value={weights.unit} onChange={(e) => { typeSize({ unit: e.target.value as SizeUnit }); }}>
-                  {Object.keys(SIZE_UNITS).map((unit) => <option key={unit} value={unit}>{unit}</option>)}
-                </Select>
-              </div>
-            </Field>
+              {(props) => (
+                <div className="fit-weights">
+                  <NumberField id={props.id} describedBy={props['aria-describedby']} value={weights.size} onChange={(size) => { typeSize({ size }); }} error={errors.size} width="9rem" />
+                  <Select aria-label="Unit of the size" value={weights.unit} onChange={(e) => { typeSize({ unit: e.target.value as SizeUnit }); }}>
+                    {Object.keys(SIZE_UNITS).map((unit) => <option key={unit} value={unit}>{unit}</option>)}
+                  </Select>
+                </div>
+              )}
+            </FormField>
           )}
-          <Field id="fit-layers" label="Layers" hint={`${WHEN_ALIKE} num_hidden_layers of the language model that answers, in its config.`}>
-            <NumberField id="fit-layers" describedBy="fit-layers-hint" value={shape.layers} onChange={(layers) => { typeShape({ layers }); }} error={errors.layers} />
-          </Field>
-          <Field id="fit-kv-heads" label="KV heads" hint={`${WHEN_ALIKE} num_key_value_heads, or num_attention_heads when the model has no grouped attention.`}>
-            <NumberField id="fit-kv-heads" describedBy="fit-kv-heads-hint" value={shape.kvHeads} onChange={(kvHeads) => { typeShape({ kvHeads }); }} error={errors.kvHeads} />
-          </Field>
-          <Field
+          <FormField id="fit-layers" label="Layers" hint="num_hidden_layers from the model config." className="fit-field">
+            {(props) => (
+              <NumberField id={props.id} describedBy={props['aria-describedby']} value={shape.layers} onChange={(layers) => { typeShape({ layers }); }} error={errors.layers} />
+            )}
+          </FormField>
+          <FormField id="fit-kv-heads" label="KV heads" hint="num_key_value_heads (or num_attention_heads if ungrouped)." className="fit-field">
+            {(props) => (
+              <NumberField id={props.id} describedBy={props['aria-describedby']} value={shape.kvHeads} onChange={(kvHeads) => { typeShape({ kvHeads }); }} error={errors.kvHeads} />
+            )}
+          </FormField>
+          <FormField
             id="fit-head-dim"
             label="Head size"
-            hint={headDimWorkedOut(draft) ? 'Not read from the repo: its config.json gives no head_dim, so this is hidden_size divided by num_attention_heads.' : `${WHEN_ALIKE} head_dim, or hidden_size divided by num_attention_heads where the model's code works it out that way and takes no default of its own.`}
+            hint={headDimWorkedOut(draft) ? 'Estimated as hidden_size / num_attention_heads (not in config).' : 'head_dim (or hidden_size / num_attention_heads).'}
+            className="fit-field"
           >
-            <NumberField id="fit-head-dim" describedBy="fit-head-dim-hint" value={shape.headDim} onChange={(headDim) => { typeShape({ headDim }); }} error={errors.headDim} />
-          </Field>
-          <Field
+            {(props) => (
+              <NumberField id={props.id} describedBy={props['aria-describedby']} value={shape.headDim} onChange={(headDim) => { typeShape({ headDim }); }} error={errors.headDim} />
+            )}
+          </FormField>
+          <FormField
             id="fit-context"
             label="Context length"
             hint={
@@ -178,14 +342,19 @@ export default function Fit() {
                   ? `More than this model supports (${maxContext.toLocaleString('en')} tokens).`
                   : `This model supports up to ${maxContext.toLocaleString('en')} tokens.`
             }
+            className="fit-field"
           >
-            <NumberField id="fit-context" describedBy="fit-context-hint" unit="tokens" value={draft.context} onChange={(v) => { set({ context: v }); }} error={errors.context} width="11rem" />
-          </Field>
-          <Field id="fit-kv-dtype" label="KV cache dtype" hint="fp8 halves the KV cache where the server supports it.">
-            <Select id="fit-kv-dtype" aria-describedby="fit-kv-dtype-hint" value={draft.kvDtype} onChange={(e) => { set({ kvDtype: e.target.value as KvDtype }); }}>
-              {KV_DTYPES.map((k) => <option key={k.value} value={k.value}>{k.label}</option>)}
-            </Select>
-          </Field>
+            {(props) => (
+              <NumberField id={props.id} describedBy={props['aria-describedby']} unit="tokens" value={draft.context} onChange={(v) => { set({ context: v }); }} error={errors.context} width="11rem" />
+            )}
+          </FormField>
+          <FormField id="fit-kv-dtype" label="KV cache dtype" hint="fp8 halves the KV cache where supported." className="fit-field">
+            {(props) => (
+              <Select id={props.id} aria-describedby={props['aria-describedby']} value={draft.kvDtype} onChange={(e) => { set({ kvDtype: e.target.value as KvDtype }); }}>
+                {KV_DTYPES.map((k) => <option key={k.value} value={k.value}>{k.label}</option>)}
+              </Select>
+            )}
+          </FormField>
           <div className="fit-wide fit-actions">
             <Button type="submit" variant="primary" disabled={run.status === 'loading' || lookup.status === 'loading'}>
               {run.status === 'loading' ? 'Estimating…' : 'Estimate'}
@@ -195,53 +364,32 @@ export default function Fit() {
       </Panel>
 
       {run.status === 'error' ? <ProblemBanner problem={run.problem} /> : null}
-      {run.status === 'done' ? <Result from={run.from} request={run.request} response={run.response} stale={staleResult} /> : null}
+      {run.status === 'done' ? (
+        <Result
+          from={run.from}
+          request={run.request}
+          response={run.response}
+          stale={staleResult}
+          focusNode={focusNode}
+          onClearFocusNode={() => { syncUrl({ node: null }); }}
+        />
+      ) : null}
 
-      <p className="fit-scope t-footnote">
-        The total is a range because activations and the compute graph add 10 to 20 % on top of weights and KV cache. The KV cache counts every layer as an attention
-        layer of one width, the KV heads times the head size above, run once per token. With a shape a lookup filled in, that is what vLLM keeps at its defaults or
-        more: vLLM can keep less for a model that windows its attention in some layers. With a typed shape it is
-        as right as the numbers typed: too low for a model whose layers are wider than typed or run more than once, and too high, sometimes several times, for a
-        model that windows its attention, shares a latent cache (MLA, as DeepSeek and Kimi use: 25 times less for DeepSeek-V3) or mixes in layers that keep no keys
-        (Mamba, convolution, linear attention). Not modelled: GGUF files, a model split across GPUs, the AMD GTT limit and the macOS wired-memory limit.
-      </p>
+      <details className="fit-caveats">
+        <summary>Model architecture caveats</summary>
+        <ul className="fit-caveats__list">
+          <li><strong>Activation overhead:</strong> Total range adds 10–20% above weights and KV cache for activations and the compute graph.</li>
+          <li><strong>Uniform attention:</strong> KV cache models every layer at one width (KV heads × head size) run once per token; looked-up shapes match vLLM defaults unless attention is windowed.</li>
+          <li><strong>MLA, windowed &amp; hybrid models:</strong> May overestimate models sharing a latent KV cache (MLA, e.g. DeepSeek/Kimi), sliding-window attention, or non-attention layers (Mamba, convolution, linear attention), and may underestimate wider or repeated layers.</li>
+          <li><strong>Not modelled:</strong> GGUF files, multi-GPU tensor/pipeline splits, draft or adapter models, AMD GTT limits, and macOS wired-memory limits.</li>
+        </ul>
+      </details>
     </div>
   );
 }
-
-/** The condition every hint under a shape box holds under: the keys it names describe no other model. */
-const WHEN_ALIKE = 'For a model whose layers are all alike and each run once per token:';
 
 /** What a KV cache built on a typed shape can be, said beside it: the console read no layer of the model. */
-const TYPED_SHAPE = 'Too low for a model whose layers are wider than typed or run more than once. It may be too high for the kinds of model the note at the foot of this page names.';
-
-function Field({ id, label, hint, wide, children }: { id: string; label: string; hint?: string; wide?: boolean; children: ReactNode }) {
-  return (
-    <div className={`fit-field${wide ? ' fit-wide' : ''}`}>
-      <label htmlFor={id} className="fit-field__label">{label}</label>
-      {children}
-      {hint ? <p id={`${id}-hint`} className="fit-field__hint">{hint}</p> : null}
-    </div>
-  );
-}
-
-const COLUMNS: readonly Column<NodeFit>[] = [
-  { id: 'node', header: 'Node', render: (n) => n.node_id },
-  {
-    id: 'budget',
-    header: 'Free for a model',
-    render: (n) => {
-      const b = budgetText(n.budget);
-      return (
-        <div className="fit-budget">
-          <span className="num">{b.value}</span>
-          <span className="fit-budget__detail">{b.detail}</span>
-        </div>
-      );
-    },
-  },
-  { id: 'verdict', header: 'Verdict', render: (n) => <StatusPill status={VERDICTS[n.verdict].status} label={VERDICTS[n.verdict].label} size="sm" /> },
-];
+const TYPED_SHAPE = 'May underestimate wider layers or overestimate MLA, windowed, or Mamba layers (see Model architecture caveats).';
 
 /** Where a looked-up shape came from: the repo, and the head size apart when the lookup worked it out. */
 const shapeSource = (repo: string, workedOut: boolean) => `read from ${repo}${workedOut ? `, except the head size: ${WORKED_OUT}` : ''}`;
@@ -253,19 +401,93 @@ function verdictScope({ size, shape }: ReadFrom, workedOut: boolean): string {
   return 'Every verdict below is built from the size and the shape typed on the form. The console did not read the model and cannot check them.';
 }
 
-function Result({ from, request, response, stale }: { from: ReadFrom; request: FitRequest; response: FitResponse; stale: boolean }) {
+function buildColumns(estimate: FitEstimate, focusNode: string | null): readonly Column<NodeFit>[] {
+  return [
+    {
+      id: 'node',
+      header: 'Node',
+      render: (n) => (
+        <span className={`fit-node-cell${focusNode === n.node_id ? ' is-focused' : ''}`}>
+          <span>{n.node_id}</span>
+          {focusNode === n.node_id ? <Badge tone="accent" size="sm">Selected</Badge> : null}
+        </span>
+      ),
+    },
+    {
+      id: 'budget',
+      header: 'Free for a model',
+      render: (n) => {
+        const b = budgetText(n.budget);
+        const bar = headroomBar(n.budget, estimate, n.verdict);
+        return (
+          <div className="fit-budget">
+            <div className="fit-budget__top">
+              <span className="num">{b.value}</span>
+              {bar ? <span className="fit-budget__pct num">{bar.usedPct}% of budget</span> : null}
+            </div>
+            {bar ? (
+              <div className={`fit-bar tone-${bar.tone}`} aria-hidden="true">
+                <span className="fit-bar__fill" style={{ width: `${bar.pct}%` }} />
+              </div>
+            ) : null}
+            <span className="fit-budget__detail">{b.detail}</span>
+          </div>
+        );
+      },
+    },
+    { id: 'verdict', header: 'Verdict', render: (n) => <StatusPill status={VERDICTS[n.verdict].status} label={VERDICTS[n.verdict].label} size="sm" /> },
+  ];
+}
+
+function Result({
+  from,
+  request,
+  response,
+  stale,
+  focusNode,
+  onClearFocusNode,
+}: {
+  from: ReadFrom;
+  request: FitRequest;
+  response: FitResponse;
+  stale: boolean;
+  focusNode: string | null;
+  onClearFocusNode: () => void;
+}) {
   const { estimate, nodes } = response;
   const what = `${request.facts.repo ?? 'This model'} at ${request.context_tokens.toLocaleString('en')} tokens of context, ${request.kv_dtype} KV cache`;
   const allTyped = from.size === null && from.shape === null;
   const workedOut = request.facts.head_dim_worked_out;
+  const overMaxContext = request.facts.max_context !== null && request.context_tokens > request.facts.max_context;
+  const columns = useMemo(() => buildColumns(estimate, focusNode), [estimate, focusNode]);
+
   return (
-    <Panel title="Result" subtitle={`${what}${allTyped ? ', from facts typed by hand' : ''}. Free memory is each node's latest sample.`}>
+    <Panel
+      title="Result"
+      subtitle={`${what}${allTyped ? ', from facts typed by hand' : ''}. Free memory is each node's latest sample.`}
+      actions={
+        focusNode ? (
+          <Button size="sm" variant="ghost" onClick={onClearFocusNode}>
+            Clear node filter ({focusNode})
+          </Button>
+        ) : undefined
+      }
+    >
       {stale ? (
         <div className="fit-stale">
           <Banner
             tone="stale"
             title="Inputs changed since this estimate"
             text="Press Estimate to update the verdicts for the current values."
+          />
+        </div>
+      ) : null}
+      {overMaxContext && request.facts.max_context !== null ? (
+        <div className="fit-stale">
+          <Banner
+            tone="warn"
+            title={`Context length exceeds this model's ${request.facts.max_context.toLocaleString('en')}-token limit`}
+            text={`Requested ${request.context_tokens.toLocaleString('en')} tokens. Memory estimates still model the full KV cache, though the model may reject or degrade past its supported context window.`}
           />
         </div>
       ) : null}
@@ -291,7 +513,7 @@ function Result({ from, request, response, stale }: { from: ReadFrom; request: F
         </div>
       </dl>
       <p className="fit-verdict-scope">{verdictScope(from, workedOut)}</p>
-      <Table caption="Whether the model fits on each node" columns={COLUMNS} rows={nodes} rowKey={(n) => n.node_id} empty="This console has no nodes." />
+      <Table caption="Whether the model fits on each node" columns={columns} rows={nodes} rowKey={(n) => n.node_id} empty="This console has no nodes." />
       {hasNvidiaUnifiedMemory(nodes) ? (
         <div className="fit-warning">
           <Banner

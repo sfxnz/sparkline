@@ -5,6 +5,7 @@ import { Button } from '../../design/components/Button';
 import { ConfirmDialog } from '../../design/components/Dialog';
 import { Panel } from '../../design/components/Panel';
 import { nodeDisplayStatus, statusLabel } from '../../design/components/StatusPill';
+import { useToast } from '../../design/components/Toast';
 import { api, problemOf } from '../../lib/api';
 import { isNewNode } from '../../lib/onboarding';
 import type { Problem } from '../../lib/types';
@@ -22,9 +23,10 @@ export function clearConsequences(node: string): string[] {
 
 const isReachable = (st: string | undefined) => st === 'online' || st === 'stale';
 
-export function DataSection() {
+export function DataSection({ highlighted }: { highlighted?: boolean }) {
   const order = useCluster((s) => s.order);
   const nodes = useCluster((s) => s.nodes);
+  const { toast } = useToast();
   const [target, setTarget] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [results, setResults] = useState<Record<string, Result>>({});
@@ -44,9 +46,16 @@ export function DataSection() {
     try {
       const r = await api.clearHistory(node);
       historyCache.clear(); // charts must not show the deleted ranges from cache
-      setResults((prev) => ({ ...prev, [node]: { node, ok: true, demo: r.demo === true } }));
+      const demo = r.demo === true;
+      setResults((prev) => ({ ...prev, [node]: { node, ok: true, demo } }));
+      toast({
+        title: demo ? `Demo mode: history unchanged for ${node}` : `Cleared history for ${node}`,
+        tone: demo ? 'stale' : 'ok',
+      });
     } catch (e) {
-      setResults((prev) => ({ ...prev, [node]: { node, ok: false, problem: problemOf(e, `clear the history of ${node}`) } }));
+      const problem = problemOf(e, `clear the history of ${node}`);
+      setResults((prev) => ({ ...prev, [node]: { node, ok: false, problem } }));
+      toast({ title: `Could not clear history for ${node}`, description: problem.message, tone: 'crit', assertive: true });
     } finally {
       setBusy(false);
       setTarget(null);
@@ -54,7 +63,12 @@ export function DataSection() {
   };
 
   return (
-    <Panel title="Data" subtitle="Each node’s agent keeps its own history on disk. Clearing it frees that space and resets charts for 5m–7d.">
+    <Panel
+      id="data"
+      className={highlighted ? 'set-panel--highlight' : undefined}
+      title="Data"
+      subtitle="Each node’s agent keeps its own history on disk. Clearing it frees that space and resets charts for 5m–7d."
+    >
       <div className="set-rows">
         {order.length === 0 ? <p className="t-callout t-secondary">No nodes are configured yet.</p> : null}
         {order.map((id) => {

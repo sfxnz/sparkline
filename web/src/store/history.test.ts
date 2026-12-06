@@ -1,4 +1,5 @@
 import type { HistoryResponse } from '../lib/types';
+import { useConnection } from './connection';
 import { joinHistoryRefresh, HistoryCache } from './history';
 
 const resp = (node: string): HistoryResponse => ({ node_id: node, resolution_s: 10, ts: [1], series: {}, min: {}, max: {} });
@@ -129,5 +130,29 @@ describe('joinHistoryRefresh', () => {
     stopB();
     stopC();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('refreshes on visibilitychange resume and useConnection recovery to live', () => {
+    vi.useFakeTimers();
+    useConnection.setState({ status: 'live', everLive: true });
+    Object.defineProperty(document, 'hidden', { value: false, configurable: true });
+    const refresh = vi.fn();
+    const stop = joinHistoryRefresh('24h', refresh);
+
+    Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(refresh).not.toHaveBeenCalled();
+
+    Object.defineProperty(document, 'hidden', { value: false, configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(refresh).toHaveBeenCalledTimes(1);
+
+    useConnection.setState({ status: 'reconnecting', everLive: true, attempts: 1, lastError: 'socket', phase: { kind: 'trying' }, retryAt: null });
+    expect(refresh).toHaveBeenCalledTimes(1);
+
+    useConnection.setState({ status: 'live', everLive: true, attempts: 0, lastError: null, retryAt: null });
+    expect(refresh).toHaveBeenCalledTimes(2);
+
+    stop();
   });
 });

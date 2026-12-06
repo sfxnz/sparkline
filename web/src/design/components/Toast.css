@@ -1,0 +1,97 @@
+.ds-toasts {
+  position: fixed;
+  inset-block-end: max(var(--space-4), env(safe-area-inset-bottom));
+  inset-inline-end: max(var(--space-4), env(safe-area-inset-right, 0px), env(safe-area-inset-left, 0px));
+  z-index: var(--z-toast);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  width: min(24rem, calc(100vw - 2 * var(--space-4)));
+  pointer-events: none;
+}
+
+.ds-toast {
+  pointer-events: auto;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: start;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-3) var(--space-3) var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  background: var(--material-thick);
+  backdrop-filter: var(--blur-regular);
+  border: var(--hairline) solid var(--separator-strong);
+  box-shadow: var(--shadow-3);
+  color: var(--text-1);
+  animation: ds-toast-in var(--dur-base) var(--ease-out);
+}
+.ds-toast__icon {
+  width: 1.125rem;
+  height: 1.125rem;
+  color: var(--tone, var(--accent));
+  margin-block-start: 0.125rem;
+}
+.ds-toast__body {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.ds-toast__title {
+  font-size: var(--fs-callout);
+  line-height: var(--lh-callout);
+  font-weight: 600;
+  color: var(--text-1);
+}
+.ds-toast__desc {
+  font-size: var(--fs-footnote);
+  line-height: var(--lh-footnote);
+  color: var(--text-2);
+}
+.ds-toast__action {
+  margin-block-start: var(--space-1);
+  justify-self: start;
+}
+.ds-toast__close {
+  flex: none;
+  margin-block-start: -0.1875rem;
+  margin-inline-end: -0.1875rem;
+}
+
+@keyframes ds-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (max-width: 40rem) {
+  .ds-toasts {
+    inset-inline: var(--space-3);
+    width: auto;
+  }
+}
+
+@media (pointer: coarse), (max-width: 40rem) {
+  .ds-toast__close {
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ds-toast {
+    animation: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .ds-toast {
+    border: 1px solid CanvasText;
+    background: Canvas;
+    box-shadow: none;
+  }
+}

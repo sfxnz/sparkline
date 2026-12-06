@@ -18,7 +18,7 @@ export interface BannerProps {
 export function Banner({ tone, title, text, action, assertive }: BannerProps) {
   const Icon = tone === 'ok' ? CircleCheck : tone === 'stale' ? Info : TriangleAlert;
   return (
-    <div className={`ds-banner tone-${tone}`} role={assertive ? 'alert' : undefined}>
+    <div className={`ds-banner tone-${tone}`} role={assertive ? 'alert' : 'status'}>
       <Icon aria-hidden="true" />
       <div>
         <p className="ds-banner__title">{title}</p>

@@ -171,6 +171,23 @@ describe('sign-in link', () => {
     expect(window.location.hash).toBe('');
   });
 
+  it('suppresses autoFocus during automatic link exchange and focuses input only if link token fails', async () => {
+    let answer: (r: Response) => void = () => undefined;
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => { answer = resolve; })));
+    const { loc, hist } = address('#token=pending-link-token');
+    captureSignInLink(loc, hist);
+    show(false);
+
+    const input = screen.getByLabelText('Console token');
+    expect(input).not.toHaveFocus();
+    expect(document.querySelector('.ds-brandmark')).toBeInTheDocument();
+    expect(document.querySelector('.ds-formfield')).toBeInTheDocument();
+
+    act(() => { answer(new Response('{}', { status: 401 })); });
+    expect(await screen.findByText('That token wasn’t accepted.')).toBeInTheDocument();
+    expect(input).toHaveFocus();
+  });
+
   it('falls back to the form with the usual error when the link token is wrong', async () => {
     vi.stubGlobal('fetch', reply(401, { problem: { message: 'Wrong token', cause: '', fix: '' } }));
     const { loc, hist } = address('#token=not-the-token');

@@ -1,3 +1,6 @@
+import { Gauge, Scale } from 'lucide-react';
+import { Link } from 'wouter';
+import { paths } from '../../../app/routes';
 import { Panel } from '../../../design/components/Panel';
 import { Skeleton } from '../../../design/components/Skeleton';
 import { Stat } from '../../../design/components/Stat';
@@ -31,7 +34,7 @@ export function ModelServersPanel({ nodeId }: { nodeId: string }) {
         <Skeleton height={56} radius={8} />
       ) : servers?.length ? (
         <div className={`nllm${stale ? ' nllm--stale' : ''}`}>
-          {servers.map((s) => <ModelServerCard key={s.port} server={s} />)}
+          {servers.map((s) => <ModelServerCard key={s.port} nodeId={nodeId} server={s} />)}
         </div>
       ) : declared ? (
         <Unsupported gap={declared} block />
@@ -46,13 +49,34 @@ export function ModelServersPanel({ nodeId }: { nodeId: string }) {
   );
 }
 
-function ModelServerCard({ server }: { server: ModelServerSample }) {
+function ModelServerCard({ nodeId, server }: { nodeId: string; server: ModelServerSample }) {
   const title = serverTitle(server);
+  const running = server.state !== 'down';
+  const primaryModel = server.models[0]?.name;
+  const benchHref = `${paths.benchmarks}?configure=1&node=${encodeURIComponent(nodeId)}`;
+  const fitHref = primaryModel
+    ? `${paths.fit}?repo=${encodeURIComponent(primaryModel)}&node=${encodeURIComponent(nodeId)}`
+    : `${paths.fit}?node=${encodeURIComponent(nodeId)}`;
+
   return (
     <section className="nllm__server" aria-label={`Model server on port ${String(server.port)}`}>
       <header className="nllm__head">
         <h3 className="nllm__title" title={title}>{title}</h3>
         <StatusPill status={SERVER_PILL[server.state]} label={STATE_LABEL[server.state]} size="sm" />
+        {running ? (
+          <div className="nllm__actions">
+            <Link href={benchHref} className="btn btn--secondary btn--sm nllm__cta">
+              <Gauge className="btn__icon" aria-hidden="true" />
+              <span>Run benchmark</span>
+            </Link>
+            {primaryModel ? (
+              <Link href={fitHref} className="btn btn--ghost btn--sm nllm__cta">
+                <Scale className="btn__icon" aria-hidden="true" />
+                <span>Check fit</span>
+              </Link>
+            ) : null}
+          </div>
+        ) : null}
       </header>
       <p className="nfoot"><Facts server={server} /></p>
       {server.models.length > 1 || server.models[0]?.context_len ? (

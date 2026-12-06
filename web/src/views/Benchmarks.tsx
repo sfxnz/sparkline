@@ -1,6 +1,6 @@
 // Lazy chunk: the benchmark suite. One entry for /benchmarks (catalog + history), /benchmarks/runs/:id (a run) and
 // /benchmarks/compare?ids= (side-by-side); everything it renders lives in ./bench and stays out of the main bundle.
-import { useRoute } from 'wouter';
+import { useRoute, useSearch } from 'wouter';
 import { Compare } from './bench/Compare';
 import { Home } from './bench/Home';
 import { RunView } from './bench/RunView';
@@ -17,10 +17,13 @@ function decode(s: string): string {
 export default function Benchmarks() {
   const [isRun, params] = useRoute<{ id: string }>('/benchmarks/runs/:id');
   const [isCompare] = useRoute('/benchmarks/compare');
+  const search = useSearch();
   if (isRun) {
     const id = decode(params.id);
     return <RunView key={id} id={id} />;
   }
   if (isCompare) return <Compare />;
+  const runParam = new URLSearchParams(search).get('run');
+  if (runParam) return <RunView key={runParam} id={runParam} />;
   return <Home />;
 }

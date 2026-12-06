@@ -30,9 +30,62 @@ export class NodeBuffer {
   /** Ts of the last live sample each GPU answered in. The rings alone cannot tell, as pstate and the graphics and
    *  video clocks answer but have no ring. */
   readonly gpuSeen = new Map<number, number>();
+  /** Consecutive strictly-increasing samples behind lastTs(), used to detect NTP backward clock jumps. */
+  backwardStreak: Sample[] = [];
 
   constructor(readonly capacity: number) {
     this.ts = new Float64Array(capacity);
+  }
+
+  /** Rewind the ring buffer to drop any ticks at or after `ts` (for NTP backward clock jumps). */
+  rewindBefore(ts: number): void {
+    const keep = this.lowerBound(ts);
+    this.length = keep;
+    const lastKeptTs = keep > 0 ? (this.ts[this.index(keep - 1)] ?? -Infinity) : -Infinity;
+    for (const [key, seen] of this.keyLastSeen) {
+      if (seen >= ts) {
+        if (keep > 0) this.keyLastSeen.set(key, lastKeptTs);
+        else this.keyLastSeen.delete(key);
+      }
+    }
+    for (const [idx, seen] of this.gpuSeen) {
+      if (seen >= ts) this.gpuSeen.delete(idx);
+    }
+    if (keep === 0) {
+      this.latest = null;
+    } else if (this.latest && this.latest.ts >= ts) {
+      this.latest = { ...this.latest, ts: lastKeptTs, procs: null };
+    }
+  }
+
+  /** Evict one dead key whose values have all rolled out of the ring, returning its cleared Float64Array for reuse. */
+  evictDeadKey(oldestTs: number, incomingHas: (key: string) => boolean): Float64Array | null {
+    let victim: string | null = null;
+    let victimTs = Infinity;
+    for (const key of this.values.keys()) {
+      if (incomingHas(key)) continue;
+      const seen = this.keyLastSeen.get(key) ?? -Infinity;
+      if (seen < oldestTs && seen < victimTs) {
+        victim = key;
+        victimTs = seen;
+      }
+    }
+    if (!victim) return null;
+    const reused = this.values.get(victim);
+    if (!reused) return null;
+    this.values.delete(victim);
+    this.keyLastSeen.delete(victim);
+    reused.fill(NaN);
+    return reused;
+  }
+
+  /** Record keyLastSeen for a key (used by column-wise seed). */
+  setKeyLastSeen(key: string, ts: number): void {
+    this.keyLastSeen.set(key, ts);
+  }
+
+  getKeyLastSeen(key: string): number | undefined {
+    return this.keyLastSeen.get(key);
   }
 
   /** Append one tick. Returns false if rejected as out-of-order or duplicate. */
@@ -125,6 +178,7 @@ export class LiveStore {
   private readonly dirtyNodes = new Set<string>();
   private readonly dirtyKeys = new Set<string>();
   private scheduled = false;
+  private visibilityListening = false;
   private readonly schedule: (cb: () => void) => void;
   private revisions = 0;
 
@@ -135,10 +189,28 @@ export class LiveStore {
     this.schedule =
       schedule ??
       ((cb) => {
-        if (typeof requestAnimationFrame === 'function' && typeof document !== 'undefined' && !document.hidden) {
-          requestAnimationFrame(cb);
-        } else setTimeout(cb, 16);
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(cb);
+        else setTimeout(cb, 16);
       });
+  }
+
+  private readonly onVisibilityChange = () => {
+    if (typeof document !== 'undefined' && !document.hidden) {
+      this.unlistenVisibility();
+      if (this.dirtyNodes.size || this.dirtyKeys.size) this.flush();
+    }
+  };
+
+  private listenVisibility(): void {
+    if (this.visibilityListening || typeof document === 'undefined') return;
+    this.visibilityListening = true;
+    document.addEventListener('visibilitychange', this.onVisibilityChange);
+  }
+
+  private unlistenVisibility(): void {
+    if (!this.visibilityListening || typeof document === 'undefined') return;
+    this.visibilityListening = false;
+    document.removeEventListener('visibilitychange', this.onVisibilityChange);
   }
 
   buffer(node: string): NodeBuffer | undefined {
@@ -156,6 +228,29 @@ export class LiveStore {
 
   pushSample(sample: Sample): void {
     const b = this.ensure(sample.node_id);
+    if (b.length > 0 && sample.ts <= b.lastTs()) {
+      if (sample.ts < b.lastTs()) {
+        const streak = b.backwardStreak;
+        const prev = streak[streak.length - 1];
+        if (!prev || sample.ts > prev.ts) streak.push(sample);
+        else b.backwardStreak = [sample];
+        if (b.backwardStreak.length >= 3) {
+          const jumped = b.backwardStreak;
+          b.backwardStreak = [];
+          const first = jumped[0];
+          if (first) {
+            b.rewindBefore(first.ts);
+            for (const s of jumped) this.applySample(b, s);
+          }
+        }
+      }
+      return;
+    }
+    b.backwardStreak = [];
+    this.applySample(b, sample);
+  }
+
+  private applySample(b: NodeBuffer, sample: Sample): void {
     const flat = flatten(sample);
     // Reject out-of-order or duplicate ticks before mutating latest / gpuSeen / revision.
     if (!b.push(sample.ts, flat)) return;
@@ -167,38 +262,159 @@ export class LiveStore {
     this.markDirty(sample.node_id, flat.keys());
   }
 
-  /** Back-fill a node from a HistoryResponse, merged by timestamp: ticks the buffer doesn't hold are added, held
-   *  ticks keep their values, and the newest `capacity` ticks are kept. */
+  /** Back-fill a node from a HistoryResponse, merged column-wise by timestamp without per-tick Map allocations:
+   *  ticks the buffer doesn't hold are added, held ticks keep their values, and the newest `capacity` ticks are kept. */
   seed(resp: HistoryResponse): void {
+    const respLen = resp.ts.length;
+    if (!respLen) return;
     const b = this.ensure(resp.node_id);
     const keys = Object.keys(resp.series);
-    const rows: { ts: number; flat: Map<string, number> }[] = [];
+
+    const addedIdx: number[] = [];
+    const seenTs = new Set<number>();
     let firstAdded = Infinity;
-    resp.ts.forEach((t, i) => {
+    let sorted = true;
+    let prevT = -Infinity;
+    for (let i = 0; i < respLen; i++) {
+      const t = resp.ts[i];
+      if (t === undefined || !Number.isFinite(t)) continue;
       const n = b.lowerBound(t);
-      if (n < b.length && b.ts[b.index(n)] === t) return;
-      firstAdded = Math.min(firstAdded, t);
-      const flat = new Map<string, number>();
-      for (const k of keys) {
-        const v = resp.series[k]?.[i];
-        if (v != null) flat.set(k, v);
-      }
-      rows.push({ ts: t, flat });
-    });
-    if (!rows.length) return;
-    const keep = b.lowerBound(firstAdded);
-    for (let n = keep; n < b.length; n++) {
-      const i = b.index(n);
-      const flat = new Map<string, number>();
-      for (const [k, ring] of b.values) {
-        const v = ring[i];
-        if (v !== undefined && !Number.isNaN(v)) flat.set(k, v);
-      }
-      rows.push({ ts: b.ts[i] ?? 0, flat });
+      if (n < b.length && b.ts[b.index(n)] === t) continue;
+      if (seenTs.has(t)) continue;
+      seenTs.add(t);
+      if (t < firstAdded) firstAdded = t;
+      if (t < prevT) sorted = false;
+      prevT = t;
+      addedIdx.push(i);
     }
-    rows.sort((x, y) => x.ts - y.ts);
-    b.length = keep;
-    for (const r of rows.slice(-this.capacity)) b.push(r.ts, r.flat);
+    const addedCount = addedIdx.length;
+    if (!addedCount) return;
+
+    if (!sorted) {
+      addedIdx.sort((ia, ib) => (resp.ts[ia] ?? 0) - (resp.ts[ib] ?? 0));
+    }
+
+    const oldStart = b.start;
+    const keep = b.lowerBound(firstAdded);
+    const oldTailLen = b.length - keep;
+    const tailLen = oldTailLen + addedCount;
+    const totalLen = Math.min(b.capacity, keep + tailLen);
+    const startInCombined = keep + tailLen - totalLen;
+    const tailSkip = Math.max(0, startInCombined - keep);
+    const tailOutLen = tailLen - tailSkip;
+    const newKeep = Math.max(0, keep - startInCombined);
+    const newStart = startInCombined < keep ? (oldStart + startInCombined) % b.capacity : oldStart;
+
+    const tailSrc = new Int32Array(tailOutLen);
+    const tailTs = new Float64Array(tailOutLen);
+    let pOld = 0;
+    let pNew = 0;
+    let outPos = 0;
+    for (let step = 0; step < tailLen; step++) {
+      const nextNewIdx = addedIdx[pNew];
+      const nextNewTs = nextNewIdx !== undefined ? (resp.ts[nextNewIdx] ?? 0) : Infinity;
+      const takeOld =
+        pOld < oldTailLen &&
+        (nextNewIdx === undefined || (b.ts[(oldStart + keep + pOld) % b.capacity] ?? 0) <= nextNewTs);
+      if (takeOld) {
+        if (step >= tailSkip) {
+          tailSrc[outPos] = ~pOld;
+          tailTs[outPos] = b.ts[(oldStart + keep + pOld) % b.capacity] ?? 0;
+          outPos++;
+        }
+        pOld++;
+      } else if (nextNewIdx !== undefined) {
+        pNew++;
+        if (step >= tailSkip) {
+          tailSrc[outPos] = nextNewIdx;
+          tailTs[outPos] = resp.ts[nextNewIdx] ?? 0;
+          outPos++;
+        }
+      }
+    }
+
+    for (let j = 0; j < tailOutLen; j++) {
+      b.ts[(newStart + newKeep + j) % b.capacity] = tailTs[j] ?? 0;
+    }
+    b.start = newStart;
+    b.length = totalLen;
+    const oldestTs = b.length > 0 ? (b.ts[b.start] ?? -Infinity) : -Infinity;
+
+    const scratch = oldTailLen > 0 ? new Float64Array(oldTailLen) : null;
+    const tickCounts = new Int32Array(tailOutLen);
+
+    for (const [key, ring] of b.values) {
+      const col = resp.series[key];
+      if (scratch) {
+        for (let m = 0; m < oldTailLen; m++) {
+          scratch[m] = ring[(oldStart + keep + m) % b.capacity] ?? NaN;
+        }
+      }
+      let lastSeen = b.getKeyLastSeen(key) ?? -Infinity;
+      for (let j = 0; j < tailOutLen; j++) {
+        const src = tailSrc[j] ?? 0;
+        let v: number;
+        if (src < 0) {
+          v = scratch ? (scratch[~src] ?? NaN) : NaN;
+        } else {
+          const raw = col?.[src];
+          v = raw == null ? NaN : raw;
+        }
+        ring[(newStart + newKeep + j) % b.capacity] = v;
+        if (!Number.isNaN(v)) {
+          tickCounts[j] = (tickCounts[j] ?? 0) + 1;
+          const t = tailTs[j] ?? -Infinity;
+          if (t > lastSeen) lastSeen = t;
+        }
+      }
+      if (lastSeen > -Infinity) b.setKeyLastSeen(key, lastSeen);
+    }
+
+    const newCols: { key: string; col: readonly (number | null)[]; lastSeen: number }[] = [];
+    for (const key of keys) {
+      if (b.values.has(key)) continue;
+      const col = resp.series[key];
+      if (!col) continue;
+      let lastSeen = -Infinity;
+      for (let j = 0; j < tailOutLen; j++) {
+        const src = tailSrc[j] ?? -1;
+        if (src < 0) continue;
+        const raw = col[src];
+        if (raw != null && !Number.isNaN(raw)) {
+          tickCounts[j] = (tickCounts[j] ?? 0) + 1;
+          const t = tailTs[j] ?? -Infinity;
+          if (t > lastSeen) lastSeen = t;
+        }
+      }
+      if (lastSeen > -Infinity) newCols.push({ key, col, lastSeen });
+    }
+
+    for (let j = 0; j < tailOutLen; j++) {
+      const tc = tickCounts[j] ?? 0;
+      if (tc > b.largestTick) b.largestTick = tc;
+    }
+    const keyCap = Math.max(KEY_CAP_FLOOR, 2 * b.largestTick);
+    const respKeySet = newCols.length > 0 ? new Set(keys) : null;
+
+    for (const { key, col, lastSeen } of newCols) {
+      let ring: Float64Array;
+      if (b.values.size >= keyCap) {
+        const reused = b.evictDeadKey(oldestTs, (k) => respKeySet?.has(k) ?? false);
+        if (!reused) continue;
+        ring = reused;
+      } else {
+        ring = new Float64Array(b.capacity).fill(NaN);
+      }
+      for (let j = 0; j < tailOutLen; j++) {
+        const src = tailSrc[j] ?? -1;
+        if (src < 0) continue;
+        const raw = col[src];
+        if (raw != null) ring[(newStart + newKeep + j) % b.capacity] = raw;
+      }
+      b.values.set(key, ring);
+      b.setKeyLastSeen(key, lastSeen);
+    }
+
     b.revision = ++this.revisions;
     this.markDirty(resp.node_id, keys);
   }
@@ -207,6 +423,9 @@ export class LiveStore {
     const b = this.nodes.get(node);
     if (!b || b.runEnded) return;
     b.runEnded = true;
+    if (b.latest?.procs) {
+      b.latest = { ...b.latest, procs: null };
+    }
     b.revision = ++this.revisions;
     this.markDirty(node, []);
   }
@@ -317,9 +536,18 @@ export class LiveStore {
   private markDirty(node: string, keys: Iterable<string>): void {
     this.dirtyNodes.add(node);
     if (this.keyListeners.size) for (const k of keys) this.dirtyKeys.add(`${node}\u0000${k}`);
+    if (typeof document !== 'undefined' && document.hidden) {
+      this.listenVisibility();
+      return;
+    }
     if (this.scheduled) return;
     this.scheduled = true;
     this.schedule(() => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        this.scheduled = false;
+        this.listenVisibility();
+        return;
+      }
       this.flush();
     });
   }
@@ -327,6 +555,7 @@ export class LiveStore {
   /** Deliver pending notifications now (normally called once per animation frame). */
   flush(): void {
     this.scheduled = false;
+    this.unlistenVisibility();
     const nodes = [...this.dirtyNodes];
     const keys = [...this.dirtyKeys];
     this.dirtyNodes.clear();

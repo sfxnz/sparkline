@@ -30,14 +30,15 @@ export function SettingRow({ id, title, description, htmlFor, children }: RowPro
   );
 }
 
-export function SettingRowSkeleton({ control = 160 }: { control?: number }) {
+export function SettingRowSkeleton({ control = '10rem' }: { control?: number | string }) {
+  const controlWidth = typeof control === 'number' ? `min(100%, ${control / 16}rem)` : `min(100%, ${control})`;
   return (
     <div className="set-row" aria-hidden="true">
       <div className="set-row__text">
-        <Skeleton width={150} height={14} />
-        <Skeleton width={280} height={12} />
+        <Skeleton width="min(100%, 9.375rem)" height="0.875rem" />
+        <Skeleton width="min(100%, 17.5rem)" height="0.75rem" />
       </div>
-      <Skeleton width={control} height={32} radius={10} />
+      <Skeleton width={controlWidth} height="2rem" radius="0.625rem" />
     </div>
   );
 }
@@ -46,7 +47,7 @@ interface ActionsProps {
   dirty: boolean;
   invalid: boolean;
   status: SaveStatus;
-  onSave: () => void;
+  onSave?: () => void;
   onRevert: () => void;
 }
 
@@ -62,10 +63,10 @@ export function SectionActions({ dirty, invalid, status, onSave, onRevert }: Act
           </span>
         ) : dirty ? (invalid ? 'Fix the highlighted field to save' : 'Unsaved changes') : null}
       </span>
-      <Button size="sm" variant="ghost" icon={<RotateCcw />} disabled={!dirty || saving} onClick={onRevert}>
+      <Button type="button" size="sm" variant="ghost" icon={<RotateCcw />} disabled={!dirty || saving} onClick={onRevert}>
         Revert
       </Button>
-      <Button size="sm" variant="primary" disabled={!dirty || invalid || saving} onClick={onSave}>
+      <Button type={onSave ? 'button' : 'submit'} size="sm" variant="primary" disabled={!dirty || invalid || saving} onClick={onSave}>
         {saving ? 'Saving…' : 'Save'}
       </Button>
     </div>

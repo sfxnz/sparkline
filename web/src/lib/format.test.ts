@@ -6,11 +6,14 @@ import {
   formatAgo,
   formatBitrate,
   formatBytes,
+  formatChartTime,
   formatClock,
   formatCost,
+  formatDateTime,
   formatDuration,
   formatEnergy,
   formatFreq,
+  formatMs,
   formatPercent,
   formatTemp,
   formatWatts,
@@ -81,7 +84,25 @@ describe('format', () => {
     expect(text(bytesParts(Number.NaN))).toBe(DASH);
   });
 
-  it('clock is 24 h with seconds', () => {
-    expect(formatClock(new Date(2026, 0, 2, 3, 4, 5).getTime() / 1000)).toBe('03:04:05');
+  it('clock is 24 h with seconds and chart date-time uses {D} {MMM} {HH}:{mm} for >= 24h spans', () => {
+    const ts = new Date(2026, 0, 2, 3, 4, 5).getTime() / 1000;
+    expect(formatClock(ts)).toBe('03:04:05');
+    expect(formatDateTime(ts)).toBe('2 Jan 03:04');
+    expect(formatChartTime(ts, 3600)).toBe('03:04:05');
+    expect(formatChartTime(ts, 86400)).toBe('2 Jan 03:04');
+  });
+
+  it('normalizes -0 and tiny negative values rounding to zero so "-0" never renders', () => {
+    expect(formatTemp(-0.1)).toBe(`0${NB}°C`);
+    expect(formatTemp(-0)).toBe(`0${NB}°C`);
+    expect(formatPercent(-0.2)).toBe('0%');
+    expect(formatPercent(-0.04, 1)).toBe('0.0%');
+    expect(formatWatts(-0.01)).toBe(`0.0${NB}W`);
+    expect(formatBytes(-0)).toBe(`0${NB}B`);
+    expect(formatBitrate(-0)).toBe(`0${NB}b/s`);
+    expect(formatFreq(-0.2)).toBe(`0${NB}MHz`);
+    expect(formatEnergy(-0)).toBe(`0.00${NB}kWh`);
+    expect(formatCost(-0.001)).toBe('£0.00');
+    expect(formatMs(-0.2)).toBe(`0${NB}ms`);
   });
 });

@@ -1,0 +1,21 @@
+.ds-brandmark {
+  flex: none;
+  display: inline-flex;
+  filter: drop-shadow(0 2px 6px color-mix(in srgb, var(--accent) 35%, transparent));
+}
+.ds-brandmark svg {
+  display: block;
+  border-radius: 9px;
+}
+
+@media (forced-colors: active) {
+  .ds-brandmark {
+    filter: none;
+  }
+  .ds-brandmark rect {
+    fill: Highlight;
+  }
+  .ds-brandmark path {
+    stroke: HighlightText;
+  }
+}

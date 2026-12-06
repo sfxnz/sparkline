@@ -1,7 +1,7 @@
 import type { Status } from '../../design/components/StatusPill';
 import { DASH, formatBytes } from '../../lib/format';
 import { ApiError } from '../../lib/api';
-import type { FitEstimate, FitRequest, FitVerdict, KvDtype, LookupFailure, ModelFacts, ModelShape, NodeBudget, NodeFit } from '../../lib/types';
+import type { FitEstimate, FitRequest, FitVerdict, KvDtype, LookupFailure, ModelFacts, ModelShape, NodeBudget, NodeFit, Recipe, Sample, Serve } from '../../lib/types';
 
 /** Bytes in the units a size is typed in: GiB as this page shows sizes, GB as Hugging Face lists a file's size. */
 export const SIZE_UNITS = { GiB: 2 ** 30, GB: 1e9 } as const;
@@ -170,6 +170,88 @@ export function budgetText(b: NodeBudget): { value: string; detail: string } {
 }
 
 export const hasNvidiaUnifiedMemory = (nodes: readonly NodeFit[]) => nodes.some((n) => n.budget.kind === 'unified' && n.budget.gpu_vendor === 'nvidia');
+
+export interface HeadroomBar {
+  /** Percentage of node budget consumed at total_high, clamped 4..100 for bar width. */
+  pct: number;
+  /** Unclamped percentage of node budget needed (e.g. 42 or 198). */
+  usedPct: number;
+  tone: 'ok' | 'warn' | 'crit';
+}
+
+export function headroomBar(budget: NodeBudget, estimate: FitEstimate, verdict: FitVerdict): HeadroomBar | null {
+  if (budget.kind === 'unknown' || budget.bytes <= 0) return null;
+  const usedPct = Math.round((estimate.total_high / budget.bytes) * 100);
+  const pct = Math.min(100, Math.max(4, usedPct));
+  const tone = verdict === 'fits' ? 'ok' : verdict === 'tight' ? 'warn' : 'crit';
+  return { pct, usedPct, tone };
+}
+
+export interface FitPreset {
+  repo: string;
+  source: string;
+  nodeId: string | null;
+  contextLen: number | null;
+}
+
+const HF_REPO_RE = /^[^/\s]+\/[^/\s]+$/;
+const ACTIVE_SERVE = new Set(['starting', 'serving', 'stopping']);
+
+export function collectFitPresets(input: {
+  order: readonly string[];
+  latestByNode: (nodeId: string) => Sample | null;
+  serves: Readonly<Record<string, Serve>>;
+  recipes: readonly Recipe[];
+  focusNode?: string | null;
+}): FitPreset[] {
+  const byRepo = new Map<string, FitPreset>();
+  const orderedNodes = input.focusNode
+    ? [input.focusNode, ...input.order.filter((id) => id !== input.focusNode)]
+    : input.order;
+
+  for (const nodeId of orderedNodes) {
+    const sample = input.latestByNode(nodeId);
+    for (const srv of sample?.llm ?? []) {
+      if (srv.state === 'down') continue;
+      for (const m of srv.models) {
+        const repo = m.name.trim();
+        if (!HF_REPO_RE.test(repo) || byRepo.has(repo)) continue;
+        byRepo.set(repo, {
+          repo,
+          source: `Running on ${nodeId}`,
+          nodeId,
+          contextLen: m.context_len ?? null,
+        });
+      }
+    }
+  }
+
+  const activeRecipeRepos = new Set<string>();
+  for (const s of Object.values(input.serves)) {
+    if (ACTIVE_SERVE.has(s.status)) activeRecipeRepos.add(s.repo);
+  }
+  const sortedRecipes = [...input.recipes].sort((a, b) => {
+    const aActive = activeRecipeRepos.has(a.repo) ? 0 : 1;
+    const bActive = activeRecipeRepos.has(b.repo) ? 0 : 1;
+    return aActive - bActive;
+  });
+
+  for (const r of sortedRecipes) {
+    const isServing = activeRecipeRepos.has(r.repo);
+    for (const model of r.models) {
+      const repo = model.trim();
+      if (!HF_REPO_RE.test(repo) || byRepo.has(repo)) continue;
+      byRepo.set(repo, {
+        repo,
+        source: isServing ? `Serving: ${r.name ?? r.repo}` : `Recipe: ${r.name ?? r.repo}`,
+        nodeId: null,
+        contextLen: null,
+      });
+    }
+  }
+
+  return [...byRepo.values()].slice(0, 8);
+}
 
 /** True when two parsed FitRequests ask the console for the exact same calculation. */
 export function sameRequest(a: FitRequest, b: FitRequest): boolean {

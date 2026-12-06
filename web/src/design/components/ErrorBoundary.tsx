@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { Button } from './Button';
 import { ProblemState } from './ProblemState';
 
 interface Props {
@@ -38,13 +39,33 @@ export class ErrorBoundary extends Component<Props, State> {
   override render(): ReactNode {
     const { error } = this.state;
     if (!error) return this.props.children;
+    const summaryText = error.message.trim() || 'Unknown display error';
+    const stackLines = error.stack ? error.stack.split('\n').slice(0, 6).join('\n') : '';
     return (
       <ProblemState
         compact={this.props.compact}
         message={`${this.props.what ?? 'This panel'} couldn’t be displayed`}
-        cause={error.message || 'An unexpected error occurred while rendering.'}
-        fix="Retry. If it keeps failing, reload the page; other panels are unaffected."
+        cause="An unexpected display error occurred in this section. Other panels are unaffected."
+        fix="Try again, or reload the page if it keeps happening."
         onRetry={this.retry}
+        footnote={
+          <div className="state__error-extra">
+            <Button
+              variant="ghost"
+              size={this.props.compact ? 'sm' : 'md'}
+              onClick={() => { window.location.reload(); }}
+            >
+              Reload page
+            </Button>
+            <details className="state__tech">
+              <summary>Technical details</summary>
+              <div className="state__tech-body">
+                <code>{summaryText}</code>
+                {stackLines ? <pre className="state__tech-stack">{stackLines}</pre> : null}
+              </div>
+            </details>
+          </div>
+        }
       />
     );
   }

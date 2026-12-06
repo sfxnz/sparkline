@@ -3,6 +3,7 @@
 // The overview card and the node's own page both show this block.
 import { Ban, RotateCw, Server, Unplug } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { BrandMark } from '../../design/components/BrandMark';
 import { Button } from '../../design/components/Button';
 import { CommandLine } from '../../design/components/CommandLine';
 import { InlineCode } from '../../design/components/InlineCode';
@@ -14,15 +15,6 @@ import { serverNow, useCluster } from '../../store/cluster';
 import { useConnection } from '../../store/connection';
 import './nodeSetup.css';
 
-function Mark() {
-  return (
-    <svg className="setup-link__mark" viewBox="0 0 32 32" aria-hidden="true">
-      <rect width="32" height="32" rx="9" fill="var(--accent-fill)" />
-      <path d="M7 19.5h4l2.5-7 4 12 3-9 1.5 4H25" fill="none" stroke="#fff" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
 function LinkPicture({ node }: { node: NodeState }) {
   const reach = reachOf(node.status);
   const Stop = reach === 'turned-away' ? Ban : Unplug;
@@ -31,7 +23,7 @@ function LinkPicture({ node }: { node: NodeState }) {
     : `The console tried ${node.node_id} at ${agentAddress(node.url)} and nothing answered.`;
   return (
     <div className="setup-link" data-reach={reach} role="img" aria-label={said}>
-      <span className="setup-link__end"><Mark />Console</span>
+      <span className="setup-link__end"><BrandMark size={14} className="setup-link__mark" />Console</span>
       <span className="setup-link__wire"><span className="setup-link__stop"><Stop /></span></span>
       <span className="setup-link__end setup-link__end--far"><Server />{node.node_id}</span>
     </div>
@@ -73,7 +65,7 @@ function Retry({ node }: { node: NodeState }) {
               {trying ? (
                 <span>Trying now…</span>
               ) : turnedAway ? (
-                <span>It goes live once the fix above is done. Until then every try gets the same answer (next in <span className="num">{secs}&nbsp;s</span>).</span>
+                <span>It goes live once the fix shown is done. Until then every try gets the same answer (next in <span className="num">{secs}&nbsp;s</span>).</span>
               ) : (
                 <span>Trying again in <span className="num">{secs}&nbsp;s</span></span>
               )}

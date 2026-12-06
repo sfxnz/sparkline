@@ -179,37 +179,49 @@ export function useEnergyToday(ids: readonly string[]): EnergyToday {
       .join('\u0000'),
   );
   const currentNodes = useCluster.getState().nodes;
-  const fetchKey = ids
-    .flatMap((id) => {
-      const info = currentNodes[id]?.info;
-      if (gpuSetGap(info, 'energy_j', 'every') !== null) return [];
-      const keys = energyKeys(info, liveStore.latest(id)).filter(Boolean);
-      return keys.length ? [`${id}\u0001${keys.join('\u0001')}`] : [];
-    })
-    .join('\u0000');
+  const fetchEntries: [string, string][] = [];
+  const skippedOfflineIds: string[] = [];
+  for (const id of ids) {
+    const info = currentNodes[id]?.info;
+    if (gpuSetGap(info, 'energy_j', 'every') !== null) continue;
+    const keys = energyKeys(info, liveStore.latest(id)).filter(Boolean);
+    if (!keys.length) continue;
+    const st = currentNodes[id]?.status;
+    if (st === 'offline' || st === 'error') {
+      skippedOfflineIds.push(id);
+      continue;
+    }
+    fetchEntries.push([id, keys.join('\u0001')]);
+  }
+  const fetchKey = fetchEntries.map(([id, k]) => `${id}\u0001${k}`).join('\u0000');
+  const skippedOfflineKey = skippedOfflineIds.join('\u0000');
 
   // Per node: undefined = not loaded yet, null = history unavailable and nothing loaded before.
-  const [bases, setBases] = useState<{ key: string; at: number; data: Record<string, HistoryResponse | null | undefined> }>({ key: '', at: 0, data: {} });
+  const [bases, setBases] = useState<{
+    at: number;
+    data: Record<string, { keysSig: string; resp: HistoryResponse | null } | undefined>;
+  }>({ at: 0, data: {} });
 
   useEffect(() => {
     if (!fetchKey) return;
     const list = fetchKey.split('\u0000').map((entry) => entry.split('\u0001'));
     let cancelled = false;
-    const put = (id: string, v: HistoryResponse | null) => {
+    const put = (id: string, keysSig: string, v: HistoryResponse | null) => {
       if (cancelled) return;
       setBases((prev) => {
-        const data = prev.key === fetchKey ? prev.data : {};
+        const existing = prev.data[id];
         // A failed refresh keeps the last good history: energy already used does not disappear.
-        if (v === null && data[id]) return prev;
-        return { key: fetchKey, at: Date.now(), data: { ...data, [id]: v } };
+        if (v === null && existing?.keysSig === keysSig && existing.resp) return prev;
+        return { at: Date.now(), data: { ...prev.data, [id]: { keysSig, resp: v } } };
       });
     };
     const load = () => {
       for (const [id = '', ...keys] of list) {
         if (!id || !keys.length) continue;
+        const keysSig = keys.join('\u0001');
         loadSpan(id, keys, 'today')
-          .then((r) => { put(id, Array.isArray(r.ts) && typeof r.series === 'object' ? r : null); })
-          .catch(() => { put(id, null); });
+          .then((r) => { put(id, keysSig, Array.isArray(r.ts) && typeof r.series === 'object' ? r : null); })
+          .catch(() => { put(id, keysSig, null); });
       }
     };
     load();
@@ -220,7 +232,18 @@ export function useEnergyToday(ids: readonly string[]): EnergyToday {
     };
   }, [fetchKey]);
 
-  const data = bases.key === fetchKey ? bases.data : {};
+  const data = useMemo(() => {
+    const out: Record<string, HistoryResponse | null | undefined> = {};
+    for (const id of ids) {
+      const info = currentNodes[id]?.info;
+      const keysSig = energyKeys(info, liveStore.latest(id)).filter(Boolean).join('\u0001');
+      const entry = bases.data[id];
+      if (entry && entry.keysSig === keysSig) out[id] = entry.resp;
+    }
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [idsListKey, sampleGpuKey, metaKey, bases]);
+
   const fetchableIds = useMemo(
     () => (fetchKey ? fetchKey.split('\u0000').map((entry) => entry.split('\u0001')[0] ?? '').filter(Boolean) : []),
     [fetchKey],
@@ -236,10 +259,15 @@ export function useEnergyToday(ids: readonly string[]): EnergyToday {
       const stops: Record<string, GpuStop[]> = {};
       for (const id of ids) {
         const info = nodes[id]?.info;
-        const r = data[id];
-        if (!r || gpuSetGap(info, 'energy_j', 'every')) continue;
+        if (gpuSetGap(info, 'energy_j', 'every')) continue;
         const keys = energyKeys(info, liveStore.latest(id)).filter(Boolean);
         if (!keys.length) continue;
+        const r = data[id];
+        if (!r) {
+          const st = nodes[id]?.status;
+          if (st === 'offline' || st === 'error') empty.push(id);
+          continue;
+        }
         const j = sumCounters(r, keys, (k, t) => liveStore.window(id, [k], t).values[0] ?? []);
         if (j === null) {
           empty.push(id);
@@ -253,7 +281,7 @@ export function useEnergyToday(ids: readonly string[]): EnergyToday {
       return { joules: sum === null ? null : Math.round(sum / 360) * 360, empty: empty.join('\n'), stops };
     },
     (a, b) => a.joules === b.joules && a.empty === b.empty && sameNodeStops(a.stops, b.stops),
-    `${idsListKey}|${sampleGpuKey}|${metaKey}|${bases.key}|${String(bases.at)}`,
+    `${idsListKey}|${sampleGpuKey}|${metaKey}|${skippedOfflineKey}|${String(bases.at)}`,
   );
 
   const nodes = useCluster.getState().nodes;

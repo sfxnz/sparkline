@@ -1,9 +1,13 @@
-import { act, render, screen, within } from '@testing-library/react';
-import type { NodeInfo, NodeState, Sample } from '../lib/types';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { Router } from 'wouter';
+import { memoryLocation } from 'wouter/memory-location';
+import type { Event, NodeInfo, NodeState, Sample } from '../lib/types';
 import { useCluster } from '../store/cluster';
 import { useConnection } from '../store/connection';
 import { useEvents } from '../store/events';
 import { liveStore } from '../store/live';
+import { usePrefs } from '../store/prefs';
 import gb10Info from '../test/fixtures/platforms/gb10/info.json';
 import gb10Sample from '../test/fixtures/platforms/gb10/sample.json';
 import wsInfo from '../test/fixtures/platforms/workstation/info.json';
@@ -18,7 +22,24 @@ beforeAll(() => {
   HTMLCanvasElement.prototype.getContext = () => null;
 });
 
-const state = (info: NodeInfo): NodeState => ({ node_id: info.node_id, url: '', status: 'online', since: now, last_sample_ts: now, error: null, info, next_retry_ts: null });
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  usePrefs.setState({ timeRange: 'live' });
+});
+
+const state = (info: NodeInfo, over: Partial<NodeState> = {}): NodeState => ({
+  node_id: info.node_id,
+  url: '',
+  status: 'online',
+  since: now,
+  last_sample_ts: now,
+  error: null,
+  info,
+  next_retry_ts: null,
+  ...over,
+});
 
 it("names a four-GPU node beside the wall's GPU power while its GPU 0 is lost, and counts the GPUs its utilisation reads", () => {
   const ws = wsInfo as unknown as NodeInfo;
@@ -122,5 +143,205 @@ describe('the wall says why it cannot read a node', () => {
   it('keeps "excl." on the line of the first node the GPU power leaves out', () => {
     show([[gb10('spark1'), gb10Reading('spark1')], [noNvml('n1'), gb10Reading('n1', { gpu: [] })]]);
     expect(line()?.textContent).toContain('excl. n1');
+  });
+});
+
+describe('Wall landmarks, interactive AlertTicker, URL sync, and offline/stale tiles', () => {
+  const gb10 = (id: string) => ({ ...(gb10Info as unknown as NodeInfo), node_id: id, hostname: id });
+  const gb10Reading = (id: string, ts = now): Sample => ({ ...(gb10Sample as unknown as Sample), node_id: id, ts });
+  const alertEvent = (id: number, over: Partial<Event> = {}): Event => ({
+    id,
+    ts: now - 30,
+    node_id: 'spark1',
+    severity: 'critical',
+    kind: 'alert',
+    rule_id: 'gpu_temp_critical',
+    title: `Alert ${id}`,
+    detail: `Detail ${id}`,
+    metric: 'gpu0.temp_c',
+    value: 92,
+    resolved_ts: null,
+    acked: false,
+    ...over,
+  });
+
+  function setupTwoNodes(over: { spark2?: Partial<NodeState>; events?: Event[] } = {}) {
+    useConnection.setState({ status: 'live', everLive: true });
+    useEvents.setState({ events: over.events ?? [] });
+    const s1 = gb10('spark1');
+    const s2 = gb10('spark2');
+    useCluster.setState({
+      clockOffset: 0,
+      order: ['spark1', 'spark2'],
+      nodes: {
+        spark1: state(s1),
+        spark2: state(s2, over.spark2),
+      },
+    });
+    act(() => {
+      for (const id of ['spark1', 'spark2']) liveStore.removeNode(id);
+      liveStore.pushSample(gb10Reading('spark1'));
+      liveStore.pushSample(gb10Reading('spark2', over.spark2?.last_sample_ts ?? now));
+      liveStore.flush();
+    });
+  }
+
+  it('renders a semantic <h1>, Exit wall <Link> to /, and exits on Escape', () => {
+    setupTwoNodes();
+    const loc = memoryLocation({ path: '/wall', record: true });
+    render(
+      <Router hook={loc.hook}>
+        <Wall />
+      </Router>,
+    );
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(/healthy/i);
+    const exitLink = screen.getByRole('link', { name: 'Exit wall mode' });
+    expect(exitLink).toHaveAttribute('href', '/');
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(loc.history.at(-1)).toBe('/');
+  });
+
+  it('links QuietTicker to /alerts when there are no open alerts', () => {
+    setupTwoNodes({ events: [] });
+    render(
+      <Router hook={memoryLocation({ path: '/wall' }).hook}>
+        <Wall />
+      </Router>,
+    );
+    expect(screen.getByText('No open alerts')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'View alerts' })).toHaveAttribute('href', '/alerts');
+  });
+
+  it('supports interactive Prev/Next/Pause controls and /alerts?event= link in AlertTicker', async () => {
+    const user = userEvent.setup();
+    setupTwoNodes({
+      events: [
+        alertEvent(101, { severity: 'critical', title: 'GPU hot on spark1', ts: now - 20 }),
+        alertEvent(102, { severity: 'warning', title: 'High memory on spark2', node_id: 'spark2', ts: now - 10 }),
+      ],
+    });
+    render(
+      <Router hook={memoryLocation({ path: '/wall' }).hook}>
+        <Wall />
+      </Router>,
+    );
+
+    const ticker = screen.getByRole('contentinfo', { name: 'Open alerts ticker' });
+    expect(within(ticker).getByText('2 open alerts')).toBeInTheDocument();
+    expect(within(ticker).getByText('· 1 of 2')).toBeInTheDocument();
+    expect(within(ticker).getByRole('link', { name: /GPU hot on spark1/ })).toHaveAttribute('href', '/alerts?event=101');
+
+    await user.click(within(ticker).getByRole('button', { name: 'Next alert' }));
+    expect(within(ticker).getByText('· 2 of 2')).toBeInTheDocument();
+    expect(within(ticker).getByRole('link', { name: /High memory on spark2/ })).toHaveAttribute('href', '/alerts?event=102');
+
+    await user.click(within(ticker).getByRole('button', { name: 'Previous alert' }));
+    expect(within(ticker).getByText('· 1 of 2')).toBeInTheDocument();
+
+    const pauseBtn = within(ticker).getByRole('button', { name: 'Pause alert rotation' });
+    expect(pauseBtn).toHaveAttribute('aria-pressed', 'false');
+    await user.click(pauseBtn);
+    const resumeBtn = within(ticker).getByRole('button', { name: 'Resume alert rotation' });
+    expect(resumeBtn).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('auto-pauses AlertTicker rotation when prefers-reduced-motion is reduce', () => {
+    vi.useFakeTimers();
+    vi.spyOn(window, 'matchMedia').mockImplementation((query: string) => ({
+      matches: query === '(prefers-reduced-motion: reduce)',
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(() => false),
+    }));
+    setupTwoNodes({
+      events: [
+        alertEvent(201, { severity: 'critical', title: 'Critical overheat', ts: now - 20 }),
+        alertEvent(202, { severity: 'warning', title: 'Warning fan speed', ts: now - 10 }),
+      ],
+    });
+    render(
+      <Router hook={memoryLocation({ path: '/wall' }).hook}>
+        <Wall />
+      </Router>,
+    );
+
+    const ticker = screen.getByRole('contentinfo', { name: 'Open alerts ticker' });
+    const btn = within(ticker).getByRole('button', { name: 'Resume alert rotation' });
+    expect(btn).toHaveAttribute('aria-pressed', 'true');
+    expect(within(ticker).getByText('· 1 of 2')).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(16_000);
+    });
+    expect(within(ticker).getByText('· 1 of 2')).toBeInTheDocument();
+  });
+
+  it('syncs ?range=, ?sort=, and ?filter= from and to the URL without clobbering sibling params', () => {
+    usePrefs.setState({ timeRange: 'live' });
+    setupTwoNodes({
+      spark2: { status: 'offline', first_seen: now - 120, last_sample_ts: now - 60, error: { message: 'Agent unreachable on spark2', cause: 'Connection refused', fix: 'Restart agent' } },
+    });
+    const loc = memoryLocation({ path: '/wall', searchPath: 'range=1h&sort=status&filter=issues&foo=bar', record: true });
+    render(
+      <Router hook={loc.hook}>
+        <Wall />
+      </Router>,
+    );
+
+    // Initialized from URL: only spark2 has an issue, and prefs timeRange synced to 1h.
+    expect(usePrefs.getState().timeRange).toBe('1h');
+    expect(screen.queryByRole('region', { name: 'Node spark1' })).toBeNull();
+    expect(screen.getByRole('region', { name: 'Node spark2' })).toBeInTheDocument();
+
+    fireEvent.change(screen.getByRole('combobox', { name: 'Filter nodes' }), { target: { value: 'all' } });
+    expect(loc.history.at(-1)).toBe('/wall?range=1h&sort=status&foo=bar');
+    expect(screen.getByRole('region', { name: 'Node spark1' })).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Node spark2' })).toBeInTheDocument();
+
+    fireEvent.change(screen.getByRole('combobox', { name: 'Sort nodes' }), { target: { value: 'name' } });
+    expect(loc.history.at(-1)).toBe('/wall?range=1h&sort=name&foo=bar');
+
+    fireEvent.change(screen.getByRole('combobox', { name: 'Time range' }), { target: { value: '24h' } });
+    expect(usePrefs.getState().timeRange).toBe('24h');
+    expect(loc.history.at(-1)).toBe('/wall?range=24h&sort=name&foo=bar');
+    const sparkImg = within(screen.getByRole('region', { name: 'Node spark1' })).getByRole('img', { name: /spark1 GPU utilisation/ });
+    expect(sparkImg).toHaveAccessibleName(/last 24 hours/);
+  });
+
+  it('renders offline and stale tiles with semantic dim/down classes and status pills', () => {
+    setupTwoNodes({
+      spark2: {
+        status: 'offline',
+        first_seen: now - 120,
+        last_sample_ts: now - 60,
+        error: { message: 'Agent unreachable on spark2', cause: 'Connection refused', fix: 'Check agent' },
+      },
+    });
+    useCluster.setState((s) => ({
+      nodes: {
+        ...s.nodes,
+        spark1: state(gb10('spark1'), { status: 'stale', last_sample_ts: now - 15 }),
+      },
+    }));
+    render(
+      <Router hook={memoryLocation({ path: '/wall' }).hook}>
+        <Wall />
+      </Router>,
+    );
+
+    const staleTile = screen.getByRole('region', { name: 'Node spark1' });
+    expect(staleTile).toHaveClass('wall-tile', 'is-dim');
+    expect(staleTile).not.toHaveClass('is-down');
+    expect(within(staleTile).getByText('Not reporting')).toBeInTheDocument();
+
+    const downTile = screen.getByRole('region', { name: 'Node spark2' });
+    expect(downTile).toHaveClass('wall-tile', 'is-dim', 'is-down');
+    expect(within(downTile).getByText('Offline')).toBeInTheDocument();
+    expect(within(downTile).getByText(/Agent unreachable on spark2/)).toBeInTheDocument();
   });
 });

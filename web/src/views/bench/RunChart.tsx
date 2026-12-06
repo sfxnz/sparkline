@@ -6,7 +6,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import uPlot from 'uplot';
 import 'uplot/dist/uPlot.min.css';
 import { ChartDataTable } from '../../charts/ChartDataTable';
-import { axisLabels, readChartTheme, summarize, useThemeVersion, withAlpha } from '../../charts/theme';
+import { axisLabels, crispOffset, readChartTheme, seriesDash, seriesDashVariant, seriesNeedsMarkers, summarize, useThemeVersion, withAlpha } from '../../charts/theme';
 import '../../charts/chart.css';
 import { IconButton } from '../../design/components/Button';
 import { Skeleton } from '../../design/components/Skeleton';
@@ -86,7 +86,7 @@ export function RunChart({ title, ts, series, format, xRange, markers = [], heig
     const opts: uPlot.Options = {
       width: Math.max(100, el.clientWidth),
       height,
-      pxAlign: 0,
+      pxAlign: 1,
       legend: { show: false },
       // Top: room for marker labels above the first y label; right: the last time label, centred on the right edge.
       padding: [Math.round(22 * k), Math.round(30 * k), 0, 0],
@@ -152,11 +152,32 @@ export function RunChart({ title, ts, series, format, xRange, markers = [], heig
         {},
         ...labels.map((label, i): uPlot.Series => {
           const color = lineColor(i);
+          const dash = seriesDash(i, labels.length, null, theme.forcedColors);
+          const markers = seriesNeedsMarkers(i, labels.length);
           return {
             label,
             stroke: color,
             width: 1.75,
-            points: { show: false },
+            ...(dash.length ? { dash: dash.map((d) => d * uPlot.pxRatio) } : {}),
+            points: markers
+              ? {
+                  show: true,
+                  size: 5,
+                  width: 1.5,
+                  stroke: color,
+                  fill: theme.surface,
+                  filter: (u, si) => {
+                    const len = u.data[si]?.length ?? 0;
+                    if (!len) return null;
+                    const step = Math.max(1, Math.floor(len / 8));
+                    const out: number[] = [];
+                    for (let idx = (si * 2) % step; idx < len; idx += step) {
+                      if (u.data[si]?.[idx] != null) out.push(idx);
+                    }
+                    return out;
+                  },
+                }
+              : { show: false },
             spanGaps: false,
             fill:
               i === 0
@@ -185,15 +206,16 @@ export function RunChart({ title, ts, series, format, xRange, markers = [], heig
             if (!list.length) return;
             const ctx = u.ctx;
             const dpr = uPlot.pxRatio;
+            const off = crispOffset(dpr);
             const { top, height: h, left, width } = u.bbox;
             ctx.save();
             ctx.font = `600 ${Math.round(theme.fontPx * dpr)}px ${theme.fontFamily}`;
             ctx.textBaseline = 'bottom';
             list.forEach((m, i) => {
-              const x = Math.round(u.valToPos(m.ts, 'x', true)) + 0.5;
+              const x = Math.round(u.valToPos(m.ts, 'x', true)) + off;
               if (x < left - 1 || x > left + width + 1) return;
               ctx.strokeStyle = theme.series[0] ?? theme.axis;
-              ctx.lineWidth = dpr;
+              ctx.lineWidth = Math.max(1, Math.round(dpr));
               ctx.setLineDash([3 * dpr, 3 * dpr]);
               ctx.beginPath();
               ctx.moveTo(x, top);
@@ -256,6 +278,8 @@ export function RunChart({ title, ts, series, format, xRange, markers = [], heig
     return `${title}. ${parts.join('; ')}.${mk}`;
   }, [series, format, title, markers]);
 
+  const forcedColors = readChartTheme().forcedColors;
+
   const empty = !loading && (ts.length === 0 || series.every((s) => s.values.every((v) => v == null)));
 
   return (
@@ -263,13 +287,18 @@ export function RunChart({ title, ts, series, format, xRange, markers = [], heig
       <figcaption className="tschart__head">
         <span className="bench-chart__title">{title}</span>
         <ul className="tschart__legend" aria-label={`${title} series`}>
-          {series.map((s, i) => (
-            <li key={s.label} className="tschart__legend-item">
-              <span className={`tschart__swatch tschart__swatch--${i % 4}`} aria-hidden="true" />
-              <span className="tschart__legend-label">{s.label}</span>
-              <span className="tschart__legend-value num" ref={(r) => { legendRefs.current[i] = r; }}>—</span>
-            </li>
-          ))}
+          {series.map((s, i) => {
+            const dash = seriesDash(i, series.length, null, forcedColors);
+            const variant = seriesDashVariant(dash);
+            const dashCls = variant ? ` tschart__swatch--dash-${variant}` : '';
+            return (
+              <li key={s.label} className="tschart__legend-item">
+                <span className={`tschart__swatch tschart__swatch--${i % 4}${dashCls}`} aria-hidden="true" />
+                <span className="tschart__legend-label">{s.label}</span>
+                <span className="tschart__legend-value num" ref={(r) => { legendRefs.current[i] = r; }}>—</span>
+              </li>
+            );
+          })}
         </ul>
         <div className="tschart__actions">
           <Tooltip content={showTable ? 'Hide data table' : 'Show data table'} placement="bottom">
@@ -285,7 +314,7 @@ export function RunChart({ title, ts, series, format, xRange, markers = [], heig
           </Tooltip>
         </div>
       </figcaption>
-      <div className="tschart__plot-wrap" style={{ height }}>
+      <div className="tschart__plot-wrap" dir="ltr" style={{ height }}>
         <div ref={plotRef} className={`tschart__plot${loading || empty ? ' tschart__plot--hidden' : ''}`} role="img" aria-label={summary} />
         {loading ? (
           <div className="tschart__overlay" aria-hidden="true"><Skeleton height={height - 24} radius={10} /></div>

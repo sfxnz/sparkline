@@ -1,4 +1,4 @@
-import { BACKOFF_CAP_MS, backoffDelay, HEARTBEAT_TIMEOUT_MS, ReconnectingSocket, type AuthResult, type SocketLike } from './ws';
+import { BACKOFF_CAP_MS, backoffDelay, HEARTBEAT_TIMEOUT_MS, HELLO_TIMEOUT_MS, ReconnectingSocket, type AuthResult, type SocketLike } from './ws';
 import type { ClusterState, WsMessage } from './types';
 
 class FakeSocket implements SocketLike {
@@ -224,6 +224,41 @@ describe('ReconnectingSocket', () => {
     expect(sockets[0]?.closed).toBe(true);
     s.markUnauthorized();
     expect(s.getState()).toMatchObject({ status: 'unauthorized', everLive: true, attempts: 0 });
+    s.stop();
+  });
+
+  it('enforces 10_000 ms initial hello handshake timeout distinct from 35_000 ms heartbeat', async () => {
+    const { s, sockets } = setup();
+    s.start();
+    await flush();
+    expect(sockets).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(HELLO_TIMEOUT_MS - 500);
+    expect(sockets[0]?.closed).toBe(false);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(sockets[0]?.closed).toBe(true);
+    expect(s.getState().status).toBe('reconnecting');
+    s.stop();
+  });
+
+  it('checks socket freshness on visibilitychange and retries immediately when backing off', async () => {
+    Object.defineProperty(document, 'hidden', { value: false, configurable: true });
+    const { s, sockets } = setup(['unreachable', 'ok']);
+    s.start();
+    await flush();
+    expect(s.getState().status).toBe('reconnecting');
+
+    // Resume from hidden immediately retries instead of waiting out backoff.
+    document.dispatchEvent(new Event('visibilitychange'));
+    await flush();
+    expect(sockets).toHaveLength(1);
+    sockets[0]?.send({ type: 'hello', cluster });
+    expect(s.getState().status).toBe('live');
+
+    // If a live socket went stale while suspended (no messages for >= HEARTBEAT_TIMEOUT_MS), visibilitychange drops it.
+    vi.setSystemTime(Date.now() + HEARTBEAT_TIMEOUT_MS + 1000);
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(sockets[0]?.closed).toBe(true);
+    expect(s.getState().status).toBe('reconnecting');
     s.stop();
   });
 });

@@ -8,14 +8,14 @@ export function PlatformSheet({ info }: { info: NodeInfo }) {
   return (
     <div className="nsheet">
       <div className="nsheet__group">
-        <h3 className="nsheet__label">Platform</h3>
+        <h2 className="nsheet__label">Platform</h2>
         <p className="nsheet__primary">{sheet.platform}</p>
         {info.os ? <p className="nsheet__line">{info.os}</p> : null}
         {info.kernel ? <p className="nsheet__line"><code>{info.kernel}</code></p> : null}
       </div>
 
       <div className="nsheet__group">
-        <h3 className="nsheet__label">GPU backend</h3>
+        <h2 className="nsheet__label">GPU backend</h2>
         {sheet.backends.length ? (
           <ul className="nsheet__list">
             {sheet.backends.map((b) => (
@@ -57,11 +57,11 @@ export function PlatformSheet({ info }: { info: NodeInfo }) {
       </div>
 
       <div className="nsheet__group">
-        <h3 className="nsheet__label">Versions</h3>
+        <h2 className="nsheet__label">Versions</h2>
         {sheet.versions.length ? (
           sheet.versions.map((g) => (
             <div key={g.vendor} className="nsheet__vgroup">
-              <h4 className="nsheet__sublabel">{g.vendor}</h4>
+              <h3 className="nsheet__sublabel">{g.vendor}</h3>
               <dl className="nsheet__kv">
                 {g.rows.map((r) => (
                   <div key={r.label}>

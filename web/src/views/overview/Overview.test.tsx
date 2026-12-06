@@ -1,11 +1,14 @@
 import { act, cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { Router } from 'wouter';
+import { memoryLocation } from 'wouter/memory-location';
 import type { ClusterState, NodeInfo, NodeState, Sample } from '../../lib/types';
 import { useCluster } from '../../store/cluster';
 import { useConnection } from '../../store/connection';
 import { useEvents } from '../../store/events';
 import { historyCache } from '../../store/history';
 import { liveStore } from '../../store/live';
+import { usePrefs } from '../../store/prefs';
 import { dispatch } from '../../store/session';
 import sampleJson from '../../test/fixtures/sample.json';
 import gb10Info from '../../test/fixtures/platforms/gb10/info.json';
@@ -329,7 +332,7 @@ describe('a four-GPU workstation on the Overview (ws1, slowdown 93 °C)', () => 
     expect(within(card).getByRole('img', { name: /^GPU utilisation/ })).toHaveAccessibleName('GPU utilisation 86%');
     expect(stat(card, 'GPU temp')).toHaveTextContent(/^GPU temp77°C16\s°C headroom to the 93 °C slowdown threshold$/);
     expect(stat(card, 'GPU power')).toHaveTextContent(/^GPU power1069W/);
-    expect(document.querySelector('.ov-hero__numbers')).toHaveTextContent(/GPU 86% at 1069 W$/);
+    expect(document.querySelector('.ov-hero__numbers')).toHaveTextContent(/GPU 86% avg · 1069 W total$/);
     expect(tile('Cluster compute')).toHaveTextContent(/^Cluster compute86%Mean GPU utilisation · /);
     expect(tile('GPU power')).toHaveTextContent(/^GPU power1069W/);
   });
@@ -343,7 +346,7 @@ describe('a four-GPU workstation on the Overview (ws1, slowdown 93 °C)', () => 
     expect(stat(card, 'GPU power')).toHaveTextContent('No total');
     expect(why(stat(card, 'GPU power'))).toHaveAccessibleDescription('GPU 2 sent no power reading this tick, so a sum would understate.');
     expect(stat(card, 'GPU temp')).toHaveTextContent(/^GPU temp77°C/);
-    expect(document.querySelector('.ov-hero__numbers')).toHaveTextContent(/GPU 82% at 24\.5 W · excl\. ws1$/);
+    expect(document.querySelector('.ov-hero__numbers')).toHaveTextContent(/GPU 82% avg · 24\.5 W total · excl\. ws1$/);
     expect(tile('GPU power')).toHaveTextContent(/^GPU power24\.5W/);
     expect(await within(tile('GPU power')).findByText(/^Now excl\. ws1 · Today \d/)).not.toHaveTextContent(/Today.*excl\./);
     expect(tile('Cluster compute')).not.toHaveTextContent('excl.');
@@ -362,7 +365,7 @@ describe('a four-GPU workstation on the Overview (ws1, slowdown 93 °C)', () => 
   it("names ws1 beside the hero's GPU power while GPU 0 is lost and ws1 has no power total", () => {
     const lost = { ...ws1, unsupported: [{ metric: 'gpu0', reason: LOST, kind: 'hardware' }, { metric: 'gpu.power_w', reason: `GPU 0: ${LOST}`, kind: 'hardware' }] } as NodeInfo;
     withSpark1(withGpus({ 0: { util: null, temp_c: null, power_w: null, energy_j: null, sm_mhz: null, throttle_mask: null } }), lost);
-    expect(document.querySelector('.ov-hero__numbers')).toHaveTextContent(/ at 24\.5 W · excl\. ws1$/);
+    expect(document.querySelector('.ov-hero__numbers')).toHaveTextContent(/ · 24\.5 W total · excl\. ws1$/);
   });
 
   it('marks what it reads from 3 of 4 GPUs while GPU 0 is lost, and raises the pill and the cluster sentence', () => {
@@ -374,7 +377,7 @@ describe('a four-GPU workstation on the Overview (ws1, slowdown 93 °C)', () => 
     expect(within(card).getByRole('img', { name: /^GPU utilisation/ })).toHaveAccessibleName('GPU utilisation 87%, from 3 of 4 GPUs');
     expect(within(card).getByRole('img', { name: /^ws1 GPU utilisation/ })).toHaveAccessibleName(/^ws1 GPU utilisation \(3 of 4 GPUs\)/);
     expect(stat(card, 'GPU temp')).toHaveTextContent(/headroom to the 93 °C slowdown threshold3 of 4 GPUs$/);
-    expect(document.querySelector('.ov-hero__numbers')).toHaveTextContent(/GPU \d+% \(4 of 5 GPUs\) at 24\.5 W · excl\. ws1$/);
+    expect(document.querySelector('.ov-hero__numbers')).toHaveTextContent(/GPU \d+% avg \(4 of 5 GPUs\) · 24\.5 W total · excl\. ws1$/);
     expect(tile('Cluster compute')).toHaveTextContent('Mean GPU utilisation (4 of 5 GPUs) · ');
   });
 
@@ -408,7 +411,7 @@ describe('a four-GPU workstation on the Overview (ws1, slowdown 93 °C)', () => 
       liveStore.flush();
     });
     render(<Overview />);
-    expect(document.querySelector('.ov-hero__numbers')).toHaveTextContent(/GPU 86% \(4 of 8 GPUs\) at 1069 W · excl\. ws2$/);
+    expect(document.querySelector('.ov-hero__numbers')).toHaveTextContent(/GPU 86% avg \(4 of 8 GPUs\) · 1069 W total · excl\. ws2$/);
     expect(tile('Cluster compute')).toHaveTextContent(/^Cluster compute86%Mean GPU utilisation \(4 of 8 GPUs\) · excl\. ws2$/);
   });
 
@@ -561,7 +564,7 @@ describe('GPU processes a node cannot tell, on the Overview', () => {
     show([[gb10Info as unknown as NodeInfo, {}]]);
     expect(within(screen.getByRole('region', { name: 'Node spark1' })).getByText('DeepSeek-V4.1-Flash-EXL3 · c5-2B-r0')).toBeInTheDocument();
     expect(workload()).toHaveTextContent(/^Serving DeepSeek-V4\.1-Flash-EXL3 on spark1$/);
-    expect(document.querySelector('.ov-hero__numbers')).toHaveTextContent(/^· GPU 62% at 24\.5 W$/);
+    expect(document.querySelector('.ov-hero__numbers')).toHaveTextContent(/^· GPU 62% avg · 24\.5 W total$/);
   });
 });
 
@@ -751,7 +754,7 @@ describe('node stats and cluster sums say why a node reads less than its GPUs', 
   it("names a GB10 whose GPU sends nothing beside the hero's and the cluster totals' GPU numbers", async () => {
     energyHistory();
     show([[gb10('spark1'), gb10Reading('spark1')], [gb10('spark2'), backendDown(gb10Reading('spark2'))]]);
-    expect(hero()).toHaveTextContent(/GPU 62% \(1 of 2 GPUs\) at 24\.5 W · excl\. spark2$/);
+    expect(hero()).toHaveTextContent(/GPU 62% avg \(1 of 2 GPUs\) · 24\.5 W total · excl\. spark2$/);
     expect(tile('Cluster compute')).toHaveTextContent('Mean GPU utilisation (1 of 2 GPUs) · excl. spark2');
     expect(await within(tile('GPU power')).findByText(/^Now excl\. spark2 · Today \d/)).toBeInTheDocument();
   });
@@ -771,7 +774,7 @@ describe('node stats and cluster sums say why a node reads less than its GPUs', 
     const busy = { ...(wsSample as unknown as Sample), ts: now, gpu: (wsSample as unknown as Sample).gpu.map((g) => ({ ...g, util: 100 })) };
     show([[gb10('spark1'), idle], [wsInfo as unknown as NodeInfo, busy]]);
     expect(tile('Cluster compute')).toHaveTextContent(/^Cluster compute80%/);
-    expect(hero()).toHaveTextContent(/GPU 80% at /);
+    expect(hero()).toHaveTextContent(/GPU 80% avg · /);
   });
 
   it('drops "All 2 nodes reporting" beside the node the cluster compute leaves out', () => {
@@ -1205,5 +1208,71 @@ describe('cluster memory unit preservation across IEC scales (>1 TiB)', () => {
     render(<Overview />);
     const memTile = within(screen.getByRole('region', { name: 'Cluster totals' })).getByText(/memory in use/i).closest('.stat');
     expect(memTile).toHaveTextContent(/512\.0\sGiB of 1\.0\sTiB/);
+  });
+});
+
+describe('Overview landmarks, event deep-links, ?range= sync, and stale NodeCard behavior', () => {
+  it('promotes the Hero sentence to an <h1> landmark', () => {
+    useCluster.getState().setHello(cluster([node('spark1')]));
+    render(<Overview />);
+    expect(screen.getByRole('heading', { level: 1, name: 'spark1 is healthy' })).toBeInTheDocument();
+  });
+
+  it('links RecentEvents rows directly to /alerts?event=<id>', () => {
+    useCluster.getState().setHello(cluster([node('spark1')]));
+    useEvents.setState({
+      events: [
+        { id: 42, ts: now - 10, node_id: 'spark1', severity: 'critical', kind: 'alert', rule_id: 'gpu_temp_critical', title: 'GPU hot on spark1', detail: '91 °C', metric: 'gpu0.temp_c', value: 91, resolved_ts: null, acked: false },
+        { id: 41, ts: now - 120, node_id: 'spark1', severity: 'warning', kind: 'alert', rule_id: 'gpu_temp_high', title: 'GPU warm on spark1', detail: '82 °C', metric: 'gpu0.temp_c', value: 82, resolved_ts: now - 60, acked: false },
+      ],
+    });
+    render(
+      <Router hook={memoryLocation({ path: '/' }).hook}>
+        <Overview />
+      </Router>,
+    );
+    const eventsRegion = screen.getByRole('region', { name: 'Recent events' });
+    const links = within(eventsRegion).getAllByRole('link');
+    expect(links.some((a) => a.getAttribute('href') === '/alerts?event=42')).toBe(true);
+    expect(links.some((a) => a.getAttribute('href') === '/alerts?event=41')).toBe(true);
+  });
+
+  it('syncs ?range= from the URL into usePrefs without clobbering sibling params', () => {
+    usePrefs.setState({ timeRange: 'live' });
+    useCluster.getState().setHello(cluster([node('spark1')]));
+    const loc = memoryLocation({ path: '/', searchPath: 'range=1h&foo=bar', record: true });
+    render(
+      <Router hook={loc.hook}>
+        <Overview />
+      </Router>,
+    );
+    expect(usePrefs.getState().timeRange).toBe('1h');
+    act(() => {
+      usePrefs.getState().set({ timeRange: '24h' });
+    });
+    expect(loc.history.at(-1)).toBe('/?range=24h&foo=bar');
+    usePrefs.setState({ timeRange: 'live' });
+  });
+
+  it('keeps .ov-notice in flow and preserves .tone-crit / .status on stale dimmed NodeCards', () => {
+    const gb10 = gb10Info as unknown as NodeInfo;
+    const sample = gb10Sample as unknown as Sample;
+    useCluster.getState().setHello(cluster([node('spark1', { info: gb10, status: 'stale', last_sample_ts: now - 12 })]));
+    act(() => {
+      liveStore.removeNode('spark1');
+      liveStore.pushSample({
+        ...sample,
+        node_id: 'spark1',
+        ts: now - 12,
+        gpu: sample.gpu.map((g) => ({ ...g, temp_c: 94 })),
+      });
+      liveStore.flush();
+    });
+    render(<Overview />);
+    const card = screen.getByRole('region', { name: 'Node spark1' }).closest('.ov-card') as HTMLElement;
+    expect(card).toHaveClass('ov-card--dim');
+    expect(card.querySelector('.ov-notice--stale')).toHaveTextContent('spark1 is not reporting');
+    expect(card.querySelector('.ov-flag.tone-crit')).toHaveTextContent(/At slowdown/);
+    expect(card.querySelector('.status')).toHaveTextContent('Not reporting');
   });
 });

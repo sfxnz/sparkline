@@ -26,7 +26,8 @@ import { usePrefs } from '../store/prefs';
 import { ChartDataTable } from './ChartDataTable';
 import { insertGaps } from './gaps';
 import { runningTotals, stackedSeries } from './stack';
-import { axisLabels, gpuColor, readChartTheme, summarize, useThemeVersion, withAlpha } from './theme';
+import { axisLabels, crispOffset, gpuColor, readChartTheme, seriesDash, seriesDashVariant, seriesNeedsMarkers, summarize, useThemeVersion, withAlpha } from './theme';
+import { prefersReducedMotion } from '../design/motion';
 import './chart.css';
 
 const anyValue = (columns: readonly (readonly (number | null)[])[]) => columns.some((c) => c.some((v) => v !== null && !Number.isNaN(v)));
@@ -114,6 +115,25 @@ const yGroups = new Map<string, Map<object, number>>();
 const yGroupPeers = new Map<string, Map<object, () => void>>();
 const yGroupTops = new Map<string, number>();
 
+function computeGroupTop(g: Map<object, number> | undefined): number | undefined {
+  if (!g || g.size === 0) return undefined;
+  let top = -Infinity;
+  for (const v of g.values()) {
+    if (Number.isFinite(v)) top = Math.max(top, v);
+  }
+  return Number.isFinite(top) ? top : undefined;
+}
+
+function notifyYGroupPeers(group: string, exclude?: object) {
+  const peers = yGroupPeers.get(group);
+  if (!peers || peers.size === 0) return;
+  queueMicrotask(() => {
+    for (const [peer, notify] of peers) {
+      if (peer !== exclude) notify();
+    }
+  });
+}
+
 function registerYGroupPeer(group: string, token: object, notify: () => void): () => void {
   let peers = yGroupPeers.get(group);
   if (!peers) yGroupPeers.set(group, (peers = new Map<object, () => void>()));
@@ -121,38 +141,42 @@ function registerYGroupPeer(group: string, token: object, notify: () => void): (
   return () => {
     const g = yGroups.get(group);
     g?.delete(token);
-    if (g && g.size === 0) {
-      yGroups.delete(group);
-      yGroupTops.delete(group);
-    }
     const p = yGroupPeers.get(group);
     p?.delete(token);
-    if (p && p.size === 0) yGroupPeers.delete(group);
+    if (p && p.size === 0) {
+      yGroupPeers.delete(group);
+      yGroups.delete(group);
+      yGroupTops.delete(group);
+      return;
+    }
+    const prevTop = yGroupTops.get(group);
+    const nextTop = computeGroupTop(g);
+    if (nextTop !== prevTop) {
+      if (nextTop === undefined) yGroupTops.delete(group);
+      else yGroupTops.set(group, nextTop);
+      notifyYGroupPeers(group, token);
+    }
   };
 }
 
-/** Record `self`'s visible maximum in `group`, notify sibling charts if the ceiling grew, and return the group's max. */
+/** Record `self`'s visible maximum in `group`, notify sibling charts if the ceiling changed (grew or shrank), and return the group's max. */
 export function sharedYMax(group: string | undefined, self: object, dmax: number): number {
   if (!group) return dmax;
   let g = yGroups.get(group);
   if (!g) yGroups.set(group, (g = new Map<object, number>()));
   if (Number.isFinite(dmax)) g.set(self, dmax);
   else g.delete(self);
-  let top = dmax;
-  for (const v of g.values()) top = Number.isFinite(top) ? Math.max(top, v) : v;
+  const nextTop = computeGroupTop(g);
+  const top = nextTop ?? dmax;
   const prevTop = yGroupTops.get(group);
-  if (Number.isFinite(top) && prevTop !== undefined && top > prevTop) {
-    yGroupTops.set(group, top);
+  if (nextTop !== undefined && prevTop !== undefined && nextTop !== prevTop) {
+    yGroupTops.set(group, nextTop);
     const peers = yGroupPeers.get(group);
-    if (peers && peers.size > 1) {
-      queueMicrotask(() => {
-        for (const [peer, notify] of peers) {
-          if (peer !== self) notify();
-        }
-      });
-    }
-  } else if (Number.isFinite(top)) {
-    yGroupTops.set(group, top);
+    if (peers && peers.size > 1) notifyYGroupPeers(group, self);
+  } else if (nextTop !== undefined) {
+    yGroupTops.set(group, nextTop);
+  } else {
+    yGroupTops.delete(group);
   }
   return top;
 }
@@ -215,10 +239,13 @@ export function TimeSeriesChart({
   const nodeStale = nodeStatus === 'stale' || nodeStatus === 'offline' || nodeStatus === 'error';
   /** The node stopped reporting (or the browser lost the console): its latest point is not "now". */
   const notNow = nodeStale || connStatus !== 'live';
+  const isStale = nodeStale && live;
   const staleRef = useRef(notNow);
   /** The "Last updated N s ago" badge is showing: it already dates the idle legend, so the time is left out. */
-  const badgeRef = useRef(nodeStale && live);
+  const badgeRef = useRef(isStale);
   const hoverOnlyRef = useRef(legendValues === 'hover');
+  const [reducedMotion, setReducedMotion] = useState(prefersReducedMotion);
+  const reducedMotionRef = useRef(reducedMotion);
   const uRef = useRef<uPlot | null>(null);
   const dataRef = useRef<uPlot.AlignedData>([[]]);
   const formatRef = useRef(format);
@@ -285,10 +312,26 @@ export function TimeSeriesChart({
   }, []);
 
   useEffect(() => {
+    if (typeof matchMedia !== 'function') return;
+    const mql = matchMedia('(prefers-reduced-motion: reduce)');
+    const onChange = () => {
+      const next = mql.matches;
+      reducedMotionRef.current = next;
+      setReducedMotion(next);
+    };
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', onChange);
+      return () => { mql.removeEventListener('change', onChange); };
+    }
+    return undefined;
+  }, []);
+
+  useEffect(() => {
     staleRef.current = notNow;
-    badgeRef.current = nodeStale && live;
+    badgeRef.current = isStale;
     paintLegend(null);
-  }, [notNow, nodeStale, live, paintLegend]);
+    wakeRef.current();
+  }, [notNow, isStale, paintLegend]);
 
   const updateSummary = useCallback(() => {
     const d = dataRef.current;
@@ -340,6 +383,7 @@ export function TimeSeriesChart({
     if (!el || isUnsupported) return;
     const theme = readChartTheme();
     const lineColor = (i: number) => {
+      if (isStale) return theme.stale;
       const gpu = seriesGpu[i];
       return (gpu == null ? theme.series[i % theme.series.length] : theme.gpuColors[gpu]) ?? theme.axis;
     };
@@ -352,20 +396,33 @@ export function TimeSeriesChart({
     let cachedGrad: { ctx: CanvasRenderingContext2D; top: number; height: number; grad: CanvasGradient } | null = null;
     const primaryColor = lineColor(0);
 
-    const yToken = {};
-    const yRange: uPlot.Range.Function = (_u, dmin, dataMax) => {
-      const dmax = sharedYMax(yGroup, yToken, dataMax);
+    let lastDmin = yMin ?? 0;
+    let lastDmax = yMax ?? 1;
+    let hasObservedY = false;
+    const computeYBounds = (dmin: number, dmax: number): uPlot.Range.MinMax => {
       const lo = Math.min(dmin, yMin ?? dmin);
       const hi = Math.max(dmax, yMax ?? dmax);
       if (!Number.isFinite(lo) || !Number.isFinite(hi)) return [yMin ?? 0, yMax ?? 1];
       if (yMin !== undefined && yMax !== undefined && dmin >= yMin && dmax <= yMax) return [yMin, yMax];
       return uPlot.rangeNum(lo, hi === lo ? lo + 1 : hi, 0.1, true);
     };
+    const yToken = {};
+    const yRange: uPlot.Range.Function = (_u, dmin, dataMax) => {
+      lastDmin = dmin;
+      lastDmax = dataMax;
+      hasObservedY = true;
+      const dmax = sharedYMax(yGroup, yToken, dataMax);
+      return computeYBounds(dmin, dmax);
+    };
+
+    let dragging = false;
+    let dragCancelled = false;
+    let lastTouchAt = 0;
 
     const opts: uPlot.Options = {
       width: Math.max(100, el.clientWidth),
       height,
-      pxAlign: 0,
+      pxAlign: live && !reducedMotion ? 0 : 1,
       scales: { x: { time: true }, y: { range: yRange } },
       legend: { show: false },
       padding: [8, Math.round(28 * k), 0, 0], // room for the newest time label, centred on the right edge
@@ -395,11 +452,32 @@ export function TimeSeriesChart({
         {},
         ...(stacked?.series ?? labels.map((label, i): uPlot.Series => {
           const color = lineColor(i);
+          const dash = seriesDash(i, labels.length, seriesGpu[i], theme.forcedColors);
+          const markers = seriesNeedsMarkers(i, labels.length, seriesGpu[i]);
           return {
             label,
             stroke: color,
             width: 1.75,
-            points: { show: false },
+            ...(dash.length ? { dash: dash.map((d) => d * uPlot.pxRatio) } : {}),
+            points: markers
+              ? {
+                  show: true,
+                  size: 5,
+                  width: 1.5,
+                  stroke: color,
+                  fill: theme.surface,
+                  filter: (u, si) => {
+                    const len = u.data[si]?.length ?? 0;
+                    if (!len) return null;
+                    const step = Math.max(1, Math.floor(len / 8));
+                    const out: number[] = [];
+                    for (let idx = (si * 2) % step; idx < len; idx += step) {
+                      if (u.data[si]?.[idx] != null) out.push(idx);
+                    }
+                    return out;
+                  },
+                }
+              : { show: false },
             spanGaps: false,
             fill:
               i === 0 && seriesGpu[0] == null
@@ -408,7 +486,7 @@ export function TimeSeriesChart({
                       return cachedGrad.grad;
                     }
                     const g = u.ctx.createLinearGradient(0, u.bbox.top, 0, u.bbox.top + u.bbox.height);
-                    g.addColorStop(0, withAlpha(primaryColor, 0.2));
+                    g.addColorStop(0, withAlpha(primaryColor, isStale ? 0.12 : 0.2));
                     g.addColorStop(1, withAlpha(primaryColor, 0));
                     cachedGrad = { ctx: u.ctx, top: u.bbox.top, height: u.bbox.height, grad: g };
                     return g;
@@ -422,7 +500,7 @@ export function TimeSeriesChart({
         // The crosshair is synced; drag-zoom is not (mousedown/mouseup stay local), so zoom and its reset
         // (double-click, "Back to live") always apply to the same single chart.
         sync: { key: SYNC_KEY, setSeries: false, filters: { pub: (type) => type !== 'mousedown' && type !== 'mouseup' } },
-        drag: { x: true, y: false, setScale: true },
+        drag: { x: true, y: false, setScale: true, dist: 6 },
         y: false,
         points: {
           ...(stacked && { show: false }),
@@ -432,6 +510,43 @@ export function TimeSeriesChart({
           stroke: () => theme.surface,
         },
         bind: {
+          mousedown: (_self, _targ, fn) => (e) => {
+            if (performance.now() - lastTouchAt < 500) return null;
+            if (e.button === 0) {
+              dragging = true;
+              dragCancelled = false;
+            }
+            fn(e);
+            return null;
+          },
+          mousemove: (_self, _targ, fn) => (e) => {
+            if (dragCancelled) return null;
+            fn(e);
+            return null;
+          },
+          mouseup: (self, _targ, fn) => (e) => {
+            if (dragCancelled) {
+              dragCancelled = false;
+              dragging = false;
+              const drag = self.cursor.drag;
+              const prevSetScale = drag?.setScale;
+              const prevX = drag?.x;
+              if (drag) {
+                drag.setScale = false;
+                drag.x = false;
+              }
+              fn(e);
+              if (drag) {
+                drag.setScale = prevSetScale;
+                drag.x = prevX;
+              }
+              self.setSelect({ left: 0, width: 0, top: 0, height: 0 }, false);
+              return null;
+            }
+            dragging = false;
+            fn(e);
+            return null;
+          },
           // Double-click: back to live (or to the full range), instead of uPlot's autoscale.
           dblclick: () => () => {
             resetRef.current();
@@ -444,7 +559,7 @@ export function TimeSeriesChart({
         // A drag selection is the only user zoom; it pauses live scrolling until "Back to live" / double-click.
         setSelect: [
           (u) => {
-            if (u.select.width > 0 && !pausedRef.current) {
+            if (!dragCancelled && u.select.width > 0 && !pausedRef.current) {
               pausedRef.current = true;
               setPaused(true);
             }
@@ -463,12 +578,13 @@ export function TimeSeriesChart({
             const ctx = u.ctx;
             const { left, top, width, height: h } = u.bbox;
             const dpr = uPlot.pxRatio;
+            const off = crispOffset(dpr);
             ctx.save();
             for (const t of thresholdList) {
-              const y = Math.round(u.valToPos(t.value, 'y', true)) + 0.5;
+              const y = Math.round(u.valToPos(t.value, 'y', true)) + off;
               if (y < top || y > top + h) continue;
               ctx.strokeStyle = t.tone === 'crit' ? theme.crit : theme.warn;
-              ctx.lineWidth = dpr;
+              ctx.lineWidth = Math.max(1, Math.round(dpr));
               ctx.setLineDash([4 * dpr, 4 * dpr]);
               ctx.beginPath();
               ctx.moveTo(left, y);
@@ -492,9 +608,85 @@ export function TimeSeriesChart({
 
     const unregYGroup = yGroup
       ? registerYGroupPeer(yGroup, yToken, () => {
-          if (uRef.current === u) u.setData(plotted(), true);
+          if (uRef.current !== u) return;
+          const groupMax = yGroupTops.get(yGroup);
+          const ownMax = hasObservedY ? lastDmax : -Infinity;
+          const dmax = groupMax !== undefined ? groupMax : ownMax;
+          const [lo, hi] = computeYBounds(hasObservedY ? lastDmin : (yMin ?? 0), dmax);
+          if (lo != null && hi != null) u.setScale('y', { min: lo, max: hi });
         })
       : null;
+
+    const cancelDrag = () => {
+      if (!dragging) return;
+      dragCancelled = true;
+      dragging = false;
+      u.setSelect({ left: 0, width: 0, top: 0, height: 0 }, false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') cancelDrag();
+    };
+    const onBlur = () => { cancelDrag(); };
+    const onPointerCancel = () => { cancelDrag(); };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('blur', onBlur);
+    window.addEventListener('pointercancel', onPointerCancel);
+
+    // Single-finger horizontal touch scrubbing on .u-over (touch-action: pan-y lets vertical scroll pass through).
+    const over = u.over as HTMLElement | undefined;
+    let touchStartX = 0;
+    let touchStartY = 0;
+    let touchScrubbing = false;
+    let touchDismissed = false;
+    const scrubTo = (clientX: number, clientY: number) => {
+      if (!over) return;
+      const rect = over.getBoundingClientRect();
+      const x = Math.max(0, Math.min(rect.width, clientX - rect.left));
+      const y = Math.max(0, Math.min(rect.height, clientY - rect.top));
+      u.setCursor({ left: x, top: y });
+    };
+    const onTouchStart = (e: TouchEvent) => {
+      lastTouchAt = performance.now();
+      if (e.touches.length !== 1) {
+        touchDismissed = true;
+        return;
+      }
+      const t = e.touches[0];
+      if (!t) return;
+      touchStartX = t.clientX;
+      touchStartY = t.clientY;
+      touchScrubbing = false;
+      touchDismissed = false;
+      scrubTo(t.clientX, t.clientY);
+    };
+    const onTouchMove = (e: TouchEvent) => {
+      lastTouchAt = performance.now();
+      if (touchDismissed || e.touches.length !== 1) return;
+      const t = e.touches[0];
+      if (!t) return;
+      const dx = Math.abs(t.clientX - touchStartX);
+      const dy = Math.abs(t.clientY - touchStartY);
+      if (!touchScrubbing) {
+        if (dy > dx && dy > 6) {
+          touchDismissed = true;
+          u.setCursor({ left: -10, top: -10 });
+          return;
+        }
+        if (dx >= 4 && dx >= dy) touchScrubbing = true;
+      }
+      if (touchScrubbing || dx >= dy) scrubTo(t.clientX, t.clientY);
+    };
+    const onTouchCancel = () => {
+      touchDismissed = true;
+      touchScrubbing = false;
+      u.setCursor({ left: -10, top: -10 });
+    };
+    if (over) {
+      over.addEventListener('pointercancel', onPointerCancel);
+      over.addEventListener('touchstart', onTouchStart, { passive: true });
+      over.addEventListener('touchmove', onTouchMove, { passive: true });
+      over.addEventListener('touchcancel', onTouchCancel);
+    }
 
     const ro = new ResizeObserver(() => {
       u.setSize({ width: Math.max(100, el.clientWidth), height });
@@ -503,12 +695,21 @@ export function TimeSeriesChart({
     ro.observe(el);
 
     return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('pointercancel', onPointerCancel);
+      if (over) {
+        over.removeEventListener('pointercancel', onPointerCancel);
+        over.removeEventListener('touchstart', onTouchStart);
+        over.removeEventListener('touchmove', onTouchMove);
+        over.removeEventListener('touchcancel', onTouchCancel);
+      }
       unregYGroup?.();
       ro.disconnect();
       u.destroy();
       uRef.current = null;
     };
-  }, [keys, labels, seriesGpu, range, height, yMin, yMax, yIncrsStable, yGroup, thresholdsId, layersId, themeVersion, isUnsupported, plotted, paintLegend]);
+  }, [keys, labels, seriesGpu, range, live, height, yMin, yMax, yIncrsStable, yGroup, thresholdsId, layersId, themeVersion, isUnsupported, isStale, reducedMotion, plotted, paintLegend]);
 
   // Effect 2: Data binding, continuous live scroll, and history refresh (no uPlot teardown on retry/title change).
   useEffect(() => {
@@ -526,13 +727,14 @@ export function TimeSeriesChart({
       setPaused(false);
     }
 
+    const anchorNow = () => (staleRef.current ? (store.lastTs(node) ?? serverNow()) : serverNow());
     const setX = (min: number, max: number) => {
       programmaticRef.current = true;
       u.setScale('x', { min, max });
       programmaticRef.current = false;
     };
     const resetView = () => {
-      const now = serverNow();
+      const now = anchorNow();
       const span = live ? liveWindowS : RANGE_SECONDS[range];
       setX(now - span, now);
     };
@@ -542,6 +744,7 @@ export function TimeSeriesChart({
       pausedRef.current = false;
       setPaused(false);
       resetView();
+      if (showTableRef.current) snapshotTableRef.current();
       resume();
     };
 
@@ -555,7 +758,8 @@ export function TimeSeriesChart({
       let lastSummary = 0;
       let state: 'loading' | Plotted = 'loading';
       const pull = () => {
-        const raw = store.window(node, keys, serverNow() - liveWindowS - 5);
+        const anchor = anchorNow();
+        const raw = store.window(node, keys, anchor - liveWindowS - 5);
         const w = insertGaps(raw.ts, raw.values, (store.latest(node)?.interval_ms ?? 1000) / 1000, 3);
         dataRef.current = [w.ts, ...w.values];
         // Nothing buffered for an online node yet (the bootstrap or first sample is on its way) is loading, not
@@ -566,10 +770,11 @@ export function TimeSeriesChart({
         return state;
       };
       // The loop sleeps between redraws instead of polling every frame: wake-ups sit on a shared grid so charts
-      // redraw in the same frame, and new data wakes it at once.
+      // redraw in the same frame, and new data wakes it at once. Halts completely when offline/stale (notNow).
       const sleep = (pxPerSec: number) => {
-        if (pxPerSec <= 0) return; // plot has 0 width (hidden); ResizeObserver or next sample will wake it
-        const step = Math.max(16, 500 / pxPerSec);
+        if (pxPerSec <= 0 || staleRef.current) return; // plot has 0 width or is frozen offline
+        const baseStep = Math.max(16, 500 / pxPerSec);
+        const step = reducedMotionRef.current ? Math.max(1000, baseStep) : baseStep;
         const t = performance.now();
         timer = window.setTimeout(() => {
           timer = 0;
@@ -579,10 +784,12 @@ export function TimeSeriesChart({
       const frame = () => {
         raf = 0;
         if (!active || !visible || document.hidden || pausedRef.current) return;
-        const now = serverNow();
+        const frozen = staleRef.current;
+        const rawNow = frozen ? anchorNow() : serverNow();
         const pxPerSec = u.bbox.width / uPlot.pxRatio / liveWindowS;
-        sleep(pxPerSec);
-        if (!dirty && (now - lastNow) * pxPerSec < 0.5) return;
+        if (!frozen) sleep(pxPerSec);
+        const reduced = reducedMotionRef.current;
+        if (!frozen && !dirty && (reduced ? rawNow - lastNow < 1 : (rawNow - lastNow) * pxPerSec < 0.5)) return;
         if (dirty) {
           pull();
           u.setData(plotted(), false);
@@ -595,8 +802,9 @@ export function TimeSeriesChart({
           if (showTableRef.current) snapshotTableRef.current();
           dirty = false;
         }
-        lastNow = now;
-        setX(now - liveWindowS, now);
+        const edge = !frozen && reduced ? Math.floor(rawNow) : rawNow;
+        lastNow = rawNow;
+        setX(edge - liveWindowS, edge);
       };
       const start = () => {
         if (!raf && !timer && visible && !document.hidden) raf = requestAnimationFrame(frame);
@@ -654,6 +862,7 @@ export function TimeSeriesChart({
           if (!pausedRef.current) resetView();
           paintLegend(null);
           updateSummaryRef.current();
+          if (showTableRef.current) snapshotTableRef.current();
           setLoad(anyValue(w.values) ? 'points' : 'empty');
         })
         .catch((error: unknown) => {
@@ -671,14 +880,24 @@ export function TimeSeriesChart({
     };
   }, [node, keys, labels, seriesGpu, range, live, liveWindowS, height, yMin, yMax, yIncrsStable, yGroup, thresholdsId, themeVersion, store, reloadKey, dataId, isUnsupported, plotted, updateLoad, paintLegend]);
 
+  const forcedColors = readChartTheme().forcedColors;
   const swatches = stack
     ? series.map((s) => `tschart__swatch--area ${s.className}${s.hatched ? ' tschart__swatch--hatched' : ''}`)
-    : series.map((_, i) => `tschart__swatch--${i % 4}`);
+    : series.map((s, i) => {
+        const dash = seriesDash(i, series.length, s.gpu, forcedColors);
+        const variant = seriesDashVariant(dash);
+        const dashCls = variant ? ` tschart__swatch--dash-${variant}` : '';
+        return `tschart__swatch--${i % 4}${dashCls}`;
+      });
   const legend = (
     <ul className="tschart__legend" aria-label={`${title} series`}>
       {series.map((s, i) => (
         <li key={s.key} className="tschart__legend-item">
-          <span className={`tschart__swatch ${swatches[i] ?? ''}`} style={s.gpu === undefined ? undefined : { background: gpuColor(s.gpu) }} aria-hidden="true" />
+          <span
+            className={`tschart__swatch ${swatches[i] ?? ''}`}
+            style={isStale ? { background: 'var(--chart-stale)' } : s.gpu === undefined ? undefined : { background: gpuColor(s.gpu) }}
+            aria-hidden="true"
+          />
           <span className="tschart__legend-label">{s.label}</span>
           {seriesGaps[i] ? (
             <Unsupported gap={seriesGaps[i]} />
@@ -712,14 +931,14 @@ export function TimeSeriesChart({
   const overlay = waiting ? 'loading' : plottedNow === 'empty' ? 'empty' : load.state === 'error' ? 'error' : null;
 
   return (
-    <figure className={`tschart${nodeStale && live ? ' tschart--stale' : ''}`}>
+    <figure className={`tschart${isStale ? ' tschart--stale' : ''}`}>
       <figcaption className="tschart__head">
         {legend}
         <div className="tschart__actions">
           {/* Which moment the legend values are ("now", or the time under the cursor): at the row's end, so it never
               wraps the legend onto a second line. */}
           <span className="tschart__legend-time num" aria-hidden="true"><span ref={legendTimeRef} /></span>
-          {nodeStale && live ? <StaleBadge node={node} store={store} /> : null}
+          {isStale ? <StaleBadge node={node} store={store} /> : null}
           {load.state === 'refresh-failed' ? <RefreshFailed error={load.error} /> : null}
           {paused ? (
             <Button size="sm" variant="secondary" icon={<Undo2 />} onClick={() => { resetRef.current(); }} className="tschart__chip">
@@ -742,7 +961,7 @@ export function TimeSeriesChart({
           </Tooltip>
         </div>
       </figcaption>
-      <div className="tschart__plot-wrap" style={{ height }}>
+      <div className="tschart__plot-wrap" dir="ltr" style={{ height }}>
         <div ref={plotRef} className={`tschart__plot${overlay ? ' tschart__plot--hidden' : ''}`} role="img" aria-label={summary} />
         {overlay === 'loading' ? (
           <div className="tschart__overlay" aria-hidden="true">
@@ -781,10 +1000,11 @@ export function TimeSeriesChart({
 
 function StaleBadge({ node, store }: { node: string; store: LiveStore }) {
   const now = useNow(1000);
+  const clockOffset = useCluster((s) => s.clockOffset);
   const last = store.lastTs(node);
   return (
     <span className="tschart__stale num">
-      {last ? `Last updated ${formatAgo(last, now / 1000 + useCluster.getState().clockOffset)}` : 'No recent data'}
+      {last ? `Last updated ${formatAgo(last, now / 1000 + clockOffset)}` : 'No recent data'}
     </span>
   );
 }

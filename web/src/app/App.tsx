@@ -1,14 +1,17 @@
 import { LazyMotion, MotionConfig } from 'motion/react';
 import { Suspense, useCallback, useEffect, useRef, useState, type ComponentType } from 'react';
 import { Route, Switch, useLocation } from 'wouter';
+import { Banner } from '../design/components/Banner';
+import { Button } from '../design/components/Button';
 import { ErrorBoundary } from '../design/components/ErrorBoundary';
 import { LiveAnnouncer } from '../design/components/LiveAnnouncer';
+import { ToastProvider } from '../design/components/Toast';
 import { createShortcutHandler } from '../lib/shortcuts';
 import { useCluster } from '../store/cluster';
 import { useConnection } from '../store/connection';
 import { usePrefs, watchSystemTheme } from '../store/prefs';
 import { startSession } from '../store/session';
-import { useUi } from '../store/ui';
+import { confirmDiscardIfDirty, useUi } from '../store/ui';
 import { Login, Wall, documentTitle, paths, saveReturnPath, takeReturnPath } from './routes';
 import { Shell } from './Shell';
 import { ShortcutsHelp } from './ShortcutsHelp';
@@ -40,6 +43,8 @@ export function CommandPaletteSlot({
   const open = useUi((s) => s.modal === 'palette');
   const [Loaded, setLoaded] = useState<ComponentType | null>(null);
   const [failed, setFailed] = useState(false);
+  const [userFailed, setUserFailed] = useState(false);
+  const [retryToken, setRetryToken] = useState(0);
 
   useEffect(() => {
     onReadyChange?.(Loaded !== null);
@@ -55,18 +60,63 @@ export function CommandPaletteSlot({
         if (active) {
           setLoaded(() => Comp);
           setFailed(false);
+          setUserFailed(false);
         }
       },
       () => {
         if (!active) return;
         setFailed(true);
-        if (useUi.getState().modal === 'palette') useUi.getState().setPalette(false);
+        if (useUi.getState().modal === 'palette') {
+          setUserFailed(true);
+          useUi.getState().setPalette(false);
+        }
       },
     );
     return () => { active = false; };
-  }, [open, Loaded, failed, load]);
+  }, [open, Loaded, failed, retryToken, load]);
 
-  return Loaded ? <Loaded /> : null;
+  if (Loaded) return <Loaded />;
+  if (userFailed) {
+    return (
+      <div
+        className="palette-error-banner"
+        style={{
+          position: 'fixed',
+          insetBlockStart: 'var(--space-4)',
+          insetInlineEnd: 'var(--space-4)',
+          zIndex: 'var(--z-toast)',
+          maxWidth: 'min(26rem, calc(100vw - 2 * var(--space-4)))',
+        }}
+      >
+        <Banner
+          tone="crit"
+          assertive
+          title="Couldn’t open command palette"
+          text="The palette chunk failed to load. Check your connection or retry."
+          action={
+            <div style={{ display: 'flex', gap: 'var(--space-2)' }}>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  setUserFailed(false);
+                  setFailed(false);
+                  setRetryToken((n) => n + 1);
+                  useUi.getState().setPalette(true);
+                }}
+              >
+                Retry
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => { setUserFailed(false); }}>
+                Dismiss
+              </Button>
+            </div>
+          }
+        />
+      </div>
+    );
+  }
+  return null;
 }
 
 const hasOpenNativeDialog = (): boolean => typeof document !== 'undefined' && document.querySelector('dialog[open]') !== null;
@@ -83,20 +133,21 @@ export function useGlobalShortcuts(isPaletteReady: () => boolean = alwaysReady) 
       if (m === 'palette') return isPaletteReady() || hasOpenNativeDialog();
       return hasOpenNativeDialog();
     };
-    const go = (to: string) => () => { if (!onLogin() && !modalOpen()) navigate(to); };
+    const go = (to: string) => () => {
+      if (onLogin() || modalOpen() || to === location) return;
+      confirmDiscardIfDirty(() => { navigate(to); });
+    };
+    const openPalette = () => {
+      if (onLogin()) return;
+      if (ui().modal === 'palette') {
+        ui().setPalette(false);
+        return;
+      }
+      if (!hasOpenNativeDialog()) ui().setPalette(true);
+    };
     const handler = createShortcutHandler([
-      {
-        keys: 'mod+k',
-        allowInInputs: true,
-        run: () => {
-          if (onLogin()) return;
-          if (ui().modal === 'palette') {
-            ui().setPalette(false);
-            return;
-          }
-          if (!hasOpenNativeDialog()) ui().setPalette(true);
-        },
-      },
+      { keys: 'mod+k', allowInInputs: true, run: openPalette },
+      { keys: '/', run: () => { if (!modalOpen()) openPalette(); } },
       {
         keys: '?',
         run: () => {
@@ -111,6 +162,8 @@ export function useGlobalShortcuts(isPaletteReady: () => boolean = alwaysReady) 
       { keys: 'g o', run: go(paths.overview) },
       { keys: 'g a', run: go(paths.alerts) },
       { keys: 'g b', run: go(paths.benchmarks) },
+      { keys: 'g c', run: go(paths.recommendations) },
+      { keys: 'g f', run: go(paths.fit) },
       { keys: 'g r', run: go(paths.recipes) },
       { keys: 'g s', run: go(paths.settings) },
       { keys: 'w', run: go(paths.wall) },
@@ -120,12 +173,20 @@ export function useGlobalShortcuts(isPaletteReady: () => boolean = alwaysReady) 
         run: () => {
           if (onLogin() || modalOpen()) return;
           const id = useCluster.getState().order[i];
-          if (id) navigate(paths.node(id));
+          if (!id) return;
+          const to = paths.node(id);
+          if (to !== location) confirmDiscardIfDirty(() => { navigate(to); });
         },
       })),
-    ], { singleKeys: () => usePrefs.getState().singleKeyShortcuts });
+    ], {
+      singleKeys: () => usePrefs.getState().singleKeyShortcuts,
+      onArmedChange: (prefix) => { useUi.getState().setArmedChord(prefix); },
+    });
     window.addEventListener('keydown', handler);
-    return () => { window.removeEventListener('keydown', handler); };
+    return () => {
+      window.removeEventListener('keydown', handler);
+      useUi.getState().setArmedChord(null);
+    };
   }, [location, navigate, isPaletteReady]);
 }
 
@@ -150,6 +211,15 @@ function useDocumentTitle() {
   }, [location]);
 }
 
+function useDocumentDir() {
+  const dir = usePrefs((s) => s.dir);
+  useEffect(() => {
+    if (dir === 'ltr' || dir === 'rtl') {
+      document.documentElement.setAttribute('dir', dir);
+    }
+  }, [dir]);
+}
+
 export function App() {
   const [location] = useLocation();
   const paletteReadyRef = useRef(false);
@@ -162,25 +232,28 @@ export function App() {
   useGlobalShortcuts(isPaletteReady);
   useAuthRedirect();
   useDocumentTitle();
+  useDocumentDir();
 
   return (
     <MotionConfig reducedMotion="user">
       <LazyMotion features={loadMotionFeatures} strict>
-        <ErrorBoundary what="Sparkline" resetKey={location}>
-          {/* Wall mode and sign-in are their own chunks; the shell has its own Suspense for its pages. */}
-          <Suspense fallback={null}>
-            <Switch>
-              <Route path="/login" component={Login} />
-              <Route path="/wall" component={Wall} />
-              <Route>
-                <Shell />
-              </Route>
-            </Switch>
-          </Suspense>
-          <CommandPaletteSlot onReadyChange={onPaletteReadyChange} />
-          <ShortcutsHelp />
-        </ErrorBoundary>
-        <LiveAnnouncer />
+        <ToastProvider>
+          <ErrorBoundary what="Sparkline" resetKey={location}>
+            {/* Wall mode and sign-in are their own chunks; the shell has its own Suspense for its pages. */}
+            <Suspense fallback={null}>
+              <Switch>
+                <Route path="/login" component={Login} />
+                <Route path="/wall" component={Wall} />
+                <Route>
+                  <Shell />
+                </Route>
+              </Switch>
+            </Suspense>
+            <CommandPaletteSlot onReadyChange={onPaletteReadyChange} />
+            <ShortcutsHelp />
+          </ErrorBoundary>
+          <LiveAnnouncer />
+        </ToastProvider>
       </LazyMotion>
     </MotionConfig>
   );

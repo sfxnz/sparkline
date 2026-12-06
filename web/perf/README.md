@@ -8,13 +8,15 @@ serving the production build, and drive it with headless Chromium.
 | What | Command | Output |
 |---|---|---|
 | Memory soak | `SOAK_MINUTES=1440 npm run soak` (default 60 min) | `perf/soak.csv`, `perf/soak.svg`, exit 1 on an upward trend |
-| Frame budget | `npm run perf:frames` (`--seconds 60 --throttle 1,4`) | table: fps, app rAF callbacks/s, frame-time percentiles, long tasks, main-thread % |
-| Initial load | `npm run perf:load` (`--runs 5`) | table: first contentful paint, overview with live numbers |
-| Startup bundle | `npm run perf:bundle` (`--budget-kb 200`) | gzip size of everything a cold load fetches before rendering |
+| Frame budget | `npm run perf:frames` (`--seconds 60 --throttle 1,4`) | table: fps, app rAF callbacks/s, frame-time percentiles, long tasks, main-thread %; exit 1 if `longTasks > 0`, `longMax > 50 ms`, or `mainPct > 15%` (1x) / `30%` (4x) |
+| Initial load | `npm run perf:load` (`--runs 5`) | table: first contentful paint, overview with live numbers; exit 1 if live overview median `>= 2000 ms` |
+| Startup bundle | `npm run perf:bundle` (`--budget-kb 200`) | gzip size of everything a cold load fetches before rendering; exit 1 if startup JS `>= 200 KB` |
 
 Every script takes `--port` (default 9711-9713, so it never collides with a running console) and `--dist` (default
-`web/dist`). `npm run e2e` includes `e2e/perf.spec.ts`: no long tasks over 20 s of streaming on the overview, and
-startup JS under 200 KB gzip with the benchmark suite, alerts, settings, wall mode and sign-in out of the startup graph.
+`web/dist`). `npm run e2e` includes `e2e/perf.spec.ts`: no long tasks over 20 s of streaming on the overview or 10 s on
+the CPU heatmap, WebSocket reconnect recovery without long tasks or page errors, and startup JS under 200 KB gzip with
+the benchmark suite, alerts, settings, wall mode, recipes, fit, recommendations, sign-in, uPlot, and the command palette
+out of the startup graph.
 `src/store/soak24h.test.tsx` (part of `npm test`) replays 24 h of 1 Hz traffic from three nodes through the real
 stores while mounting and unmounting the real views 200 times.
 
@@ -93,14 +95,15 @@ desktop). The bench row is a running simulated thermal soak. Each cell shows bef
 
 How to read it:
 
-- **Main thread.** The app uses 3-5% of the main thread at 1x and at most 13% at 4x. Since the fixes there are no
-  long tasks anywhere, even at 4x.
+- **Main thread & pass/fail gate.** The app uses 3.2–5.7% of the main thread at 1x and at most 16.2% at 4x, with zero long
+  tasks (`> 50 ms`) across all views. `frames.mjs` exits 1 if any view exceeds `longTasks > 0` (`longMax > 50 ms`) or
+  the main-thread CPU budget (`15%` at 1x, `30%` at 4x).
 - **fps is limited by this test machine.** Headless Chromium here has no GPU, so a software compositor redraws the
-  whole 1440x900 frame. That compositor saturates at about 30 fps on the overview, and its cost scales with area:
-  the overview runs at 51 fps at 1280x720 and at 60 fps at 1024x700, and hiding the sidebar or the page content also
-  gives 60 fps. Wall mode, with fewer translucent layers, runs at 60.
-  A laptop composites on its GPU, so read the fps column as a lower bound. The main-thread and long-task columns
-  carry over to real hardware.
+  whole 1440x900 frame. That compositor saturates around 34–42 fps (~33.4 ms p95) on the overview, and its cost scales
+  with area: the overview runs at 51 fps at 1280x720 and at 60 fps at 1024x700, and hiding the sidebar or the page
+  content also gives 60 fps. Wall mode, with fewer translucent layers, runs at 60. Because software compositing caps fps
+  independently of JS execution, `frames.mjs` does **not** gate on `p95 <= 25 ms`. A laptop composites on its GPU, so
+  read the fps column as a lower bound; the main-thread and long-task columns carry over to real hardware.
 
 Fixed:
 
@@ -128,29 +131,28 @@ Fixed:
 
 ## Initial load
 
-Measured with `load.mjs --runs 7`: cold cache, CDP network profile of 100 Mbps with 2 ms RTT, a fresh browser
-context per run, and the console serving gzip.
+Measured with `load.mjs` (5 cold-cache runs per CPU profile, CDP network profile of 100 Mbps with 2 ms RTT, fresh
+browser context per run, gzip enabled). `load.mjs` exits 1 if the live overview median reaches or exceeds `2000 ms`
+(`--budget-ms 2000`):
 
-| Build | CPU | first contentful paint (median) | overview with live numbers (median / worst) |
-|---|---|---|---|
-| before | 1x | 880 ms | 1146 / 1191 ms |
-| after | 1x | 884 ms | 1150 / 1598 ms |
-| before | 4x | 1096 ms | 1485 / 1646 ms |
-| after | 4x | 1004 ms | 1436 / 1542 ms |
+| Release / Build | CPU | first contentful paint (median) | overview with live numbers (median / worst) | wire bytes |
+|---|---|---|---|---|
+| `0.4.0` baseline | 1x | 884 ms | 1150 / 1598 ms | — |
+| `0.4.0` baseline | 4x | 1004 ms | 1436 / 1542 ms | — |
+| `0.5.0` candidate | 1x | 204 ms | 265 / 777 ms | 384 KB |
+| `0.5.0` candidate | 4x | 328 ms | 598 / 627 ms | 387 KB |
 
-Every run, even at 4x, is under the 2 s budget. The load is dominated by fixed costs, not bytes: a context on a quiet
-browser paints in 220-300 ms, and later contexts in the same run are slower, so treat the medians as conservative.
+Every run, even at 4x, is well under the 2 s budget.
 
 Startup bundle (`bundle.mjs`, gzip). It covers the entry script, its modulepreloads and their static imports:
 
-| | before | after |
-|---|---|---|
-| startup JS | 181.0 KB | 151.9 KB |
-| startup CSS | 18.4 KB | 14.0 KB |
+| | `0.4.0` baseline | `0.5.0` candidate | budget |
+|---|---|---|---|
+| startup JS | 151.9 KB | 165.5 KB | `< 200 KB` |
+| startup CSS | 14.0 KB | 23.3 KB | — |
 
-Lazy now: alerts (6.9 KB), settings (5.3 KB), wall mode (5.6 KB) and sign-in each have their own chunk. Motion's
-animation engine (`single-value`, 9.8 KB, plus `animate`, 4.9 KB) loads right after startup, and numbers change
-instantly until it arrives. The benchmark suite (30.1 KB) and motion's layout features (18.6 KB) were already lazy.
-React DOM (about 62 KB) remains the largest startup cost. uPlot (about 22 KB) and the command palette have since left
-the startup graph too (startup JS 125.2 KB). The overview chart shows its skeleton until uPlot arrives, and the palette
-mounts, closed, as soon as its chunk loads.
+Lazy chunks stay out of the startup graph: Benchmarks (`67.8 KB`), uPlot / chart runtime (`23.4 KB` + `7.8 KB`), Motion
+layout features (`18.6 KB`), Alerts (`10.8 KB`), Wall mode (`8.0 KB`), Settings (`7.9 KB`), Recipes (`7.5 KB`),
+Fit (`6.5 KB`), Recommendations (`6.4 KB`), CommandPalette, and Login. React DOM + application
+shell (`index-*.js`, `135.7 KB` gzip) remains the largest startup chunk; uPlot and the command palette load lazily after
+startup.

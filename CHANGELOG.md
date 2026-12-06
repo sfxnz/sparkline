@@ -7,6 +7,84 @@ version. [docs/RELEASING.md](docs/RELEASING.md) says how to cut a release.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-06
+
+### Upgrading
+
+Run `sudo sparkline update` on the console host. It updates the console first and then every node, keeping each
+node's `--enable-benchmarks`, `--enable-tune`, and `--enable-serving` choices. No config edit or schema migration
+is required.
+
+To roll back to `0.4.0`, run `sudo sparkline update --version 0.4.0 --allow-downgrade --this-host` on each host
+(or reinstall from the `v0.4.0` tag); `0.5.0` introduces no incompatible config keys, wire changes, or database
+schema changes, so downgrading to `0.4.0` works cleanly.
+
+### Added
+
+- **New design-system primitives.** Added `Badge`, `Checkbox`, `FormField`, `Toast` (`ToastProvider` / `useToast`),
+  and shared `BrandMark` components, plus `apple-touch-icon.png`, `<noscript>` fallback, and OpenGraph/`theme-color`
+  metadata in `index.html`.
+- **Interactive chart inspection and data export.** Added single-finger horizontal touch scrubbing (`pan-y`),
+  pointer/tap cell selection readouts on `Heatmap`, and pagination plus RFC-4180 CSV export on `ChartDataTable`
+  (with `{D} {MMM} {HH}:{mm}` formatting on multi-day spans).
+- **Screen-reader sparkline scrubbing and live announcements.** Added a `.visually-hidden` `aria-live="polite"`
+  scrub readout to `Sparkline` for keyboard navigation (`ArrowLeft`/`ArrowRight`/`Home`/`End`), polite `role="status"`
+  defaults on `Banner`, and multi-listener `'info'` recovery announcements in `LiveAnnouncer`.
+- **Navigation, dirty-state, and multi-tab continuity.** Added a shared SPA dirty-navigation guard (`registerDirtyGuard`
+  and `ConfirmDialog` prompts across `Settings`, `RulesEditor`, and `ConfigureDialog`), `popstate` scroll restoration,
+  `g c` (`/recipes`) and `g f` (`/fit`) shortcuts, `BroadcastChannel('sparkline.auth')` + `storage` cross-tab auth and
+  preference sync, and `Idempotency-Key` support on mutating API calls.
+- **Deep-linking and AI workflow ergonomics.** Added URL query sync across `Overview`/`Node`/`Wall`/`Alerts`/`Benchmarks`/`Fit`/`Recommendations`/`Settings`,
+  interactive per-trial inspection in `ToolEval` (`ScenarioDialog`), `Copy` and `Pause follow` controls in
+  `StreamDialog`/`FinalOutputs`, `Fit` quick-fill presets, headroom bars, collapsible caveats, and `max_context`
+  warning `Banner`, `Recommendations` status filters, batch apply, and local offline evidence, and `Recipes`
+  recently stopped serves and `ServeDialog` head/worker rank swaps.
+- **Mobile, chart, visual, and performance gates.** Added Playwright `mobile-chromium` (`390×844`, touch) tests,
+  `e2e/charts.spec.ts`, dark/light/mobile `e2e/visual.spec.ts` snapshot baselines, `200%` zoom and RTL chrome tests,
+  and enforced pass/fail budgets in `scripts/frames.mjs` and `scripts/load.mjs`.
+
+### Changed
+
+- **WCAG contrast, forced-colors, and `200%` zoom responsiveness.** Raised `--text-3` layered contrast (`>= 4.5:1`)
+  and `--control-border` boundaries (`>= 3.0:1`), added high-contrast stale chart/tile tokens, migrated `--space-*`
+  and `Skeleton` dimensions to `rem`, centralized `--z-*` and `--blur-scrim` tokens, standardized font weights
+  (`400/500/600/700`) and `Inter` `unicode-range`, and added `@media (forced-colors: active)` styles across UI
+  controls and `<canvas>` charts.
+- **Mobile (`390×844`) layout and touch targets.** Enforced `44px` (`2.75rem`) coarse-pointer hit targets, auto-collapsed
+  the sidebar and un-stuck tall toolbars on narrow/`200%`-zoom viewports, wrapped action bars and grids cleanly, and
+  moved `<h1>` landmarks into each primary view.
+- **RTL logical CSS and keyboard directionality.** Migrated directional CSS properties across stylesheets to logical
+  properties (`inline-start`/`inline-end`) and reversed `ArrowLeft`/`ArrowRight` handling under `dir="rtl"` in `Tabs`,
+  `SegmentedControl`, and `Sparkline`.
+- **Chart palette CVD separation and live store performance.** Expanded `contrast.test.ts` to all 28 `--gpu-0..7`
+  and `--chart-1..4` CVD pairs, added CVD-safe dash/marker styling and OKLab `heatColor()` interpolation, stepped
+  live charts at `1 Hz` under `prefers-reduced-motion`, and optimized `LiveStore.seed()` with column-wise `Float64Array`
+  segments and hidden-tab flush coalescing.
+- **CSP parity for dev gallery.** Moved inline theme initialization out of `gallery.html` into `/theme-init.js` and
+  aligned `gallery.tsx` coverage across primitives and states.
+
+### Fixed
+
+- **WCAG 1.4.13 `Tooltip` and `CommandLine` accessibility.** Made `Tooltip` hoverable with an `8px` bridge, vertical
+  viewport/toolbar collision flipping, and tap toggle support; added `role="region"` on `CommandLine` `<pre>` elements
+  to eliminate `aria-prohibited-attr` violations; sanitized `ErrorBoundary` stack output.
+- **`Wall` portrait scaling, clipping, and `AlertTicker`.** Prevented `--u` portrait collapse on narrow screens,
+  enabled vertical scrolling for multi-row clusters beyond `100dvh`, fixed stale tile/tooltip clipping, and made
+  `AlertTicker` interactive (`Pause`/`Play`, `Prev`/`Next`, reduced-motion auto-pause).
+- **Overview offline `503` spam and `NodeCard` legibility.** Skipped offline/error nodes when querying `useEnergyToday`
+  (eliminating spurious `HTTP 503` console errors while preserving missing-energy accounting), moved `.ov-notice` into
+  `grid-area: 1 / 1` flow, and exempted warning/critical status tones from `.ov-card--dim` dimming.
+- **Chart zoom, sync, DPR, and offline freeze bugs.** Added `drag.dist: 6` hysteresis, `Escape`/`blur`/`pointercancel`
+  drag cleanup, `yGroup` shrink/unmount sync via `setScale('y')` without resetting sibling zoom, odd-DPR `+0.5`
+  threshold alignment with live DPR change listeners, dynamic `Heatmap` `LABEL_W` for 3-digit core IDs, and
+  `notNow` right-edge anchoring at `store.lastTs(node)`.
+- **Live WS, history recovery, formatting, and modal polish.** Enforced a `10s` WS `hello` handshake timeout, wired
+  `visibilitychange`/reconnect refreshes into `joinHistoryRefresh`/`joinSpanRefresh` and active benchmark `node_states`,
+  guarded NTP backward clock steps and `LiveStore.endRun()` `procs` cleanup, subscribed `RelTime`/`Stat`/`UpdatedAgo`
+  reactively to `clockOffset`, normalized `-0` to `0`, fixed `mergeEvent` precedence and `reopenGuide` race conditions,
+  fixed `.nstat-link` overlap and `MemoryHero`/`Storage`/`Gpu` layout issues, and added `Dialog` exit transitions and
+  `aria-busy` close guards.
+
 ## [0.4.0] - 2026-11-29
 
 ### Upgrading
@@ -467,7 +545,8 @@ gives the upgrade commands.
 - The web tests' copy of undici, which jsdom pulls in, moves from 8.11.2 to 8.12.3 and gets the security fixes
   of undici 8.12.2. The built web app does not include undici (#73).
 
-[Unreleased]: https://github.com/sfxnz/sparkline/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/sfxnz/sparkline/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/sfxnz/sparkline/releases/tag/v0.5.0
 [0.4.0]: https://github.com/sfxnz/sparkline/releases/tag/v0.4.0
 [0.3.0]: https://github.com/sfxnz/sparkline/releases/tag/v0.3.0
 [0.2.0]: https://github.com/sfxnz/sparkline/releases/tag/v0.2.0

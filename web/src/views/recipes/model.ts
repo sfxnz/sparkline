@@ -3,6 +3,41 @@ import type { Status } from '../../design/components/StatusPill';
 import type { Check, PlannedStep, Recipe, Serve, ServeStatus } from '../../lib/types';
 
 export const recipeName = (r: Pick<Recipe, 'name' | 'repo'>) => r.name ?? r.repo;
+
+export function recipeFamily(r: Pick<Recipe, 'name' | 'repo' | 'models'>): string {
+  const raw = r.models[0]?.split('/').pop() ?? recipeName(r);
+  const token = raw.trim().split(/[\s_-]+/)[0];
+  return token || 'Other';
+}
+
+export function filterRecipes(recipes: readonly Recipe[], q: string, family: string): Recipe[] {
+  const needle = q.trim().toLowerCase();
+  const fam = family.trim().toLowerCase();
+  return recipes.filter((r) => {
+    if (fam && fam !== 'all' && recipeFamily(r).toLowerCase() !== fam) return false;
+    if (!needle) return true;
+    const hay = [recipeName(r), r.owner, r.repo, r.description, r.image ?? '', ...r.models].join(' ').toLowerCase();
+    return hay.includes(needle);
+  });
+}
+
+export function swapAssignmentRank(
+  assignments: Readonly<Record<string, number>>,
+  targetRank: number,
+  nextNode: string,
+): Record<string, number> {
+  const prevNode = Object.keys(assignments).find((k) => assignments[k] === targetRank);
+  if (!prevNode || prevNode === nextNode) return { ...assignments };
+  const existingRank = assignments[nextNode];
+  if (existingRank !== undefined) {
+    return { ...assignments, [prevNode]: existingRank, [nextNode]: targetRank };
+  }
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(assignments)) {
+    out[k === prevNode ? nextNode : k] = v;
+  }
+  return out;
+}
 export const shortSha = (sha: string) => sha.slice(0, 7);
 export const commitDate = (ts: number) => new Date(ts * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 export const rankLabel = (rank: number) => (rank === 0 ? 'Head' : 'Worker');
@@ -33,10 +68,18 @@ export function serveAddress(s: Pick<Serve, 'head' | 'port'>, headUrl?: string):
   return `http://${host}:${s.port}/v1`;
 }
 
-/** Every serve still on a node, and the newest one if it has ended (so a failure stays on screen), newest first. */
+/** Every active serve plus the newest ended serve (so a failure stays visible even after a newer serve starts), newest first. */
 export function shownServes(serves: Record<string, Serve>): Serve[] {
   const all = Object.values(serves).sort((a, b) => b.created_ts - a.created_ts);
-  return all.filter((s, i) => i === 0 || isActive(s.status));
+  const newestEndedId = all.find((s) => !isActive(s.status))?.id;
+  return all.filter((s) => isActive(s.status) || s.id === newestEndedId);
+}
+
+/** Older stopped/failed serves kept inspectable under a disclosure after newer ones take the primary slot. */
+export function recentEndedServes(serves: Record<string, Serve>): Serve[] {
+  const all = Object.values(serves).sort((a, b) => b.created_ts - a.created_ts);
+  const newestEndedId = all.find((s) => !isActive(s.status))?.id;
+  return all.filter((s) => !isActive(s.status) && s.id !== newestEndedId).slice(0, 10);
 }
 
 const CHECK_LABEL: Record<string, string> = {

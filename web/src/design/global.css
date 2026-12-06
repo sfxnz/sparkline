@@ -31,11 +31,21 @@ body {
   /* No body background: the html (root) background shows through. */
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  text-rendering: optimizeLegibility;
 }
 
 h1, h2, h3, h4, p, figure, blockquote, dl, dd {
   margin: 0;
+}
+h1, h2, h3, .t-large-title, .t-title1, .t-title2, .t-title3, .t-title, .t-heading {
+  font-kerning: normal;
+  text-wrap: balance;
+}
+p, .t-description {
+  text-wrap: pretty;
+}
+#main,
+[id] {
+  scroll-margin-top: calc(var(--toolbar-height) + var(--space-4));
 }
 ul[role='list'], ol[role='list'] {
   list-style: none;
@@ -153,9 +163,9 @@ time,
 
 .skip-link {
   position: fixed;
-  top: var(--space-3);
-  left: var(--space-3);
-  z-index: 100;
+  inset-block-start: var(--space-3);
+  inset-inline-start: var(--space-3);
+  z-index: var(--z-skip-link);
   padding: var(--space-2) var(--space-4);
   border-radius: var(--radius-sm);
   background: var(--accent-fill);
@@ -196,4 +206,30 @@ time,
   clip-path: inset(50%);
   white-space: nowrap;
   border: 0;
+}
+
+/* ------------------------------------------------------------------ forced colors */
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+  .material-thin,
+  .material-regular,
+  .material-thick {
+    border: 1px solid CanvasText;
+    box-shadow: none;
+  }
+  .separator {
+    background: CanvasText;
+  }
+  .skip-link {
+    border: 1px solid Highlight;
+    background: Highlight;
+    color: HighlightText;
+  }
+  [data-status],
+  .status {
+    border: 1px solid CanvasText;
+  }
 }

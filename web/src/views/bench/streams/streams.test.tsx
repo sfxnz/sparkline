@@ -387,10 +387,82 @@ describe('llm-showcase', () => {
       await waitFor(() => { expect(within(outputs).getByText('Hide 4 streams')).toBeInTheDocument(); });
       const stopped = within(outputs).getAllByRole('button', { name: /^Stream #01: stopped, Summarise/ });
       expect(stopped).toHaveLength(1);
+      // M10: inside expanded <details>, Copy copies the fallback snapshot as Markdown.
+      fireEvent.click(within(outputs).getByRole('button', { name: 'Copy' }));
+      await waitFor(() => { expect(within(outputs).getByRole('status')).toHaveTextContent('Copied'); });
     });
 
     it('renders nothing when a showcase run has neither outputs nor a snapshot', () => {
       expect(showSc(showcaseRun({ status: 'failed' })).container).toBeEmptyDOMElement();
+    });
+  });
+
+  describe('M10 StreamDialog Copy/Pause follow and touch plot pinning', () => {
+    let writeText: Mock;
+    beforeEach(() => {
+      writeText = vi.fn(() => Promise.resolve());
+      Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true });
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    });
+
+    it('copies stream output and pauses/resumes live follow in StreamDialog', async () => {
+      const s1 = stream(0, { state: 'decode', tokens: 10, chars: 30 });
+      const s2 = stream(0, { state: 'decode', tokens: 20, chars: 90 });
+      const text1 = typeof s1.text === 'string' ? s1.text : '';
+      const text2 = typeof s2.text === 'string' ? s2.text : '';
+      const r1 = llmRun({ params: params(1), live: snapshot([s1]) });
+      const { rerender } = show(r1);
+      fireEvent.click(cards()[0] as HTMLElement);
+      const dlg = screen.getByRole('dialog', { name: 'Stream #01' });
+
+      const pauseBtn = within(dlg).getByRole('button', { name: 'Pause follow' });
+      expect(pauseBtn).toHaveAttribute('aria-pressed', 'false');
+      expect(within(dlg).getByText(text1)).toBeInTheDocument();
+
+      fireEvent.click(pauseBtn);
+      expect(within(dlg).getByRole('button', { name: 'Pause follow' })).toHaveAttribute('aria-pressed', 'true');
+      expect(within(dlg).getByText('Paused')).toBeInTheDocument();
+      expect(dlg.querySelector('.strm-dialog__scroll')).toHaveClass('is-paused');
+
+      // While paused, incoming tokens do not move the frozen view.
+      const r2 = llmRun({ params: params(1), live: snapshot([s2]) });
+      rerender(<StreamsSection run={r2} />);
+      expect(within(dlg).queryByText(text2)).toBeNull();
+
+      // Copy copies the currently viewed frozen text, then resuming catches up to latest tokens.
+      fireEvent.click(within(dlg).getByRole('button', { name: 'Copy' }));
+      await waitFor(() => { expect(within(dlg).getByRole('status')).toHaveTextContent('Copied stream #01'); });
+      expect(writeText).toHaveBeenCalledWith(text1);
+
+      fireEvent.click(within(dlg).getByRole('button', { name: 'Pause follow' }));
+      expect(within(dlg).getByRole('button', { name: 'Pause follow' })).toHaveAttribute('aria-pressed', 'false');
+      await waitFor(() => { expect(within(dlg).getByText(text2)).toBeInTheDocument(); });
+    });
+
+    it('pins sweep and timeline readouts on touch pointerDown', () => {
+      const levels = [
+        { level: 1, requests: 8, ok: 8, failed: 0, out_tok_s: 30, decode_tok_s_p50: 30, ttft_p50_ms: 40, ttft_p95_ms: 60 },
+        { level: 4, requests: 8, ok: 8, failed: 0, out_tok_s: 80, decode_tok_s_p50: 25, ttft_p50_ms: 55, ttft_p95_ms: 80 },
+      ];
+      const one = simulate({ concurrency: 2, sweep: false, requests: 4, maxTokens: 32 });
+      const timeline = (one.detail() as { llm: { timeline: Record<string, unknown> } }).llm.timeline;
+      const r = llmRun({ status: 'succeeded', params: params(4, true), detail: { llm: { levels, timeline } } });
+      show(r);
+      const sweep = screen.getByRole('region', { name: 'Concurrency sweep' });
+      const sweepPlot = sweep.querySelector('.strm-chart__plot') as HTMLElement;
+      vi.spyOn(sweepPlot, 'getBoundingClientRect').mockReturnValue({ left: 0, right: 200, width: 200, top: 0, bottom: 100, height: 100, x: 0, y: 0, toJSON: () => ({}) });
+      fireEvent.pointerDown(sweepPlot, { pointerType: 'touch', clientX: 10 });
+      expect(sweep.querySelector('.strm-chart__readout')).toHaveTextContent('1 stream');
+      fireEvent.pointerDown(document.body, { pointerType: 'touch' });
+      expect(sweep.querySelector('.strm-chart__readout')).toBeNull();
+
+      const tl = screen.getByRole('region', { name: 'Stream timeline' });
+      const lanes = tl.querySelector('.strm-lanes') as HTMLElement;
+      vi.spyOn(lanes, 'getBoundingClientRect').mockReturnValue({ left: 0, right: 640, width: 640, top: 0, bottom: 100, height: 100, x: 0, y: 0, toJSON: () => ({}) });
+      fireEvent.pointerDown(lanes, { pointerType: 'touch', clientX: 80, clientY: 10 });
+      expect(tl.querySelector('.strm-tip--lanes')).not.toBeNull();
+      fireEvent.pointerDown(document.body, { pointerType: 'touch' });
+      expect(tl.querySelector('.strm-tip--lanes')).toBeNull();
     });
   });
 });

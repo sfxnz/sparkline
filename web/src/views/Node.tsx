@@ -1,7 +1,7 @@
 import { ChevronDown, CircleSlash, Clock, RotateCw, ServerOff, Unplug } from 'lucide-react';
 import { m } from 'motion/react';
-import { Suspense, useId, useState } from 'react';
-import { Link, useLocation, useParams } from 'wouter';
+import { Suspense, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Link, useLocation, useParams, useSearch } from 'wouter';
 import { isNodeTab, NODE_TABS, paths, type NodeTab } from '../app/routes';
 import { EmptyState } from '../design/components/EmptyState';
 import { ErrorBoundary } from '../design/components/ErrorBoundary';
@@ -20,10 +20,12 @@ import { nicHeading, nicModel } from '../lib/interconnect';
 import { memoryLayout } from '../lib/memoryLayout';
 import { needsSetup, reachOf } from '../lib/onboarding';
 import { gpuHeadline } from '../lib/platform';
+import { parseTimeRange, updateSearchParams } from '../lib/prefs';
 import type { NodeInfo, NodeState } from '../lib/types';
 import { serverNow, useCluster } from '../store/cluster';
 import { useConnection } from '../store/connection';
 import { useNodeDisplayStatus } from '../store/attention';
+import { usePrefs } from '../store/prefs';
 import { TAB_COMPONENTS } from './node/tabs';
 import { NodeSetup } from './shared/NodeSetup';
 import { PlatformSheet } from './node/parts/PlatformSheet';
@@ -48,7 +50,30 @@ function safeDecode(s: string): string {
 
 export default function Node() {
   const params = useParams<{ id: string; tab?: string }>();
-  const [, navigate] = useLocation();
+  const [pathname, navigate] = useLocation();
+  const search = useSearch();
+  const timeRange = usePrefs((s) => s.timeRange);
+  const setPrefs = usePrefs((s) => s.set);
+  const urlRange = useMemo(() => parseTimeRange(new URLSearchParams(search).get('range')), [search]);
+  const prevUrlRange = useRef(urlRange);
+  const prevTimeRange = useRef(timeRange);
+
+  useEffect(() => {
+    const urlChanged = prevUrlRange.current !== urlRange;
+    const prefChanged = prevTimeRange.current !== timeRange;
+    prevUrlRange.current = urlRange;
+    prevTimeRange.current = timeRange;
+
+    if (urlRange && urlRange !== timeRange && (urlChanged || !prefChanged)) {
+      setPrefs({ timeRange: urlRange });
+      return;
+    }
+    if (prefChanged && urlRange !== timeRange) {
+      const nextSearch = updateSearchParams({ range: timeRange }, search);
+      navigate(`${pathname}${nextSearch}`, { replace: true });
+    }
+  }, [urlRange, timeRange, setPrefs, search, pathname, navigate]);
+
   const id = safeDecode(params.id);
   const tab: NodeTab = isNodeTab(params.tab) ? params.tab : 'summary';
   const tabLabel = NODE_TABS.find((t) => t.id === tab)?.label ?? 'Summary';
@@ -58,6 +83,7 @@ export default function Node() {
   const gaps = tabMetrics(tab, info).map((m) => notReported(info, m));
   const gap = gaps.length && gaps.every(Boolean) ? gaps[0] : null;
   const setup = useCluster((s) => { const n = s.nodes[id]; return needsSetup(n) ? n : undefined; });
+  const searchSuffix = search ? (search.startsWith('?') ? search : `?${search}`) : '';
 
   if (known && !exists) return <NodeNotFound id={id} />;
   // Never connected: the fix, in place of eight tabs of dashes. The tabs appear with the first reading.
@@ -79,7 +105,7 @@ export default function Node() {
     <div className="view node">
       <NodeHeader id={id} />
       <NodeNotice id={id} />
-      <Tabs label={`${id} sections`} items={NODE_TABS} value={tab} onChange={(t) => { navigate(paths.node(id, t)); }}>
+      <Tabs label={`${id} sections`} items={NODE_TABS} value={tab} onChange={(t) => { navigate(`${paths.node(id, t)}${searchSuffix}`); }}>
         {exists ? (
           <Suspense fallback={<TabSkeleton label={tabLabel} tab={tab} info={info} />}>
             <ErrorBoundary what={`The ${tabLabel} tab`} resetKey={`${id}/${tab}`}>
@@ -165,9 +191,9 @@ function NodeHeader({ id }: { id: string }) {
     // their shape during the flight instead of stretching with the frame).
     <m.header layoutId={`node-card-${id}`} transition={springs.layout} className="nhead material-regular">
       <div className="nhead__row">
-        <m.h2 layoutId={`node-title-${id}`} transition={springs.layout} className="nhead__name t-title1">
+        <m.h1 layoutId={`node-title-${id}`} transition={springs.layout} className="nhead__name t-title1">
           {id}
-        </m.h2>
+        </m.h1>
         <m.span layout="position" transition={springs.layout} className="nhead__pill">
           {node ? <StatusPill status={status} /> : <Skeleton width={84} height={24} radius={12} />}
         </m.span>
@@ -207,32 +233,35 @@ function NodeHeader({ id }: { id: string }) {
 function NodeNotFound({ id }: { id: string }) {
   const order = useCluster((s) => s.order);
   return (
-    <Panel label="Node not found">
-      <EmptyState
-        icon={ServerOff}
-        title={`There is no node called “${id}”`}
-        action={
-          <Link href={paths.overview} className="btn btn--secondary btn--md">
-            Go to Overview
-          </Link>
-        }
-      >
-        {order.length ? (
-          <>
-            This console knows{' '}
-            {order.map((n, i) => (
-              <span key={n}>
-                {i > 0 ? (i === order.length - 1 ? ' and ' : ', ') : null}
-                <Link href={paths.node(n)}>{n}</Link>
-              </span>
-            ))}
-            . Nodes are listed in the console configuration (<code>[[nodes]]</code> in console.toml).
-          </>
-        ) : (
-          <>No nodes are configured. Add them under <code>[[nodes]]</code> in console.toml.</>
-        )}
-      </EmptyState>
-    </Panel>
+    <div className="view node">
+      <h1 className="visually-hidden">{`Node ${id} not found`}</h1>
+      <Panel label="Node not found">
+        <EmptyState
+          icon={ServerOff}
+          title={`There is no node called “${id}”`}
+          action={
+            <Link href={paths.overview} className="btn btn--secondary btn--md">
+              Go to Overview
+            </Link>
+          }
+        >
+          {order.length ? (
+            <>
+              This console knows{' '}
+              {order.map((n, i) => (
+                <span key={n}>
+                  {i > 0 ? (i === order.length - 1 ? ' and ' : ', ') : null}
+                  <Link href={paths.node(n)}>{n}</Link>
+                </span>
+              ))}
+              . Nodes are listed in the console configuration (<code>[[nodes]]</code> in console.toml).
+            </>
+          ) : (
+            <>No nodes are configured. Add them under <code>[[nodes]]</code> in console.toml.</>
+          )}
+        </EmptyState>
+      </Panel>
+    </div>
   );
 }
 

@@ -10,6 +10,53 @@ const RANK: Record<RunStatus, number> = { queued: 0, running: 1, succeeded: 2, f
 
 const hasNodeStates = (r: BenchRun): boolean => !!r.node_states && Object.keys(r.node_states).length > 0;
 
+/** Per-run -> per-node -> per-scenario -> 1-based trial number -> raw `te:<id>` payload snapshot. */
+export type TrialSnapshotsMap = Record<string, Record<string, Record<string, Record<number, unknown>>>>;
+
+function isRecordObj(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+/** Capture observed `te:<id>` snapshots per trial before later trials overwrite `detail["te:<id>"]`. */
+function captureRunTrials(
+  prev: TrialSnapshotsMap,
+  run: BenchRun,
+): TrialSnapshotsMap {
+  if (!run.node_states) return prev;
+  let nextAll = prev;
+  for (const [nodeId, st] of Object.entries(run.node_states)) {
+    const detail = st.detail;
+    if (!detail) continue;
+    const liveTrial = isRecordObj(st.live) && typeof st.live.trial === 'number' && Number.isFinite(st.live.trial) && st.live.trial >= 1
+      ? Math.floor(st.live.trial)
+      : 1;
+    for (const [key, val] of Object.entries(detail)) {
+      if (!key.startsWith('te:') || !isRecordObj(val)) continue;
+      const scenId = typeof val.id === 'string' && val.id ? val.id : key.slice(3);
+      if (!scenId) continue;
+      const histLen = Array.isArray(val.history) ? val.history.length : 0;
+      const trial = histLen >= 1 ? histLen : liveTrial;
+      const existing = nextAll[run.id]?.[nodeId]?.[scenId]?.[trial];
+      if (existing === val) continue;
+      if (nextAll === prev) nextAll = { ...prev };
+      const byNode = nextAll[run.id] ? { ...nextAll[run.id] } : {};
+      const byScen = byNode[nodeId] ? { ...byNode[nodeId] } : {};
+      const byTrial = byScen[scenId] ? { ...byScen[scenId] } : {};
+      byTrial[trial] = val;
+      byScen[scenId] = byTrial;
+      byNode[nodeId] = byScen;
+      nextAll[run.id] = byNode;
+    }
+  }
+  return nextAll;
+}
+
+function pruneTrialSnapshots(snapshots: TrialSnapshotsMap, runs: Record<string, BenchRun>): TrialSnapshotsMap {
+  const keys = Object.keys(snapshots);
+  if (!keys.some((k) => !(k in runs))) return snapshots;
+  return Object.fromEntries(Object.entries(snapshots).filter(([k]) => k in runs));
+}
+
 /**
  * Merge an incoming copy of a run over the one held. A copy that is behind (a REST list fetched before the stream
  * reported the run finished or advanced progress) never moves a run backwards, and a list copy (no node_states)
@@ -50,6 +97,7 @@ export function boundRuns(runs: Record<string, BenchRun>, max = MAX_RUNS): Recor
 
 interface BenchStore {
   runs: Record<string, BenchRun>;
+  trialSnapshots: TrialSnapshotsMap;
   upsert: (run: BenchRun) => void;
   upsertMany: (runs: readonly BenchRun[]) => void;
   remove: (id: string) => void;
@@ -57,25 +105,43 @@ interface BenchStore {
 
 export const useBench = create<BenchStore>()((set) => ({
   runs: {},
+  trialSnapshots: {},
   upsert: (run) => {
     set((s) => {
       const existed = run.id in s.runs;
-      const next = { ...s.runs, [run.id]: mergeRun(s.runs[run.id], run) };
+      const merged = mergeRun(s.runs[run.id], run);
+      const next = { ...s.runs, [run.id]: merged };
       // Skip Object.values() allocation on updates to existing runs or while under cap.
-      return { runs: existed || Object.keys(next).length <= MAX_RUNS ? next : boundRuns(next) };
+      const bounded = existed || Object.keys(next).length <= MAX_RUNS ? next : boundRuns(next);
+      const captured = captureRunTrials(s.trialSnapshots, merged);
+      const trialSnapshots = pruneTrialSnapshots(captured, bounded);
+      return trialSnapshots === s.trialSnapshots
+        ? { runs: bounded }
+        : { runs: bounded, trialSnapshots };
     });
   },
   upsertMany: (list) => {
     set((s) => {
       const runs = { ...s.runs };
-      for (const r of list) runs[r.id] = mergeRun(runs[r.id], r);
-      return { runs: Object.keys(runs).length <= MAX_RUNS ? runs : boundRuns(runs) };
+      let captured = s.trialSnapshots;
+      for (const r of list) {
+        const merged = mergeRun(runs[r.id], r);
+        runs[r.id] = merged;
+        captured = captureRunTrials(captured, merged);
+      }
+      const bounded = Object.keys(runs).length <= MAX_RUNS ? runs : boundRuns(runs);
+      const trialSnapshots = pruneTrialSnapshots(captured, bounded);
+      return trialSnapshots === s.trialSnapshots
+        ? { runs: bounded }
+        : { runs: bounded, trialSnapshots };
     });
   },
   remove: (id) => {
     set((s) => {
-      if (!(id in s.runs)) return s;
-      return { runs: Object.fromEntries(Object.entries(s.runs).filter(([k]) => k !== id)) };
+      if (!(id in s.runs) && !(id in s.trialSnapshots)) return s;
+      const runs = Object.fromEntries(Object.entries(s.runs).filter(([k]) => k !== id));
+      const trialSnapshots = pruneTrialSnapshots(s.trialSnapshots, runs);
+      return { runs, trialSnapshots };
     });
   },
 }));
