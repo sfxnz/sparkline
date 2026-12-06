@@ -42,9 +42,9 @@ GPU_UUIDS_ALLOWED = {
     "gpu-00000000-0000-0000-0000-0000": "placeholder, only the last eight digits vary",
 }
 PUBLIC_HF_ORGS = {"deepseek-ai", "meta-llama", "mistralai", "nvidia", "Qwen", "turboderp"}
-# Compressed bytes read as IPv6 often (17 hits in the 2.8 MB of screenshots); every other detector found none
-# there or in 50 MB of random bytes.
-BINARY_SKIPPED_CATEGORIES = {"IPv6 address"}
+# Compressed bytes read as IPv6 or 8-char hex IPv4 inside PNG snapshots; every other detector found none in
+# screenshots or 50 MB of random bytes.
+BINARY_SKIPPED_CATEGORIES = {"IPv6 address", "IPv4 address (hex)"}
 
 _LINK_LOCAL = IPv6Network("fe80::/10")
 _IPV4_COMPATIBLE = IPv6Network("::/96")
