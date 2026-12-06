@@ -11,29 +11,34 @@
    legend costs one line, not two, and side-by-side charts keep their plots aligned. Only in a cell too narrow for
    both (under 12rem of legend) do the actions drop below, instead of printing over the legend values. */
 .tschart__legend { flex: 1 1 12rem; min-width: 0; display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); list-style: none; margin: 0; padding: 0; }
-.tschart__legend-item { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-footnote); line-height: var(--lh-footnote); white-space: nowrap; }
-.tschart__legend-label { color: var(--text-2); }
-.tschart__legend-value { color: var(--text-1); font-weight: 600; min-width: 4.5ch; }
+.tschart__legend-item { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-footnote); line-height: var(--lh-footnote); min-width: 0; max-width: 100%; }
+.tschart__legend-label { color: var(--text-2); white-space: normal; overflow-wrap: anywhere; min-width: 0; }
+.tschart__legend-value { color: var(--text-1); font-weight: 600; min-width: 4.5ch; flex: none; white-space: nowrap; }
 .tschart__legend-time { font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--text-3); }
 .tschart__legend-time:empty, .tschart__legend-time:has(> span:empty) { display: none; }
-.tschart__swatch { width: 10px; height: 3px; border-radius: var(--radius-full); background: var(--chart-1); }
+.tschart__swatch { flex: none; width: 10px; height: 3px; border-radius: var(--radius-full); background: var(--chart-1); }
 .tschart__swatch--1 { background: var(--chart-2); }
 .tschart__swatch--2 { background: var(--chart-3); }
 .tschart__swatch--3 { background: var(--chart-4); }
+.tschart__swatch--dash-1 { width: 14px; mask-image: repeating-linear-gradient(90deg, #000 0 6px, transparent 6px 10px); }
+.tschart__swatch--dash-2 { width: 14px; mask-image: repeating-linear-gradient(90deg, #000 0 2px, transparent 2px 5px); }
+.tschart__swatch--dash-3 { width: 14px; mask-image: repeating-linear-gradient(90deg, #000 0 6px, transparent 6px 9px, #000 9px 11px, transparent 11px 14px); }
+.tschart__swatch--dash-4 { width: 14px; mask-image: repeating-linear-gradient(90deg, #000 0 7px, transparent 7px 10px, #000 10px 12px, transparent 12px 15px); }
 .tschart__swatch--area { height: 10px; border-radius: 3px; background: var(--seg); }
 .tschart__swatch--hatched { background: repeating-linear-gradient(135deg, var(--seg) 0 2px, color-mix(in srgb, var(--seg) 46.7%, var(--surface-2)) 2px 4px); }
 /* Threshold key: a dashed stroke in the line's status colour (with its label, so never colour alone). */
 .tschart__swatch--dashed { height: 0; background: none; border-top: 2px dashed var(--tone); width: 14px; }
 .tschart__threshold .tschart__legend-label { color: var(--tone-text); }
-.tschart__actions { flex: none; display: flex; align-items: center; gap: var(--space-2); margin-left: auto; }
-.tschart__stale { font-size: var(--fs-footnote); color: var(--stale-text); }
+.tschart__actions { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-inline-start: auto; }
+.tschart__stale { font-size: var(--fs-footnote); color: var(--chart-stale-text, var(--stale-text)); }
 .refresh-failed { display: inline-flex; align-items: center; gap: 4px; border: 0; background: none; padding: 0; cursor: default; font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--text-2); white-space: nowrap; }
 .refresh-failed svg { width: 12px; height: 12px; color: var(--warn); }
-.heatmap__foot-end { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: var(--space-1) var(--space-3); min-width: 0; }
+.heatmap__foot-end { display: flex; flex-wrap: wrap; justify-content: end; align-items: center; gap: var(--space-1) var(--space-3); min-width: 0; }
 .tschart__plot-wrap { position: relative; }
-.tschart__plot { position: absolute; inset: 0; transition: opacity var(--dur-base) var(--ease-out), filter var(--dur-base) var(--ease-out); }
+.tschart__plot { position: absolute; inset: 0; transition: opacity var(--dur-base) var(--ease-out); }
 .tschart__plot--empty { position: relative; display: flex; }
-.tschart--stale .tschart__plot { opacity: 0.4; filter: saturate(0.2); }
+.tschart--stale .tschart__legend-label,
+.tschart--stale .tschart__legend-value { color: var(--chart-stale-text, var(--stale-text)); }
 .tschart__plot--hidden { visibility: hidden; }
 .tschart__overlay {
   position: absolute;
@@ -62,27 +67,56 @@
   .tschart__overlay .state__details > div + div { display: none; } /* the cause only; the fix needs more room */
 }
 
-/* uPlot overrides */
-.tschart .u-select { background: var(--accent-soft); border-left: 1px solid var(--accent); border-right: 1px solid var(--accent); }
-.tschart .u-hz .u-cursor-x { border-right: 1px solid var(--separator-strong); }
+/* uPlot overrides (plot containers stay dir="ltr" so canvas coordinates remain left-to-right) */
+.tschart .u-select { background: var(--accent-soft); border-inline: 1px solid var(--accent); }
+.tschart .u-hz .u-cursor-x { border-inline-end: 1px solid var(--separator-strong); }
 .tschart .u-cursor-y { display: none; }
-.tschart .u-over { cursor: crosshair; }
+.tschart .u-over { cursor: crosshair; touch-action: pan-y; }
+.bench-chart .bench-chart__title { margin-right: 0; margin-inline-end: var(--space-2); }
 
-.chart-table { border-radius: var(--radius-sm); border: var(--hairline) solid var(--separator); }
-.chart-table .table__caption { padding: var(--space-2) var(--space-3); }
+/* Chart data table */
+.chart-table { border-radius: var(--radius-sm); border: var(--hairline) solid var(--separator); overflow: hidden; }
+.chart-table__bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface-2);
+  border-bottom: var(--hairline) solid var(--separator);
+}
+.chart-table__meta { font-size: var(--fs-footnote); color: var(--text-2); }
+.chart-table__controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-inline-start: auto; }
+.chart-table__pager { display: inline-flex; align-items: center; gap: var(--space-2); }
+.chart-table__page { font-size: var(--fs-footnote); color: var(--text-2); }
+.chart-table__err { font-size: var(--fs-footnote); color: var(--crit-text); }
+.chart-table .table__caption { padding: var(--space-2) var(--space-3); text-align: start; }
+.chart-table .table th { text-align: start; }
+.chart-table .table .is-end { text-align: end; }
+.chart-table .table th:first-child, .chart-table .table td:first-child { padding-left: var(--space-3); padding-inline-start: var(--space-5); }
+.chart-table .table th:last-child, .chart-table .table td:last-child { padding-right: var(--space-3); padding-inline-end: var(--space-5); }
 .chart-table tbody th {
   position: static;
   background: none;
-  font-weight: 450;
+  font-weight: 400;
   font-size: var(--fs-callout);
   color: var(--text-2);
 }
 
 /* Heatmap */
-.heatmap { display: flex; flex-direction: column; gap: var(--space-2); }
-.heatmap__canvas-wrap { position: relative; width: 100%; border-radius: var(--radius-xs); }
-.heatmap__canvas { width: 100%; }
-.heatmap__time { display: flex; justify-content: space-between; padding-left: 92px; font-size: var(--fs-caption); line-height: var(--lh-caption); color: var(--text-3); margin-top: calc(-1 * var(--space-1)); }
-.heatmap__foot { display: flex; justify-content: space-between; align-items: center; gap: var(--space-3); font-size: var(--fs-footnote); color: var(--text-2); min-height: var(--lh-footnote); }
+.heatmap { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+.heatmap__canvas-wrap { position: relative; width: 100%; border-radius: var(--radius-xs); cursor: crosshair; touch-action: pan-y; }
+.heatmap__canvas { width: 100%; display: block; }
+.heatmap__time { display: flex; justify-content: space-between; padding-inline-start: 92px; font-size: var(--fs-caption); line-height: var(--lh-caption); color: var(--text-3); margin-top: calc(-1 * var(--space-1)); }
+.heatmap__foot { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--space-2) var(--space-3); font-size: var(--fs-footnote); color: var(--text-2); min-height: var(--lh-footnote); }
+.heatmap__readout { color: var(--text-1); min-width: 0; overflow-wrap: anywhere; }
 .heatmap__scale { display: inline-flex; align-items: center; gap: 6px; }
 .heatmap__ramp { width: 72px; height: 6px; border-radius: var(--radius-full); background: linear-gradient(90deg, var(--heat-0), var(--heat-1) 20%, var(--heat-2) 45%, var(--heat-3) 70%, var(--heat-4)); }
+
+@media (forced-colors: active) {
+  .tschart__swatch { forced-color-adjust: none; border: 1px solid CanvasText; }
+  .tschart .u-select { background: color-mix(in srgb, Highlight 25%, transparent); border-color: Highlight; }
+  .heatmap__ramp { forced-color-adjust: none; border: 1px solid CanvasText; }
+  .chart-table { border-color: CanvasText; }
+}

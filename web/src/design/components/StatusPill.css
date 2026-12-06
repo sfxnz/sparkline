@@ -3,20 +3,30 @@
   align-items: center;
   gap: 6px;
   white-space: nowrap;
-  font-weight: 560;
+  font-weight: 600;
   color: var(--tone-text);
 }
 .status--md { font-size: var(--fs-footnote); line-height: var(--lh-footnote); }
 .status--sm { font-size: var(--fs-caption); line-height: var(--lh-caption); gap: 5px; }
 .status--pill {
   min-height: 1.5rem;
-  padding: 0 10px 0 8px;
+  padding-block: 0;
+  padding-inline: 8px 10px;
   border-radius: var(--radius-full);
   background: var(--tone-bg);
 }
-.status--pill.status--sm { min-height: 1.25rem; padding: 0 8px 0 6px; }
+.status--pill.status--sm { min-height: 1.25rem; padding-block: 0; padding-inline: 6px 8px; }
 .status__icon { width: 0.875rem; height: 0.875rem; flex: none; color: var(--tone); } /* rem: scales with the label */
 .status--sm .status__icon { width: 0.75rem; height: 0.75rem; }
 .status__icon--spin { animation: status-spin 1s linear infinite; }
 @keyframes status-spin { to { transform: rotate(360deg); } }
 
+@media (forced-colors: active) {
+  [data-status].status--pill,
+  .status--pill {
+    border: 1px solid CanvasText;
+  }
+  .status__icon {
+    forced-color-adjust: auto;
+  }
+}

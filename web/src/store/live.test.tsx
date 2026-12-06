@@ -320,3 +320,76 @@ describe('LiveStore GPU silence while the GPU sends only held readings', () => {
     expect(store.gpuSilentFor('spark1', 0)).toBe(8);
   });
 });
+
+describe('LiveStore resilience and perf', () => {
+  afterEach(() => {
+    Object.defineProperty(document, 'hidden', { value: false, configurable: true });
+    vi.useRealTimers();
+  });
+
+  it('clears latest.procs on endRun() so stale processes never carry over across reconnect', () => {
+    const { store } = manual(8);
+    const procs = [{ pid: 7, name: 'vllm', cmdline: 'vllm serve', user: null, cpu_pct: 5, rss: 100, gpu_mem: 200, gpu_util: null, container: null, model: 'qwen' }];
+    store.pushSample({ ...mk(1), procs });
+    expect(store.latest('spark1')?.procs).toEqual(procs);
+    store.endRun('spark1');
+    expect(store.latest('spark1')?.procs).toBeNull();
+    store.pushSample(mk(2));
+    expect(store.latest('spark1')?.procs).toBeNull();
+  });
+
+  it('defers flush notifications while document.hidden is true and flushes once when visible', () => {
+    const store = new LiveStore(8);
+    const onNode = vi.fn();
+    store.subscribeSample('spark1', onNode);
+
+    Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+    store.pushSample(mk(1, 10));
+    store.pushSample(mk(2, 20));
+    expect(onNode).not.toHaveBeenCalled();
+    expect(store.window('spark1', ['gpu0.util']).ts).toEqual([1, 2]);
+
+    Object.defineProperty(document, 'hidden', { value: false, configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(onNode).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovers monotonically from NTP backward clock jumps while preserving strictly increasing x arrays', () => {
+    const { store } = manual(16);
+    store.pushSample(mk(95, 10));
+    store.pushSample(mk(96, 20));
+    store.pushSample(mk(100, 30));
+    store.pushSample(mk(101, 40));
+
+    // Three consecutive increasing samples behind lastTs() confirm an NTP step back to 98.
+    store.pushSample(mk(98, 50));
+    store.pushSample(mk(99, 60));
+    expect(store.lastTs('spark1')).toBe(101);
+    store.pushSample(mk(100, 70));
+    store.pushSample(mk(101, 80));
+
+    const w = store.window('spark1', ['gpu0.util']);
+    expect(w.ts).toEqual([95, 96, 98, 99, 100, 101]);
+    expect(w.values[0]).toEqual([10, 20, 50, 60, 70, 80]);
+  });
+
+  it('seeds 3600 ticks column-wise and merges seamlessly with existing live ticks', () => {
+    const { store } = manual(3600);
+    const ts = Array.from({ length: 3600 }, (_, i) => 1000 + i);
+    store.pushSample(mk(4599, 999));
+    store.seed({
+      node_id: 'spark1',
+      resolution_s: 1,
+      ts,
+      series: { 'gpu0.util': ts.map((t) => t - 1000) },
+      min: {},
+      max: {},
+    });
+    const w = store.window('spark1', ['gpu0.util']);
+    expect(w.ts).toHaveLength(3600);
+    expect(w.ts[0]).toBe(1000);
+    expect(w.ts[3599]).toBe(4599);
+    expect(w.values[0]?.[0]).toBe(0);
+    expect(w.values[0]?.[3599]).toBe(999);
+  });
+});

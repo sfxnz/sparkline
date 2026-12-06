@@ -131,10 +131,10 @@ export function NodeCard({ id, arriving = false }: { id: string; arriving?: bool
             {layout.sharesRam ? null : <GpuMemory gpus={layout.dedicated} />}
             <ModelServers />
           </m.div>
-          {/* The stale/offline notice takes the place of the link and trend row (which are frozen anyway), inside a
-              slot of fixed height, so a node changing state never resizes its card or the row of cards. */}
+          {/* The stale/offline notice occupies the same grid cell as the link and trend row so live-sized cards keep
+              their height, while tall notices on narrow cards grow in flow instead of clipping. */}
           <m.div className={`ov-card__foot${dim ? ' has-notice' : ''}`} initial={false} animate={pose} transition={arrival.transition}>
-            <div className="ov-card__foot-main">
+            <div className="ov-card__foot-main" aria-hidden={dim || undefined}>
               <Interconnect />
               <div className="ov-card__sparks">
                 <UtilSpark />
@@ -153,7 +153,7 @@ export function NodeCard({ id, arriving = false }: { id: string; arriving?: bool
 export function NodeCardSkeleton() {
   return (
     <div className="ov-card">
-      <Panel className="ov-card__panel" label="Loading node" busy title={<Skeleton width={92} height={18} />} subtitle={<Skeleton width={180} height={12} style={{ marginTop: 3 }} />} actions={<Skeleton width={78} height={24} radius={12} />}>
+      <Panel className="ov-card__panel" label="Loading node" busy title={<Skeleton width={92} height={18} />} subtitle={<Skeleton width={180} height={12} style={{ marginBlockStart: 3 }} />} actions={<Skeleton width={78} height={24} radius={12} />}>
         <div className="ov-card__values">
           <div className="ov-card__top">
             <Skeleton width={RING} height={RING} radius={RING / 2} />
@@ -225,7 +225,7 @@ function Workload() {
   if (reaching) return <span className="ov-card__workload num">Reaching {reaching}</span>;
   if (w && typeof w === 'object') return <>GPU processes <Unsupported gap={w} /></>;
   // Processes refresh every few seconds: while live, wait for them; when not live, say we don't know.
-  if (w === undefined) return freshness === 'waiting' || freshness === 'live' ? <Skeleton width={180} height={12} style={{ marginTop: 3 }} /> : <span className="ov-card__workload ov-dim">Workload unknown</span>;
+  if (w === undefined) return freshness === 'waiting' || freshness === 'live' ? <Skeleton width={180} height={12} style={{ marginBlockStart: 3 }} /> : <span className="ov-card__workload ov-dim">Workload unknown</span>;
   return <span className="ov-card__workload" title={w ?? undefined}>{w ?? 'No GPU processes'}</span>;
 }
 

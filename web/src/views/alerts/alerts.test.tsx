@@ -1,9 +1,15 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { Router } from 'wouter';
+import { memoryLocation } from 'wouter/memory-location';
 import type { AlertRule, Event } from '../../lib/types';
+import { useCluster } from '../../store/cluster';
 import { useEvents } from '../../store/events';
+import { confirmDiscardIfDirty, hasUnsavedChanges, resolveDirtyPrompt, useUi } from '../../store/ui';
+import Alerts from '../Alerts';
 import { OpenAlerts } from './OpenAlerts';
 import { RulesEditor } from './RulesEditor';
+import { Timeline } from './Timeline';
 import { useAck } from './useAck';
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -89,8 +95,9 @@ describe('RulesEditor', () => {
     expect(sent[2]?.threshold).toBe(0xec);
   });
 
-  it('shows API validation errors inline on the offending rule', async () => {
+  it('shows API validation errors inline on the offending rule, scrolls to and focuses the rejected row input', async () => {
     const user = userEvent.setup();
+    const scrollSpy = vi.spyOn(Element.prototype, 'scrollIntoView').mockImplementation(() => undefined);
     vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) =>
       Promise.resolve(init?.method === 'PUT'
         ? json({ problem: { message: 'Invalid alert rules', cause: "Rule 'gpu_temp_high': for_s must be >= 0", fix: 'Fix the rule and save again' } }, 422)
@@ -102,9 +109,43 @@ describe('RulesEditor', () => {
     await user.type(forField, '20');
     await user.click(screen.getByRole('button', { name: 'Save changes' }));
     expect(await screen.findByRole('alert')).toHaveTextContent("Rule 'gpu_temp_high': for_s must be >= 0");
-    const row = forField.closest('tr');
+    const row = forField.closest('tr') as HTMLElement;
     expect(row).toHaveClass('is-rejected');
-    expect(within(row as HTMLElement).getByText(/The console rejected this rule/)).toBeInTheDocument();
+    expect(within(row).getByText(/The console rejected this rule/)).toBeInTheDocument();
+    const nameInput = within(row).getByRole('textbox', { name: 'Rule name (gpu_temp_high)' });
+    expect(scrollSpy).toHaveBeenCalled();
+    expect(nameInput).toHaveFocus();
+  });
+
+  it('registers a dirty navigation guard when RulesEditor has unsaved changes', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) =>
+      Promise.resolve(init?.method === 'PUT' ? json(JSON.parse(init.body as string)) : json(RULES)),
+    );
+    const { unmount } = render(<RulesEditor />);
+    const memThreshold = await screen.findByRole('textbox', { name: /Memory running low: threshold in GiB/ });
+    expect(hasUnsavedChanges()).toBe(false);
+
+    await user.clear(memThreshold);
+    await user.type(memThreshold, '10');
+    expect(hasUnsavedChanges()).toBe(true);
+
+    const onProceed = vi.fn();
+    act(() => { confirmDiscardIfDirty(onProceed); });
+    expect(useUi.getState().dirtyPrompt.open).toBe(true);
+    expect(useUi.getState().dirtyPrompt.label).toBe('Alert rules');
+    expect(onProceed).not.toHaveBeenCalled();
+    act(() => { resolveDirtyPrompt(false); });
+    expect(onProceed).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: 'Revert' }));
+    expect(hasUnsavedChanges()).toBe(false);
+
+    await user.clear(memThreshold);
+    await user.type(memThreshold, '11');
+    expect(hasUnsavedChanges()).toBe(true);
+    unmount();
+    expect(hasUnsavedChanges()).toBe(false);
   });
 
   it('highlights errors on server-loaded invalid rows and resets threshold when switching metric units', async () => {
@@ -181,5 +222,121 @@ describe('RulesEditor after the console reset the rules', () => {
     render(<RulesEditor />);
     expect(await screen.findByText('Couldn’t load the alert rules')).toBeInTheDocument();
     expect(screen.queryByRole('textbox', { name: /Memory running low: threshold in GiB/ })).not.toBeInTheDocument();
+  });
+});
+
+describe('Alerts landmark and Timeline URL deep-linking', () => {
+  const now = Date.now() / 1000;
+  const makeEvents = (count = 3): Event[] =>
+    Array.from({ length: count }, (_, i) => ({
+      id: 100 - i,
+      ts: now - i * 60,
+      node_id: i % 2 === 0 ? 'spark1' : 'spark2',
+      severity: i === 0 ? 'critical' : i === 1 ? 'warning' : 'info',
+      kind: i === 2 ? 'recovered' : 'alert',
+      rule_id: 'gpu_temp_high',
+      title: i === 1 ? 'Thermal slowdown on spark2' : `Event #${100 - i}`,
+      detail: `Detail ${100 - i}`,
+      metric: 'gpu0.temp_c',
+      value: 85,
+      resolved_ts: null,
+      acked: false,
+    }));
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    useEvents.setState({ events: [], load: { status: 'ready' } });
+    useCluster.setState({ order: [], nodes: {} });
+  });
+
+  it('exposes a semantic <h1> landmark on the Alerts view', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation((url) =>
+      Promise.resolve(url === '/api/v1/alerts/rules/status' ? json({ reset: false }) : json([])),
+    );
+    useEvents.setState({ events: [], load: { status: 'ready' } });
+    render(
+      <Router hook={memoryLocation({ path: '/alerts' }).hook}>
+        <Alerts />
+      </Router>,
+    );
+    expect(screen.getByRole('heading', { level: 1, name: 'Alerts' })).toBeInTheDocument();
+    expect(await screen.findByText('No notification channels')).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'Save changes' })).toBeDisabled();
+  });
+
+  it('syncs ?node=&severity=&kind=&q= with URL params without clobbering sibling params', async () => {
+    const user = userEvent.setup();
+    useCluster.setState({ order: ['spark1', 'spark2'] });
+    useEvents.setState({ events: makeEvents(3), load: { status: 'ready' } });
+    const loc = memoryLocation({ path: '/alerts', searchPath: 'node=spark2&severity=warning&foo=bar', record: true });
+
+    render(
+      <Router hook={loc.hook}>
+        <Timeline load={{ status: 'ready' }} onRetry={vi.fn()} />
+      </Router>,
+    );
+
+    expect(screen.getByText('Thermal slowdown on spark2')).toBeInTheDocument();
+    expect(screen.queryByText('Event #100')).not.toBeInTheDocument();
+
+    const searchInput = screen.getByRole('searchbox', { name: 'Search events' });
+    await user.type(searchInput, 'slowdown');
+    expect(loc.history.at(-1)).toBe('/alerts?node=spark2&severity=warning&foo=bar&q=slowdown');
+
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Kind' }), 'alert');
+    expect(loc.history.at(-1)).toBe('/alerts?node=spark2&severity=warning&foo=bar&q=slowdown&kind=alert');
+
+    await user.click(screen.getByRole('button', { name: 'Clear filters' }));
+    expect(loc.history.at(-1)).toBe('/alerts?foo=bar');
+    expect(screen.getByText('Event #100')).toBeInTheDocument();
+  });
+
+  it('auto-expands, highlights, and focuses a deep-linked ?event=<id>, and shows resolved notice when cleared', () => {
+    const list = makeEvents(32);
+    const target = list[30];
+    if (!target) throw new Error('expected event');
+    list[30] = { ...target, resolved_ts: target.ts + 45 };
+    useEvents.setState({ events: list, load: { status: 'ready' } });
+    const scrollSpy = vi.spyOn(Element.prototype, 'scrollIntoView').mockImplementation(() => undefined);
+    const loc = memoryLocation({ path: '/alerts', searchPath: `event=${target.id}`, record: true });
+
+    render(
+      <Router hook={loc.hook}>
+        <Timeline load={{ status: 'ready' }} onRetry={vi.fn()} />
+      </Router>,
+    );
+
+    const row = document.getElementById(`event-${target.id}`) as HTMLElement;
+    expect(row).toBeInTheDocument();
+    expect(row).toHaveAttribute('data-highlight', 'true');
+    expect(row).toHaveFocus();
+    expect(scrollSpy).toHaveBeenCalled();
+    expect(screen.getByText(`Alert #${target.id} has resolved`)).toBeInTheDocument();
+  });
+
+  it('shows a fallback notice when ?event=<id> is filtered out or missing from loaded history', async () => {
+    const user = userEvent.setup();
+    useCluster.setState({ order: ['spark1', 'spark2'] });
+    useEvents.setState({ events: makeEvents(3), load: { status: 'ready' } });
+
+    const filteredLoc = memoryLocation({ path: '/alerts', searchPath: 'node=spark2&event=100', record: true });
+    const { unmount } = render(
+      <Router hook={filteredLoc.hook}>
+        <Timeline load={{ status: 'ready' }} onRetry={vi.fn()} />
+      </Router>,
+    );
+    expect(screen.getByText('Event #100 is hidden by active filters')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Show event' }));
+    expect(document.getElementById('event-100')).toHaveFocus();
+    unmount();
+
+    const missingLoc = memoryLocation({ path: '/alerts', searchPath: 'event=9999', record: true });
+    render(
+      <Router hook={missingLoc.hook}>
+        <Timeline load={{ status: 'ready' }} onRetry={vi.fn()} />
+      </Router>,
+    );
+    expect(screen.getByText('Event #9999 is not in the timeline')).toBeInTheDocument();
   });
 });

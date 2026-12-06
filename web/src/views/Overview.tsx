@@ -1,10 +1,13 @@
 // Overview ('/'): is my cluster healthy and what is it doing?
 // Hero sentence -> living node cards -> cluster totals + interconnect -> recent events -> GPU activity over time.
 import { Activity, ServerOff } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation, useSearch } from 'wouter';
 import { EmptyState } from '../design/components/EmptyState';
 import { isNewNode, needsSetup } from '../lib/onboarding';
+import { parseTimeRange, updateSearchParams } from '../lib/prefs';
 import { useCluster } from '../store/cluster';
+import { usePrefs } from '../store/prefs';
 import { Guide } from './guide/Guide';
 import { ClusterChart, ClusterChartSkeleton } from './overview/ClusterChart';
 import { Hero, HeroSkeleton } from './overview/Hero';
@@ -21,6 +24,30 @@ import './overview/overview.css';
 const SKELETON_NODES = 2;
 
 export default function Overview() {
+  const search = useSearch();
+  const [pathname, navigate] = useLocation();
+  const timeRange = usePrefs((s) => s.timeRange);
+  const setPrefs = usePrefs((s) => s.set);
+  const urlRange = useMemo(() => parseTimeRange(new URLSearchParams(search).get('range')), [search]);
+  const prevUrlRange = useRef(urlRange);
+  const prevTimeRange = useRef(timeRange);
+
+  useEffect(() => {
+    const urlChanged = prevUrlRange.current !== urlRange;
+    const prefChanged = prevTimeRange.current !== timeRange;
+    prevUrlRange.current = urlRange;
+    prevTimeRange.current = timeRange;
+
+    if (urlRange && urlRange !== timeRange && (urlChanged || !prefChanged)) {
+      setPrefs({ timeRange: urlRange });
+      return;
+    }
+    if (prefChanged && urlRange !== timeRange) {
+      const nextSearch = updateSearchParams({ range: timeRange }, search);
+      navigate(`${pathname}${nextSearch}`, { replace: true });
+    }
+  }, [urlRange, timeRange, setPrefs, search, pathname, navigate]);
+
   const ready = useCluster((s) => s.cluster !== null);
   const order = useCluster((s) => s.order);
   // Narrow subscriptions: re-render Overview only when membership, NodeInfo, setup state, or fresh state changes.
@@ -91,6 +118,7 @@ function NothingYet({ nodes }: { nodes: readonly string[] }) {
 function OverviewSkeleton() {
   return (
     <div className="view ov" aria-busy="true">
+      <h1 className="visually-hidden">Overview</h1>
       <HeroSkeleton />
       <div className="ov-cards">
         {Array.from({ length: SKELETON_NODES }, (_, i) => (
@@ -110,6 +138,7 @@ function OverviewSkeleton() {
 function NoNodes() {
   return (
     <div className="view ov">
+      <h1 className="visually-hidden">Overview</h1>
       <div className="ov-empty material-regular">
         <EmptyState icon={ServerOff} title="No nodes configured">
           <p>

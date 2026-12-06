@@ -51,6 +51,7 @@ export function Compare() {
   if (ids.length < 2) {
     return (
       <div className="view">
+        <h1 className="visually-hidden">Compare benchmark runs</h1>
         <BackLink />
         <Panel label="Compare runs">
           <EmptyState icon={GitCompareArrows} title="Pick two to four runs to compare" action={<Link href="/benchmarks" className="btn btn--secondary btn--md">Open history</Link>}>
@@ -73,7 +74,7 @@ export function Compare() {
   return (
     <div className="view bench-compare">
       <BackLink />
-      <h2 className="t-title1">Compare {ids.length} runs</h2>
+      <h1 className="t-title1">Compare {ids.length} runs</h1>
       {value.state === 'loading' ? (
         <Panel title="Results" busy><RowsSkeleton rows={5} /></Panel>
       ) : value.state === 'error' && missingIds.length ? (

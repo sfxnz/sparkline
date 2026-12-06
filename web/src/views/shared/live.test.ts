@@ -1,11 +1,15 @@
-import { act, renderHook, waitFor } from '@testing-library/react';
+import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { createElement } from 'react';
 import { api } from '../../lib/api';
+import { useCluster } from '../../store/cluster';
+import { useConnection } from '../../store/connection';
 import { historyCache, historyRefreshMs } from '../../store/history';
 import { LiveStore } from '../../store/live';
 import { usePrefs } from '../../store/prefs';
 import { useRangeData } from '../node/parts/hooks';
 import { useEnergyToday } from '../overview/hooks';
-import { lastKnown, lastKnownValue, notLive, spanPhrase, useRangeHistory, useSpanHistory } from './live';
+import { UpdatedAgo } from './UpdatedAgo';
+import { joinSpanRefresh, lastKnown, lastKnownValue, notLive, spanPhrase, useRangeHistory, useSpanHistory } from './live';
 
 describe('notLive', () => {
   it('is true for stale/offline/error nodes and whenever the console is lost', () => {
@@ -131,5 +135,70 @@ describe('range figures whose refresh fails', () => {
     expect(range.result.current).toEqual({ range: '24h', data: null, error: false });
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     expect(range.result.current).toEqual({ range: '24h', data: null, error: true });
+  });
+});
+
+describe('joinSpanRefresh recovery, offline energy 503 skip, and reactive UpdatedAgo', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    useCluster.setState({ clockOffset: 0, order: [], nodes: {}, cluster: null });
+    useConnection.setState({ status: 'connecting', everLive: false, retryAt: null, attempts: 0, lastError: null });
+  });
+
+  it('refreshes joinSpanRefresh subscribers on visibilitychange resume and connection recovery', () => {
+    vi.useFakeTimers();
+    useConnection.setState({ status: 'live', everLive: true });
+    Object.defineProperty(document, 'hidden', { value: false, configurable: true });
+    const refresh = vi.fn();
+    const stop = joinSpanRefresh('today', refresh);
+
+    Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    Object.defineProperty(document, 'hidden', { value: false, configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(refresh).toHaveBeenCalledTimes(1);
+
+    useConnection.setState({ status: 'offline', everLive: true, attempts: 1, lastError: 'socket', retryAt: null });
+    useConnection.setState({ status: 'live', everLive: true, attempts: 0, lastError: null, retryAt: null });
+    expect(refresh).toHaveBeenCalledTimes(2);
+    stop();
+  });
+
+  it('skips offline and error nodes in useEnergyToday without issuing history requests while listing them in empty', async () => {
+    useCluster.setState({
+      order: ['spark1', 'spark3'],
+      nodes: {
+        spark1: { node_id: 'spark1', url: 'http://spark1:9750', status: 'online', since: 0, last_sample_ts: 100, error: null, info: null, next_retry_ts: null },
+        spark3: { node_id: 'spark3', url: 'http://spark3:9750', status: 'offline', since: 0, last_sample_ts: 100, error: null, info: null, next_retry_ts: null },
+      },
+    });
+    const history = vi.spyOn(api, 'history').mockResolvedValue({
+      node_id: 'spark1',
+      resolution_s: 60,
+      ts: [10, 20],
+      series: { 'gpu0.energy_j': [1000, 3_601_000] },
+      min: {},
+      max: {},
+    });
+
+    const { result } = renderHook(() => useEnergyToday(['spark1', 'spark3']));
+    await waitFor(() => { expect(result.current.loading).toBe(false); });
+    expect(history).toHaveBeenCalledTimes(1);
+    expect(history).toHaveBeenCalledWith('spark1', ['gpu0.energy_j'], expect.any(Number), expect.any(Number), 600);
+    expect(result.current.empty).toEqual(['spark3']);
+    expect(result.current.missing).toEqual([]);
+  });
+
+  it('UpdatedAgo subscribes reactively to cluster clockOffset', () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    useCluster.setState({ clockOffset: 0 });
+    render(createElement(UpdatedAgo, { ts: nowSec - 10 }));
+    expect(screen.getByText(/Updated 10\s*s ago/)).toBeInTheDocument();
+
+    act(() => {
+      useCluster.setState({ clockOffset: 50 });
+    });
+    expect(screen.getByText(/Updated 1\s*min ago/)).toBeInTheDocument();
   });
 });

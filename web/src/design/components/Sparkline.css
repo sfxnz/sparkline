@@ -9,8 +9,8 @@
 .sparkline:focus-visible { outline-offset: 3px; }
 .sparkline__readout {
   position: absolute;
-  top: -2px;
-  right: 0;
+  inset-block-start: -2px;
+  inset-inline-end: 0;
   padding: 1px 6px;
   border-radius: var(--radius-xs);
   background: var(--surface-3);
@@ -18,7 +18,7 @@
   box-shadow: var(--shadow-1);
   font-size: var(--fs-caption);
   line-height: var(--lh-caption);
-  font-weight: 560;
+  font-weight: 600;
   color: var(--text-1);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;

@@ -52,6 +52,10 @@ describe('NotifyChannels', () => {
     expect(snippet.closest('pre')).toHaveAttribute('tabindex', '0');
     expect(screen.getByRole('button', { name: 'Copy notify table' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Send test/ })).not.toBeInTheDocument();
+    expect(screen.queryByText(/README/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/Discord webhook/)).toBeInTheDocument();
+    expect(screen.getByText(/Slack incoming webhook/)).toBeInTheDocument();
+    expect(screen.getByText(/Generic HTTP\/HTTPS JSON/)).toBeInTheDocument();
   });
 
   it('lists each channel with its host, what it sends and how the last delivery went', async () => {

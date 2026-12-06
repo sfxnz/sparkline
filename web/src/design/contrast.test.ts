@@ -79,11 +79,12 @@ const dark = block(":root[data-theme='dark']");
 const themes = { dark, light: { ...dark, ...block(":root[data-theme='light']") } };
 
 const SURFACES = ['bg', 'surface-1', 'surface-2', 'surface-3'];
-const TEXT = ['text-1', 'text-2', 'text-3', 'accent-text', 'ok-text', 'warn-text', 'crit-text', 'stale-text', 'setup-text'];
-const NON_TEXT = ['accent', 'focus-ring', 'ok', 'warn', 'crit', 'stale', 'setup', 'chart-1', 'chart-2', 'chart-3', 'heat-1', 'heat-2', 'heat-3', 'heat-4'];
+const TEXT = ['text-1', 'text-2', 'text-3', 'accent-text', 'ok-text', 'warn-text', 'crit-text', 'stale-text', 'setup-text', 'chart-stale-text'];
+const NON_TEXT = ['accent', 'focus-ring', 'ok', 'warn', 'crit', 'stale', 'setup', 'chart-1', 'chart-2', 'chart-3', 'chart-4', 'chart-stale', 'tile-stale-border', 'heat-1', 'heat-2', 'heat-3', 'heat-4'];
 const HEAT = ['heat-0', 'heat-1', 'heat-2', 'heat-3', 'heat-4'];
 const STATUS = ['ok', 'warn', 'crit', 'stale', 'setup'];
 const GPU = Array.from({ length: 8 }, (_, i) => `gpu-${i}`);
+const CHARTS = ['chart-1', 'chart-2', 'chart-3', 'chart-4'];
 
 describe.each(Object.entries(themes))('%s theme contrast', (_name, t) => {
   const c = (name: string): RGBA => parse(t[name] ?? `missing --${name}`);
@@ -94,9 +95,29 @@ describe.each(Object.entries(themes))('%s theme contrast', (_name, t) => {
     expect(contrast(solid(fg, base), base)).toBeGreaterThanOrEqual(4.5);
   });
 
+  it.each(['text-1', 'text-2', 'text-3'])('text %s on composited bg + bg-glow-1 >= 4.5', (fg) => {
+    const glowBg = solid('bg-glow-1', c('bg'));
+    expect(contrast(solid(fg, glowBg), glowBg)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it.each(['text-1', 'text-2', 'text-3'])('text %s on composited surface-3 + fill-1 >= 4.5', (fg) => {
+    const filled = solid('fill-1', solid('surface-3', c('bg')));
+    expect(contrast(solid(fg, filled), filled)).toBeGreaterThanOrEqual(4.5);
+  });
+
   it.each(SURFACES.flatMap((s) => NON_TEXT.map((x) => [x, s])))('non-text %s on %s >= 3', (fg, bg) => {
     const base = solid(bg, c('bg'));
     expect(contrast(solid(fg, base), base)).toBeGreaterThanOrEqual(3);
+  });
+
+  it.each(SURFACES)('control-border on %s >= 3', (bg) => {
+    const base = solid(bg, c('bg'));
+    expect(contrast(solid('control-border', base), base)).toBeGreaterThanOrEqual(3);
+  });
+
+  it('control-border on composited surface-3 + fill-1 >= 3', () => {
+    const filled = solid('fill-1', solid('surface-3', c('bg')));
+    expect(contrast(solid('control-border', filled), filled)).toBeGreaterThanOrEqual(3);
   });
 
   it.each(SURFACES.flatMap((s) => GPU.map((x) => [x, s])))('GPU series %s on %s >= 3', (fg, bg) => {
@@ -112,38 +133,44 @@ describe.each(Object.entries(themes))('%s theme contrast', (_name, t) => {
     },
   );
 
+  it('heat-0 is defined and perceptually distinct from surface-2', () => {
+    expect(t['heat-0']).toBeDefined();
+    const base = solid('surface-2', c('bg'));
+    expect(contrast(c('heat-0'), base)).toBeGreaterThanOrEqual(1.2);
+    expect(separation(c('heat-0'), base, 'normal')).toBeGreaterThanOrEqual(5);
+  });
+
   it('the heat ramp is perceptually ordered: each stop further from the surface than the last', () => {
     const base = solid('surface-2', c('bg'));
     const steps = HEAT.map((h) => contrast(c(h), base));
     steps.slice(1).forEach((x, i) => { expect(x).toBeGreaterThan((steps[i] ?? 0) * 1.4); });
   });
 
-  // The All GPUs charts draw every GPU together, so any two of the first four may cross: all pairs must separate
-  // under every simulated deficiency. Past four GPUs only neighbours are held apart, as for any line chart.
+  // The All GPUs charts draw up to 8 GPUs together, so all 28 pairs must stay separable across normal vision
+  // and every simulated deficiency (protan, deutan, tritan), and stay distinct from --warn/--crit thresholds.
   const CVD = ['protan', 'deutan', 'tritan'];
   const pairs = (n: number) => Array.from({ length: n }, (_, i) => Array.from({ length: n - i - 1 }, (_, k) => [i, i + 1 + k] as const)).flat();
 
-  it.each(pairs(4).flatMap(([a, b]) => ['normal', ...CVD].map((v) => [`gpu-${a}`, `gpu-${b}`, v])))(
+  it.each(pairs(8).flatMap(([a, b]) => ['normal', ...CVD].map((v) => [`gpu-${a}`, `gpu-${b}`, v])))(
     '%s and %s stay apart in %s vision',
     (a, b, vision) => {
       expect(separation(c(a), c(b), vision)).toBeGreaterThanOrEqual(vision === 'normal' ? 15 : 8);
     },
   );
 
-  const neighbours = [3, 4, 5, 6].map((i) => [`gpu-${i}`, `gpu-${i + 1}`] as const);
-  it.each(neighbours.flatMap(([a, b]) => ['normal', 'protan', 'deutan'].map((v) => [a, b, v])))(
-    'neighbours %s and %s stay apart in %s vision',
+  it.each(pairs(4).flatMap(([a, b]) => ['normal', ...CVD].map((v) => [`chart-${a + 1}`, `chart-${b + 1}`, v])))(
+    '%s and %s stay apart in %s vision',
     (a, b, vision) => {
       expect(separation(c(a), c(b), vision)).toBeGreaterThanOrEqual(vision === 'normal' ? 15 : 8);
     },
   );
 
   // A temperature chart draws the slowdown and shutdown points as dashed lines in --warn and --crit, labelled in
-  // the legend: no GPU line may look like one. The dash and label are the secondary encoding that makes the
-  // simulated-deficiency floor 6 rather than 8.
-  it.each(GPU.flatMap((g) => ['warn', 'crit'].map((s) => [g, s])))('%s stays apart from the %s threshold line', (g, s) => {
+  // the legend: no GPU or chart series line may look like one. The dash and label are the secondary encoding that
+  // makes the simulated-deficiency floor 6 rather than 8.
+  it.each([...GPU, ...CHARTS].flatMap((g) => ['warn', 'crit'].map((s) => [g, s])))('%s stays apart from the %s threshold line', (g, s) => {
     expect(separation(c(g), c(s), 'normal')).toBeGreaterThanOrEqual(15);
-    if (GPU.indexOf(g) < 4) for (const v of CVD) expect(separation(c(g), c(s), v)).toBeGreaterThanOrEqual(6);
+    for (const v of CVD) expect(separation(c(g), c(s), v)).toBeGreaterThanOrEqual(6);
   });
 
   it('text on accent fill (primary button) >= 4.5, including hover', () => {

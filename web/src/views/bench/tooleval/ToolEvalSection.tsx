@@ -5,11 +5,59 @@ import { useMemo, useState } from 'react';
 import { Panel } from '../../../design/components/Panel';
 import { SegmentedControl } from '../../../design/components/SegmentedControl';
 import type { BenchRun, BenchSpec } from '../../../lib/types';
+import { useBench } from '../../../store/bench';
 import { isActive, modelledNodes } from '../model';
 import { LiveView, WaitingView } from './Live';
-import { evalNodes, subtitle, viewKind, type NodeEval } from './model';
+import { evalNodes, mergeTrialSnapshots, subtitle, viewKind, type NodeEval } from './model';
 import { ScenarioDialog, ScenariosPanel } from './Scenarios';
 import { CategoryPanel, DoneView, StoppedView } from './Summary';
+
+type NodeSnapshots = Record<string, Record<string, Record<number, unknown>>>;
+
+/** Idempotent WeakMap-backed per-trial snapshot accumulator (StrictMode-safe, zero setState). */
+function createTrialFolder() {
+  const cache = new WeakMap<BenchRun, NodeSnapshots>();
+  let currentRunId = '';
+  let latest: NodeSnapshots = {};
+  return (run: BenchRun): NodeSnapshots => {
+    const hit = cache.get(run);
+    if (hit) return hit;
+    if (run.id !== currentRunId) {
+      currentRunId = run.id;
+      latest = {};
+    }
+    if (!run.node_states) {
+      cache.set(run, latest);
+      return latest;
+    }
+    let next = latest;
+    for (const [nodeId, st] of Object.entries(run.node_states)) {
+      const detail = st.detail;
+      if (!detail) continue;
+      const liveTrial = st.live && typeof st.live === 'object' && 'trial' in st.live && typeof (st.live as { trial?: unknown }).trial === 'number'
+        ? Math.max(1, Math.floor((st.live as { trial: number }).trial))
+        : 1;
+      for (const [key, val] of Object.entries(detail)) {
+        if (!key.startsWith('te:') || typeof val !== 'object' || val === null || Array.isArray(val)) continue;
+        const rec = val as { id?: unknown; history?: unknown };
+        const scenId = typeof rec.id === 'string' && rec.id ? rec.id : key.slice(3);
+        if (!scenId) continue;
+        const histLen = Array.isArray(rec.history) ? rec.history.length : 0;
+        const trial = histLen >= 1 ? histLen : liveTrial;
+        if (next[nodeId]?.[scenId]?.[trial] === val) continue;
+        if (next === latest) next = { ...latest };
+        const byNode = next[nodeId] ? { ...next[nodeId] } : {};
+        const byScen = byNode[scenId] ? { ...byNode[scenId] } : {};
+        byScen[trial] = val;
+        byNode[scenId] = byScen;
+        next[nodeId] = byNode;
+      }
+    }
+    latest = next;
+    cache.set(run, latest);
+    return latest;
+  };
+}
 
 const TITLE = 'Tool-calling evaluation';
 
@@ -29,8 +77,25 @@ function headline(run: BenchRun, ev: NodeEval | undefined): string {
 }
 
 export function ToolEvalSection({ run, spec }: { run: BenchRun; spec: BenchSpec | undefined }) {
+  const storeSnapshots = useBench((s) => s.trialSnapshots[run.id]);
+  const [foldTrials] = useState(createTrialFolder);
+  const localSnapshots = useMemo(() => foldTrials(run), [foldTrials, run]);
   // Only nodes with something to show: one that failed before finishing a scenario must not hide the others.
-  const evals = useMemo(() => evalNodes(run).filter((e) => viewKind(run.status, e) !== null), [run]);
+  const evals = useMemo(() => {
+    const base = evalNodes(run).filter((e) => viewKind(run.status, e) !== null);
+    return base.map((e) => {
+      const fromStore = storeSnapshots?.[e.node];
+      const fromLocal = localSnapshots[e.node];
+      if (!fromStore && !fromLocal) return e;
+      const mergedObserved: Record<string, Record<number, unknown>> = { ...(fromLocal ?? {}) };
+      if (fromStore) {
+        for (const [scenId, trials] of Object.entries(fromStore)) {
+          mergedObserved[scenId] = { ...(mergedObserved[scenId] ?? {}), ...trials };
+        }
+      }
+      return { ...e, records: mergeTrialSnapshots(e.records, mergedObserved) };
+    });
+  }, [run, storeSnapshots, localSnapshots]);
   const [node, setNode] = useState<string | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
   const active = isActive(run.status);

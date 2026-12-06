@@ -36,7 +36,7 @@ function jumpTo(id: string) {
 /** The GPU tab's one-glance answer on a node with several GPUs: which GPUs the status pill is raised for and what
  *  their readings show, each row a jump to that GPU's section. Nothing while every GPU is fine or the node is not
  *  live. */
-export function GpuAttention({ nodeId, info }: { nodeId: string; info: NodeInfo | null | undefined }) {
+export function GpuAttention({ nodeId, info, onJump }: { nodeId: string; info: NodeInfo | null | undefined; onJump?: (index: number) => void }) {
   const online = useCluster((s) => s.nodes[nodeId]?.status === 'online');
   const conditions = useLatest(nodeId, useCallback((s: Sample | null) => gpuConditions(info, s, quietGpusOf(nodeId, info)), [nodeId, info]), sameGpuConditions);
   if (!online || !conditions.length) return null;
@@ -48,7 +48,14 @@ export function GpuAttention({ nodeId, info }: { nodeId: string; info: NodeInfo 
         const [first = 0] = row.indexes;
         return (
           <li key={row.indexes.join()}>
-            <button type="button" className={`nnote ngpu-attn__row ${m.tone}`} onClick={() => { jumpTo(gpuSectionId(nodeId, first)); }}>
+            <button
+              type="button"
+              className={`nnote ngpu-attn__row ${m.tone}`}
+              onClick={() => {
+                onJump?.(first);
+                jumpTo(gpuSectionId(nodeId, first));
+              }}
+            >
               <Icon className="nnote__icon" aria-hidden="true" />
               <span className="ngpu-attn__swatches" aria-hidden="true">
                 {row.indexes.map((i) => <span key={i} className="ngpu-section__swatch" style={{ background: gpuColor(i) }} />)}

@@ -9,9 +9,11 @@ import { Select } from '../../design/components/Select';
 import { Skeleton } from '../../design/components/Skeleton';
 import { Switch } from '../../design/components/Switch';
 import '../../design/components/Table.css';
+import { prefersReducedMotion } from '../../design/motion';
 import { api, problemOf } from '../../lib/api';
 import type { AlertRule, Problem, Severity } from '../../lib/types';
 import { useQuery } from '../../lib/useQuery';
+import { registerDirtyGuard } from '../../store/ui';
 import {
   draftChanged,
   fromDraft,
@@ -62,6 +64,9 @@ export function RulesEditor() {
   const [saveError, setSaveError] = useState<{ problem: Problem; ruleId: string | null } | null>(null);
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const mountedRef = useRef(true);
+  const tableRef = useRef<HTMLTableElement>(null);
+  const errorRef = useRef<HTMLDivElement>(null);
+  const dirtyRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -91,13 +96,31 @@ export function RulesEditor() {
   // After a reset, saving the rules unedited is how the user keeps them.
   const savable = dirty || reset;
 
-  // Leaving the page with unsaved edits asks first (browser close / reload).
+  // Leaving the view with unsaved edits prompts via the shared SPA navigation & beforeunload guard.
   useEffect(() => {
-    if (!dirty) return;
-    const onBeforeUnload = (e: BeforeUnloadEvent) => { e.preventDefault(); };
-    window.addEventListener('beforeunload', onBeforeUnload);
-    return () => { window.removeEventListener('beforeunload', onBeforeUnload); };
+    dirtyRef.current = dirty;
   }, [dirty]);
+
+  useEffect(() => registerDirtyGuard({
+    id: 'alerts-rules',
+    isDirty: () => dirtyRef.current,
+    label: 'Alert rules',
+  }), []);
+
+  useEffect(() => {
+    if (!saveError) return;
+    const behavior = prefersReducedMotion() ? 'auto' : 'smooth';
+    const rejectedRow = tableRef.current?.querySelector<HTMLTableRowElement>('tr.is-rejected');
+    if (rejectedRow) {
+      rejectedRow.scrollIntoView({ block: 'center', behavior });
+      const input =
+        rejectedRow.querySelector<HTMLElement>('.rules-name__input') ??
+        rejectedRow.querySelector<HTMLElement>('input, select, button');
+      input?.focus({ preventScroll: true });
+      return;
+    }
+    errorRef.current?.scrollIntoView({ block: 'nearest', behavior });
+  }, [saveError]);
 
   useEffect(() => {
     if (savedAt === null) return;
@@ -230,7 +253,7 @@ export function RulesEditor() {
             </div>
           ) : null}
           {saveError ? (
-            <div className="rules-error">
+            <div ref={errorRef} className="rules-error">
               <ProblemBanner
                 problem={saveError.problem}
                 action={<Button size="sm" variant="ghost" onClick={() => { setSaveError(null); }}>Dismiss</Button>}
@@ -238,7 +261,7 @@ export function RulesEditor() {
             </div>
           ) : null}
           <div className="table-wrap">
-            <table className="table rules-table">
+            <table ref={tableRef} className="table rules-table">
               <caption className="visually-hidden">Alert rules. Each row can be edited; save to apply.</caption>
               <thead>
                 <tr>
@@ -374,11 +397,11 @@ function RulesSkeleton() {
     <div className="rules-skeleton">
       {Array.from({ length: 6 }, (_, i) => (
         <div key={i} className="rules-skeleton__row">
-          <Skeleton width={38} height={22} radius={11} />
-          <Skeleton width={150 + ((i * 23) % 40)} height={14} />
-          <Skeleton width={320} height={28} radius={8} />
-          <Skeleton width={72} height={28} radius={8} />
-          <Skeleton width={92} height={28} radius={8} />
+          <Skeleton width="2.375rem" height="1.375rem" radius="0.6875rem" />
+          <Skeleton width={`${9.375 + ((i * 23) % 40) / 16}rem`} height="0.875rem" />
+          <Skeleton width="min(100%, 20rem)" height="1.75rem" radius="0.5rem" />
+          <Skeleton width="4.5rem" height="1.75rem" radius="0.5rem" />
+          <Skeleton width="5.75rem" height="1.75rem" radius="0.5rem" />
         </div>
       ))}
     </div>

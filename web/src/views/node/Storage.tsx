@@ -121,10 +121,26 @@ function CapacityPanel({ node, info }: { node: string; info: NodeInfo }) {
   const seededKeys = useDerived(node, () => (mounts ? '' : fsKeysInStore(node).join('|')));
   const { stale } = useNodeFreshness(node);
   const rules = useAlertRules();
-  const ruleList = Array.isArray(rules) ? rules : [];
-  const rows: [string, string, string][] = mounts
-    ? mounts.split('\u0001').map((r) => r.split('\u0000') as [string, string, string])
-    : seededKeys ? seededKeys.split('|').map((k): [string, string, string] => [k, mountForKey(info, k), '']).sort((a, b) => a[1].localeCompare(b[1])) : [];
+  const ruleList = useMemo(() => (Array.isArray(rules) ? rules : []), [rules]);
+  const rows: [string, string, string][] = useMemo(
+    () =>
+      mounts
+        ? mounts.split('\u0001').map((r) => r.split('\u0000') as [string, string, string])
+        : seededKeys
+          ? seededKeys.split('|').map((k): [string, string, string] => [k, mountForKey(info, k), '']).sort((a, b) => a[1].localeCompare(b[1]))
+          : [],
+    [mounts, seededKeys, info],
+  );
+  const legendMarks = useMemo(() => {
+    const seen = new Map<string, CapacityRule>();
+    for (const [key] of rows) {
+      for (const r of capacityRules(ruleList, node, key)) {
+        const id = `${r.severity}:${r.pct}`;
+        if (!seen.has(id)) seen.set(id, r);
+      }
+    }
+    return [...seen.values()].sort((a, b) => a.pct - b.pct);
+  }, [rows, ruleList, node]);
   return (
     <Panel
       title="Capacity"
@@ -137,9 +153,22 @@ function CapacityPanel({ node, info }: { node: string; info: NodeInfo }) {
       }
     >
       {rows.length ? (
-        <ul className={`nb-fs${stale ? ' is-stale' : ''}`}>
-          {rows.map(([key, mount, device]) => <FsRow key={key} node={node} fsKey={key} mount={mount} device={device} rules={capacityRules(ruleList, node, key)} />)}
-        </ul>
+        <>
+          <ul className={`nb-fs${stale ? ' is-stale' : ''}`}>
+            {rows.map(([key, mount, device]) => <FsRow key={key} node={node} fsKey={key} mount={mount} device={device} rules={capacityRules(ruleList, node, key)} />)}
+          </ul>
+          {legendMarks.length ? (
+            <ul className="nb-fs__legend" aria-label="Capacity threshold legend">
+              <li className="nb-fs__legend-label">Threshold marks:</li>
+              {legendMarks.map((r) => (
+                <li key={`${r.severity}:${r.pct}`} className={`nb-fs__legend-item ${r.severity === 'critical' ? 'tone-crit' : 'tone-warn'}`}>
+                  <span className={`nb-fs__legend-tick nb-fs__legend-tick--${r.severity}`} aria-hidden="true" />
+                  <span>{r.severity === 'critical' ? 'Critical' : 'Warning'} mark at {+r.pct.toFixed(1)}%</span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </>
       ) : (
         <EmptyState icon={HardDrive} title="No filesystems reported" compact>
           No mounted filesystems were reported by {node}.
@@ -191,7 +220,12 @@ function FsRow({ node, fsKey, mount, device, rules }: { node: string; fsKey: str
       >
         <span className="nb-fs__fill" style={{ transform: `scaleX(${(pct ?? 0) / 100})` }} />
         {rules.map((r, i) => (
-          <span key={`${r.severity}-${r.pct}-${i}`} className="nb-fs__tick" style={{ left: `${r.pct}%` }} aria-hidden="true" />
+          <span
+            key={`${r.severity}-${r.pct}-${i}`}
+            className={`nb-fs__tick nb-fs__tick--${r.severity}`}
+            style={{ insetInlineStart: `${r.pct}%` }}
+            aria-hidden="true"
+          />
         ))}
       </div>
       <div className="nb-fs__foot num">

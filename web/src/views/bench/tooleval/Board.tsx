@@ -108,11 +108,35 @@ export function Board({ groups, summaries, onOpen, latest, wide, trials = 1, lab
         hideTip();
       }
     };
+    const onDown = (e: globalThis.PointerEvent) => {
+      if (e.pointerType === 'mouse') return;
+      if (e.target instanceof Node && ref.current?.contains(e.target)) {
+        const btn = e.target instanceof HTMLElement ? e.target.closest('[data-id]') : null;
+        if (btn) return;
+      }
+      hideTip();
+    };
     document.addEventListener('keydown', onKey);
-    return () => { document.removeEventListener('keydown', onKey); };
+    document.addEventListener('pointerdown', onDown);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('pointerdown', onDown);
+    };
   }, [activeTip, hideTip]);
 
   useEffect(() => clearTimer, [clearTimer]);
+
+  const onInspect = useCallback((id: string, btn: HTMLElement) => {
+    clearTimer();
+    setActiveTip((cur) => {
+      if (cur?.id === id) return null;
+      const board = ref.current;
+      if (!board) return null;
+      const br = board.getBoundingClientRect();
+      const tr = btn.getBoundingClientRect();
+      return { id, x: tr.left - br.left + tr.width / 2, y: tr.top - br.top - 8 };
+    });
+  }, [clearTimer]);
 
   const focus = (id: string | undefined) => {
     if (id) ref.current?.querySelector<HTMLButtonElement>(`[data-id="${CSS.escape(id)}"]`)?.focus();
@@ -212,6 +236,7 @@ export function Board({ groups, summaries, onOpen, latest, wide, trials = 1, lab
                 pips={trials > 1}
                 describedBy={activeTile?.id === t.id ? tipId : undefined}
                 onOpen={onOpen}
+                onInspect={onInspect}
               />
             ))}
           </ul>
@@ -246,6 +271,7 @@ interface TileProps {
   pips: boolean;
   describedBy: string | undefined;
   onOpen: (id: string) => void;
+  onInspect: (id: string, btn: HTMLElement) => void;
 }
 
 /** Exact element-wise comparison so `[]` and `[null]` (an excluded first trial) are never treated as equal. */
@@ -257,11 +283,11 @@ function sameHistory(a: readonly TrialPoints[], b: readonly TrialPoints[]): bool
 
 /** Every snapshot re-creates the tiles; one re-renders only when what it shows changed (2 updates/s × 97 tiles). */
 const sameTile = (a: TileProps, b: TileProps) =>
-  a.tabStop === b.tabStop && a.latest === b.latest && a.pips === b.pips && a.describedBy === b.describedBy && a.onOpen === b.onOpen &&
+  a.tabStop === b.tabStop && a.latest === b.latest && a.pips === b.pips && a.describedBy === b.describedBy && a.onOpen === b.onOpen && a.onInspect === b.onInspect &&
   a.tile.id === b.tile.id && a.tile.status === b.tile.status && a.tile.points === b.tile.points && a.tile.s === b.tile.s && a.tile.title === b.tile.title &&
   sameHistory(a.tile.history, b.tile.history);
 
-const BoardTile = memo(function BoardTile({ tile, tabStop, latest, pips, describedBy, onOpen }: TileProps) {
+const BoardTile = memo(function BoardTile({ tile, tabStop, latest, pips, describedBy, onOpen, onInspect }: TileProps) {
   const look = STATUS_LOOK[tile.status];
   const finished = isOutcome(tile.status);
   const trials = pips && tile.history.length ? `; trials so far: ${historyText(tile.history)}` : '';
@@ -275,7 +301,10 @@ const BoardTile = memo(function BoardTile({ tile, tabStop, latest, pips, describ
         aria-label={`${tile.id}, ${look.label.toLowerCase()}${trials}`}
         aria-describedby={describedBy}
         aria-disabled={finished ? undefined : true}
-        onClick={finished ? () => { onOpen(tile.id); } : undefined}
+        onClick={(e) => {
+          if (finished) onOpen(tile.id);
+          else onInspect(tile.id, e.currentTarget);
+        }}
       >
         <span className="te-tile__top">
           <span className="te-tile__num">{shortId(tile.id)}</span>

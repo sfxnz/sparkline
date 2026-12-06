@@ -71,7 +71,11 @@ describe('Processes tab', () => {
     const toggle = screen.getByRole('button', { name: 'Show details for python (PID 20)' });
     await userEvent.click(toggle);
     expect(toggle).toHaveAttribute('aria-expanded', 'true');
-    expect(screen.getByText('python serve_stats.py --model /models/DeepSeek --tp 2', { selector: 'code' })).toBeInTheDocument();
+    const cmdCode = screen.getByText('python serve_stats.py --model /models/DeepSeek --tp 2', { selector: 'code' });
+    expect(cmdCode).toBeInTheDocument();
+    expect(cmdCode.closest('td')).toHaveClass('procs__detail-cell');
+    expect(cmdCode.closest('td')).not.toHaveClass('procs__proc-cell');
+    expect(bodyRows()[0]?.querySelector('td[data-label="Memory (RSS)"]')).not.toBeNull();
   });
 
   it('explains a missing GPU utilisation only for processes on the GPU', () => {

@@ -1,4 +1,4 @@
-import { act, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { api } from '../lib/api';
 import type { NodeInfo, NodeState } from '../lib/types';
 import { useCluster } from '../store/cluster';
@@ -9,14 +9,32 @@ import { usePrefs } from '../store/prefs';
 import { sharedYMax, TimeSeriesChart } from './TimeSeriesChart';
 
 interface PlotStandIn {
-  opts: { hooks: { setSelect: ((u: PlotStandIn) => void)[] } };
+  opts: {
+    cursor: {
+      drag: { x: boolean; y: boolean; setScale: boolean; dist?: number };
+      bind: Record<string, (u: PlotStandIn, targ: EventTarget, fn: (e: Event) => void) => (e: Event) => void>;
+    };
+    scales: { y?: { range?: (u: PlotStandIn, min: number, max: number) => [number, number] } };
+    hooks: {
+      setSelect: ((u: PlotStandIn) => void)[];
+      setScale: ((u: PlotStandIn, key: string) => void)[];
+    };
+    series: { stroke?: string; dash?: number[]; fill?: unknown }[];
+  };
   data: (number | null)[][];
-  select: { width: number };
+  select: { left?: number; top?: number; width: number; height?: number };
+  scales: Record<string, { min: number; max: number }>;
+  over: HTMLDivElement;
+  setScaleCalls: { key: string; s: { min: number; max: number } }[];
+  setDataCalls: { resetScales?: boolean }[];
+  setSelectCalls: { sel: { left: number; width: number; top: number; height: number }; fireHook?: boolean }[];
+  setData: (d: (number | null)[][], resetScales?: boolean) => void;
+  setScale: (key: string, s: { min: number; max: number }) => void;
 }
 
 // uPlot needs a real canvas.
 const plots = { created: 0, destroyed: 0 };
-const newest: { plot?: PlotStandIn } = {};
+const newest: { plot?: PlotStandIn; all: PlotStandIn[] } = { all: [] };
 vi.mock('uplot', () => {
   class FakePlot {
     static pxRatio = 1;
@@ -24,14 +42,39 @@ vi.mock('uplot', () => {
     static rangeNum = (lo: number, hi: number) => [lo, hi];
     bbox = { left: 0, top: 0, width: 600, height: 200 };
     cursor = { idx: null };
-    scales: Record<string, { min: number; max: number }> = { x: { min: 0, max: 1 } };
-    select = { width: 0 };
+    scales: Record<string, { min: number; max: number }> = { x: { min: 0, max: 1 }, y: { min: 0, max: 1 } };
+    select: { left?: number; top?: number; width: number; height?: number } = { width: 0 };
+    over = document.createElement('div');
+    setScaleCalls: { key: string; s: { min: number; max: number } }[] = [];
+    setDataCalls: { resetScales?: boolean }[] = [];
+    setSelectCalls: { sel: { left: number; width: number; top: number; height: number }; fireHook?: boolean }[] = [];
     constructor(readonly opts: PlotStandIn['opts'], public data: (number | null)[][]) {
       plots.created++;
       newest.plot = this;
+      newest.all.push(this);
+      this.evaluateY(data);
     }
-    setData(d: (number | null)[][]) { this.data = d; }
-    setScale(key: string, s: { min: number; max: number }) { this.scales[key] = s; }
+    private evaluateY(d: (number | null)[][]) {
+      const vals = d.slice(1).flat().filter((v): v is number => v != null && Number.isFinite(v));
+      if (vals.length && this.opts.scales.y?.range) {
+        const [min, max] = this.opts.scales.y.range(this, Math.min(...vals), Math.max(...vals));
+        this.scales.y = { min, max };
+      }
+    }
+    setData(d: (number | null)[][], resetScales?: boolean) {
+      this.data = d;
+      this.setDataCalls.push({ resetScales });
+      this.evaluateY(d);
+    }
+    setScale(key: string, s: { min: number; max: number }) {
+      this.scales[key] = s;
+      this.setScaleCalls.push({ key, s });
+      this.opts.hooks.setScale.forEach((h) => { h(this, key); });
+    }
+    setSelect(sel: { left: number; width: number; top: number; height: number }, fireHook?: boolean) {
+      this.select = sel;
+      this.setSelectCalls.push({ sel, fireHook });
+    }
     setSize() {}
     valToPos() { return 0; }
     destroy() { plots.destroyed++; }
@@ -81,7 +124,7 @@ describe('GPU series colours', () => {
     ];
     const { container, unmount } = render(<TimeSeriesChart node="spark1" title="Utilisation" series={series} format={String} range="live" store={store} />);
     const opts = newest.plot?.opts as unknown as { series: { stroke?: string }[] };
-    expect(opts.series.slice(1).map((s) => s.stroke)).toEqual(['#c116bb', '#0365fd', '#888', '#b4a4f5']);
+    expect(opts.series.slice(1).map((s) => s.stroke)).toEqual(['#c116bb', '#0365fd', '#8b8f99', '#d888d0']);
     const swatches = [...container.querySelectorAll<HTMLElement>('.tschart__legend-item .tschart__swatch')].map((el) => el.style.background);
     expect(swatches).toEqual(['var(--gpu-2)', 'var(--gpu-0)', 'var(--chart-axis)', '']);
     unmount();
@@ -317,5 +360,248 @@ describe('history chart whose refresh fails', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
     expect(container.querySelector('.tschart__plot--hidden')).not.toBeNull();
+  });
+});
+
+describe('M4 chart precision, yGroup sync, offline freeze, reduced-motion & table sync', () => {
+  const NODE = 'm4test';
+  const KEY = 'gpu0.util';
+  const node = (status: NodeState['status']): NodeState => ({
+    node_id: NODE, url: '', status, since: 0, last_sample_ts: null, error: null, info: null, next_retry_ts: null,
+  });
+
+  beforeEach(() => {
+    newest.all.length = 0;
+    frames = [];
+    framesRequested = 0;
+    historyCache.clear();
+    liveStore.removeNode(NODE);
+    usePrefs.setState({ timeRange: 'live' });
+    useConnection.setState({ status: 'live', everLive: true });
+    useCluster.setState({ clockOffset: 0, nodes: { [NODE]: node('online') } });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('sets drag.dist = 6 and cancels active drag cleanly on Escape without zooming', () => {
+    const store = new LiveStore(16, () => undefined);
+    const { unmount } = render(
+      <TimeSeriesChart node={NODE} title="Drag" series={[{ key: KEY, label: 'GPU' }]} format={String} range="live" store={store} />,
+    );
+    const plot = newest.plot;
+    expect(plot?.opts.cursor.drag).toEqual({ x: true, y: false, setScale: true, dist: 6 });
+
+    // Start dragging via cursor.bind.mousedown
+    const uPlotFn = vi.fn();
+    const downHandler = plot?.opts.cursor.bind.mousedown?.(plot, plot.over, uPlotFn);
+    const upHandler = plot?.opts.cursor.bind.mouseup?.(plot, plot.over, uPlotFn);
+    act(() => {
+      downHandler?.(new MouseEvent('mousedown', { button: 0 }));
+      fireEvent.keyDown(window, { key: 'Escape' });
+    });
+    expect(plot?.setSelectCalls).toContainEqual({ sel: { left: 0, width: 0, top: 0, height: 0 }, fireHook: false });
+    act(() => {
+      upHandler?.(new MouseEvent('mouseup', { button: 0 }));
+    });
+    expect(plot?.opts.cursor.drag.setScale).toBe(true);
+    expect(screen.queryByRole('button', { name: 'Back to live' })).toBeNull();
+    unmount();
+  });
+
+  it('yGroup syncs shrink and peer unmount via setScale(y) only, preserving sibling x zoom', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const now = Date.now() / 1000;
+    const storeA = new LiveStore(16, () => undefined);
+    const storeB = new LiveStore(16, () => undefined);
+    storeA.seed({ node_id: 'na', resolution_s: 1, ts: [now - 2, now - 1], series: { [KEY]: [80, 80] }, min: {}, max: {} });
+    storeA.flush();
+    storeB.seed({ node_id: 'nb', resolution_s: 1, ts: [now - 2, now - 1], series: { [KEY]: [10, 20] }, min: {}, max: {} });
+    storeB.flush();
+    useCluster.setState({
+      clockOffset: 0,
+      nodes: { na: { ...node('online'), node_id: 'na' }, nb: { ...node('online'), node_id: 'nb' } },
+    });
+
+    const aView = render(<TimeSeriesChart node="na" title="A" series={[{ key: KEY, label: 'A' }]} format={String} range="live" yGroup="grp1" store={storeA} />);
+    const bView = render(<TimeSeriesChart node="nb" title="B" series={[{ key: KEY, label: 'B' }]} format={String} range="live" yGroup="grp1" store={storeB} />);
+    const plotA = newest.all[0];
+    const plotB = newest.all[1];
+    expect(plotA).toBeDefined();
+    expect(plotB).toBeDefined();
+    if (!plotA || !plotB) return;
+
+    // Simulate user zooming chart B on x-axis
+    const zoomedX = { min: now - 30, max: now - 10 };
+    plotB.scales.x = zoomedX;
+    plotB.setDataCalls.length = 0;
+    plotB.setScaleCalls.length = 0;
+
+    // Shrink A from 80 -> 10
+    act(() => {
+      plotA.setData([[now - 1], [10]], false);
+    });
+    await act(async () => { await Promise.resolve(); });
+
+    // Sibling B must update y scale to 20 (own max), never call setData(..., true), and preserve zoomed x!
+    expect(plotB.setScaleCalls.some((c) => c.key === 'y' && c.s.max === 20)).toBe(true);
+    expect(plotB.setDataCalls.some((c) => c.resetScales === true)).toBe(false);
+    expect(plotB.scales.x).toEqual(zoomedX);
+
+    // Raise A to 95, then unmount A -> B must shrink back to 20 on unmount!
+    act(() => {
+      plotA.setData([[now], [95]], false);
+    });
+    await act(async () => { await Promise.resolve(); });
+    expect(plotB.scales.y?.max).toBe(95);
+
+    plotB.setScaleCalls.length = 0;
+    aView.unmount();
+    await act(async () => { await Promise.resolve(); });
+    expect(plotB.setScaleCalls.some((c) => c.key === 'y' && c.s.max === 20)).toBe(true);
+    expect(plotB.scales.x).toEqual(zoomedX);
+    bView.unmount();
+  });
+
+  it('freezes live scroll and anchors right edge at store.lastTs(node) when offline (notNow)', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance'] });
+    const sampleTs = Date.now() / 1000 - 300;
+    liveStore.seed({ node_id: NODE, resolution_s: 1, ts: [sampleTs - 1, sampleTs], series: { [KEY]: [55, 65] }, min: {}, max: {} });
+    liveStore.flush();
+    useCluster.setState({ clockOffset: 0, nodes: { [NODE]: node('offline') } });
+
+    render(<TimeSeriesChart node={NODE} title="Offline Freeze" series={[{ key: KEY, label: 'GPU' }]} format={(n) => `${n}%`} range="live" />);
+    framesRequested = 0;
+    for (let i = 0; i < 60; i++) {
+      act(() => {
+        vi.advanceTimersByTime(1000 / 60);
+        const due = frames;
+        frames = [];
+        due.forEach((cb) => { cb(performance.now()); });
+      });
+    }
+    // Right edge anchored at sampleTs, waveform visible (no "No data in this range"), and no scroll loop running
+    expect(newest.plot?.scales.x?.max).toBeCloseTo(sampleTs, 3);
+    expect(screen.queryByText('No data in this range')).toBeNull();
+    expect(framesRequested).toBeLessThanOrEqual(1);
+  });
+
+  it('steps live scrolling at <= 1 Hz under prefers-reduced-motion: reduce', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance'] });
+    const origMatchMedia = window.matchMedia.bind(window);
+    vi.stubGlobal('matchMedia', (q: string) => ({
+      matches: q.includes('prefers-reduced-motion'),
+      media: q,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    }));
+    const now = Date.now() / 1000;
+    liveStore.seed({ node_id: NODE, resolution_s: 1, ts: [now - 2, now - 1], series: { [KEY]: [20, 30] }, min: {}, max: {} });
+    liveStore.flush();
+
+    const { unmount } = render(<TimeSeriesChart node={NODE} title="Reduced Motion" series={[{ key: KEY, label: 'GPU' }]} format={String} range="live" />);
+    framesRequested = 0;
+    for (let i = 0; i < 60; i++) {
+      act(() => {
+        vi.advanceTimersByTime(1000 / 60);
+        const due = frames;
+        frames = [];
+        due.forEach((cb) => { cb(performance.now()); });
+      });
+    }
+    expect(framesRequested).toBeLessThanOrEqual(2);
+    unmount();
+    vi.stubGlobal('matchMedia', origMatchMedia);
+  });
+
+  it('syncs ChartDataTable on Reset zoom and history refresh without stale rows', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const now = Math.floor(Date.now() / 1000);
+    const r1 = { node_id: NODE, resolution_s: 60, ts: [now - 180, now - 120, now - 60], series: { [KEY]: [11, 22, 33] }, min: {}, max: {} };
+    const r2 = { node_id: NODE, resolution_s: 60, ts: [now - 180, now - 120, now - 60], series: { [KEY]: [44, 55, 66] }, min: {}, max: {} };
+    vi.spyOn(api, 'history').mockResolvedValueOnce(r1).mockResolvedValueOnce(r2);
+
+    render(<TimeSeriesChart node={NODE} title="Table Sync" series={[{ key: KEY, label: 'GPU' }]} format={(n) => `${n}%`} range="24h" />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    // Open table -> shows initial rows
+    fireEvent.click(screen.getByRole('button', { name: 'Table Sync: data table' }));
+    const table = () => within(screen.getByRole('table'));
+    expect(table().getByText('11%')).toBeInTheDocument();
+    expect(table().getByText('33%')).toBeInTheDocument();
+
+    // Simulate zoom to middle point and click Reset zoom -> table restores full range
+    const plot = newest.plot;
+    expect(plot).toBeDefined();
+    if (!plot) return;
+    act(() => {
+      plot.setScale('x', { min: now - 130, max: now - 110 });
+      plot.select.width = 80;
+      plot.opts.hooks.setSelect.forEach((h) => { h(plot); });
+    });
+    expect(table().queryByText('11%')).toBeNull();
+    expect(table().getByText('22%')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reset zoom' }));
+    expect(table().getByText('11%')).toBeInTheDocument();
+    expect(table().getByText('33%')).toBeInTheDocument();
+
+    // Trigger history refresh -> table updates to r2 values
+    historyCache.clear();
+    await act(async () => { await vi.advanceTimersByTimeAsync(historyRefreshMs('24h')); });
+    expect(table().getByText('44%')).toBeInTheDocument();
+    expect(table().getByText('66%')).toBeInTheDocument();
+    expect(table().queryByText('11%')).toBeNull();
+  });
+
+  it('matches legend swatch dash classes to seriesDash for gpu >= 8 and forced-colors', () => {
+    const store = new LiveStore(16, () => undefined);
+    const { container, unmount } = render(
+      <TimeSeriesChart
+        node={NODE}
+        title="Extra GPUs"
+        series={[
+          { key: 'gpu9.util', label: 'GPU 9', gpu: 9 },
+          { key: 'gpu8.util', label: 'GPU 8', gpu: 8 },
+          { key: 'gpu11.util', label: 'GPU 11', gpu: 11 },
+        ]}
+        format={String}
+        range="live"
+        store={store}
+      />,
+    );
+    const swatches = [...container.querySelectorAll<HTMLElement>('.tschart__legend-item .tschart__swatch')];
+    // gpu 9 -> EXTRA_GPU_DASHES[1] ([2,3] -> dash-2), gpu 8 -> EXTRA_GPU_DASHES[0] ([6,4] -> dash-1), gpu 11 -> dash-4
+    expect(swatches[0]?.className).toContain('tschart__swatch--dash-2');
+    expect(swatches[1]?.className).toContain('tschart__swatch--dash-1');
+    expect(swatches[2]?.className).toContain('tschart__swatch--dash-4');
+    unmount();
+
+    const origMatchMedia = window.matchMedia.bind(window);
+    vi.stubGlobal('matchMedia', (q: string) => ({
+      matches: q.includes('forced-colors'),
+      media: q,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    }));
+    const fc = render(
+      <TimeSeriesChart
+        node={NODE}
+        title="Forced Colors"
+        series={[
+          { key: 'cpu.util', label: 'CPU' },
+          { key: 'mem.used', label: 'Mem' },
+        ]}
+        format={String}
+        range="live"
+        store={store}
+      />,
+    );
+    const fcSwatches = [...fc.container.querySelectorAll<HTMLElement>('.tschart__legend-item .tschart__swatch')];
+    expect(fcSwatches[0]?.className).not.toContain('tschart__swatch--dash-');
+    expect(fcSwatches[1]?.className).toContain('tschart__swatch--dash-1');
+    fc.unmount();
+    vi.stubGlobal('matchMedia', origMatchMedia);
   });
 });

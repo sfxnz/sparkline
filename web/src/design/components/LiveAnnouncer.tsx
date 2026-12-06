@@ -1,27 +1,37 @@
 import { useEffect, useState } from 'react';
 import type { Severity } from '../../lib/types';
 
-// Polite screen-reader announcements for warning/critical events only. Identical messages within DEDUPE_MS are
-// dropped and announcements are at least MIN_GAP_MS apart; a burst collapses into one summary sentence.
+export type AnnouncerPoliteness = 'polite' | 'assertive';
+export type AnnouncerListener = (message: string, politeness?: AnnouncerPoliteness) => void;
+
+// Polite screen-reader announcements for alerts and recovery/info notices. Identical messages within DEDUPE_MS
+// are dropped and announcements are at least MIN_GAP_MS apart; a burst collapses into one summary sentence.
 export const DEDUPE_MS = 30_000;
 export const MIN_GAP_MS = 4_000;
 
 export class Announcer {
-  private queue: string[] = [];
+  private queue: { text: string; politeness: AnnouncerPoliteness }[] = [];
   private readonly recent = new Map<string, number>();
   private lastAt = -Infinity;
   private timer: ReturnType<typeof setTimeout> | null = null;
-  listener: ((message: string) => void) | null = null;
+  private readonly listeners = new Set<AnnouncerListener>();
 
   constructor(private readonly now: () => number = Date.now) {}
 
-  announce(text: string, severity: Severity): void {
-    if (severity === 'info') return;
+  subscribe(listener: AnnouncerListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  announce(text: string, severity: Severity = 'info'): void {
     const t = this.now();
     for (const [k, at] of this.recent) if (t - at >= DEDUPE_MS) this.recent.delete(k);
     if (this.recent.has(text)) return;
     this.recent.set(text, t);
-    this.queue.push(text);
+    const politeness: AnnouncerPoliteness = severity === 'critical' ? 'assertive' : 'polite';
+    this.queue.push({ text, politeness });
     this.pump();
   }
 
@@ -34,7 +44,10 @@ export class Announcer {
       this.queue = [];
       if (!q.length) return;
       this.lastAt = this.now();
-      this.listener?.(q.length === 1 ? (q[0] ?? '') : `${q.length} new alerts. Latest: ${q[q.length - 1] ?? ''}`);
+      const latest = q[q.length - 1];
+      const msg = q.length === 1 ? (latest?.text ?? '') : `${q.length} new alerts. Latest: ${latest?.text ?? ''}`;
+      const politeness: AnnouncerPoliteness = q.some((item) => item.politeness === 'assertive') ? 'assertive' : 'polite';
+      for (const listener of this.listeners) listener(msg, politeness);
     }, wait);
   }
 }
@@ -45,10 +58,7 @@ export const announce = (text: string, severity: Severity) => { announcer.announ
 /** Mount once near the root. */
 export function LiveAnnouncer() {
   const [message, setMessage] = useState({ text: '', n: 0 });
-  useEffect(() => {
-    announcer.listener = (text) => { setMessage((m) => ({ text, n: m.n + 1 })); };
-    return () => { announcer.listener = null; };
-  }, []);
+  useEffect(() => announcer.subscribe((text) => { setMessage((m) => ({ text, n: m.n + 1 })); }), []);
   return (
     <div role="status" aria-live="polite" aria-atomic="true" className="visually-hidden">
       <span key={message.n}>{message.text}</span>

@@ -1,5 +1,5 @@
-import { CircleCheck, Cpu, Unplug } from 'lucide-react';
-import { createContext, useCallback, useContext, useId, useMemo, type ReactNode } from 'react';
+import { ChevronDown, CircleCheck, Cpu, Unplug } from 'lucide-react';
+import { createContext, useCallback, useContext, useId, useMemo, useState, type ReactNode } from 'react';
 import { TimeSeriesChart, type SeriesSpec, type Threshold } from '../../charts/TimeSeriesChart';
 import { gpuColor } from '../../charts/theme';
 import { EmptyState } from '../../design/components/EmptyState';
@@ -8,6 +8,7 @@ import { Skeleton } from '../../design/components/Skeleton';
 import { Stat } from '../../design/components/Stat';
 import '../../design/components/StatusPill.css';
 import { NoData, Unsupported } from '../../design/components/Unsupported';
+import { prefersReducedMotion } from '../../design/motion';
 import { lostGpu, notReported, type NotReported } from '../../lib/capabilities';
 import { energyParts, formatFreq, formatPercent, formatTemp, formatWatts, percentParts, sentence, tempParts, wattsParts, type Formatter } from '../../lib/format';
 import { gpuAt, gpuIndexes, stillReport } from '../../lib/gpu';
@@ -258,6 +259,55 @@ interface MultiProps {
 
 function MultiGpu({ nodeId, info, gpus, currency, rate }: MultiProps) {
   const allId = useId();
+  const collapsible = gpus.length >= 4;
+  const gpuKeyStr = `${nodeId}:${gpus.map((g) => g.index).join(',')}`;
+  const defaultOpen = useCallback((): ReadonlySet<number> => {
+    if (!collapsible || gpus.length <= 4) return new Set(gpus.map((g) => g.index));
+    return new Set();
+  }, [collapsible, gpus]);
+  const [expandState, setExpandState] = useState<{ key: string; open: ReadonlySet<number> }>(() => ({ key: gpuKeyStr, open: defaultOpen() }));
+  const openSet = expandState.key === gpuKeyStr ? expandState.open : defaultOpen();
+  const allExpanded = gpus.every((g) => openSet.has(g.index));
+
+  const toggleGpu = useCallback((index: number) => {
+    setExpandState((prev) => {
+      const base = prev.key === gpuKeyStr ? prev.open : defaultOpen();
+      const next = new Set(base);
+      if (!next.delete(index)) next.add(index);
+      return { key: gpuKeyStr, open: next };
+    });
+  }, [gpuKeyStr, defaultOpen]);
+
+  const ensureExpanded = useCallback((index: number) => {
+    setExpandState((prev) => {
+      const base = prev.key === gpuKeyStr ? prev.open : defaultOpen();
+      if (base.has(index)) return prev.key === gpuKeyStr ? prev : { key: gpuKeyStr, open: base };
+      const next = new Set(base);
+      next.add(index);
+      return { key: gpuKeyStr, open: next };
+    });
+  }, [gpuKeyStr, defaultOpen]);
+
+  const toggleAll = useCallback(() => {
+    setExpandState({
+      key: gpuKeyStr,
+      open: allExpanded ? new Set() : new Set(gpus.map((g) => g.index)),
+    });
+  }, [gpuKeyStr, allExpanded, gpus]);
+
+  const jumpToGpu = useCallback((index: number) => {
+    ensureExpanded(index);
+    const section = document.getElementById(gpuSectionId(nodeId, index));
+    section?.scrollIntoView({ block: 'start', behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+    section?.querySelector<HTMLElement>('.panel__title')?.focus({ preventScroll: true });
+  }, [ensureExpanded, nodeId]);
+
+  const jumpToAll = useCallback(() => {
+    const heading = document.getElementById(allId);
+    heading?.scrollIntoView({ block: 'start', behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+    heading?.focus({ preventScroll: true });
+  }, [allId]);
+
   const perGpu = (field: GpuReading): SeriesSpec[] => gpus.map((g) => ({ key: gpuKey(g.index, field), label: `GPU ${g.index}`, gpu: g.index }));
   const smMaxes = gpus.map((g) => g.sm_mhz_max);
   const smTop = smMaxes.every((m) => m != null) ? Math.max(...smMaxes) : null;
@@ -271,17 +321,41 @@ function MultiGpu({ nodeId, info, gpus, currency, rate }: MultiProps) {
   return (
     <div className="view">
       <CollectorErrors nodeId={nodeId} only={['gpu']} />
-      <GpuAttention nodeId={nodeId} info={info} />
+      <GpuAttention nodeId={nodeId} info={info} onJump={ensureExpanded} />
+      {collapsible ? (
+        <nav className="ngpu-jump" aria-label="GPU quick jump">
+          <div className="ngpu-jump__list">
+            {gpus.map((g) => (
+              <button key={g.index} type="button" className="ngpu-jump__btn" onClick={() => { jumpToGpu(g.index); }}>
+                <span className="ngpu-section__swatch" style={{ background: gpuColor(g.index) }} aria-hidden="true" />
+                <span>GPU {g.index}</span>
+              </button>
+            ))}
+            <button type="button" className="ngpu-jump__btn ngpu-jump__all" onClick={jumpToAll}>
+              All GPUs charts
+            </button>
+          </div>
+          <button type="button" className="ngpu-jump__btn ngpu-jump__toggle" onClick={toggleAll}>
+            {allExpanded ? 'Collapse all' : 'Expand all'}
+          </button>
+        </nav>
+      ) : null}
       <NowLabel />
       <div className="ngpu__sections">
         {gpus.map((g) => (
-          <GpuSection key={g.index} c={{ nodeId, index: g.index, gpu: g, info, multi: true, currency, rate }} />
+          <GpuSection
+            key={g.index}
+            c={{ nodeId, index: g.index, gpu: g, info, multi: true, currency, rate }}
+            collapsible={collapsible}
+            expanded={!collapsible || openSet.has(g.index)}
+            onToggle={() => { toggleGpu(g.index); }}
+          />
         ))}
       </div>
 
       <section className="ngpu-group" aria-labelledby={allId}>
         <header className="ngpu-group__head">
-          <h2 id={allId} className="ngpu-group__title">All GPUs</h2>
+          <h2 id={allId} tabIndex={-1} className="ngpu-group__title">All GPUs</h2>
           <span className="ngpu-group__note">One line per GPU, in its section’s colour</span>
         </header>
         <div className="ngpu__charts">
@@ -313,8 +387,19 @@ function MultiGpu({ nodeId, info, gpus, currency, rate }: MultiProps) {
   );
 }
 
-function GpuSection({ c }: { c: GpuCtx }) {
+function GpuSection({
+  c,
+  collapsible,
+  expanded,
+  onToggle,
+}: {
+  c: GpuCtx;
+  collapsible: boolean;
+  expanded: boolean;
+  onToggle: () => void;
+}) {
   const { nodeId, index, gpu } = c;
+  const bodyId = useId();
   const answered = useLatest(nodeId, gpuAnswered(index));
   const { waiting } = useNodeFreshness(nodeId);
   const gap = useGpuGap(nodeId, index);
@@ -327,7 +412,7 @@ function GpuSection({ c }: { c: GpuCtx }) {
     <GpuRangeProvider nodeId={nodeId} index={index}>
       <Panel
         id={gpuSectionId(nodeId, index)}
-        className="ngpu-section"
+        className={`ngpu-section${collapsible && !expanded ? ' ngpu-section--collapsed' : ''}`}
         label={name}
         title={
           <>
@@ -336,27 +421,67 @@ function GpuSection({ c }: { c: GpuCtx }) {
           </>
         }
         subtitle={gpu?.name === name ? undefined : gpu?.name}
-        actions={down ? null : <GpuStatus nodeId={nodeId} index={index} />}
+        actions={
+          down && !collapsible ? null : (
+            <>
+              {down ? null : <GpuStatus nodeId={nodeId} index={index} />}
+              {collapsible ? (
+                <button
+                  type="button"
+                  className="ngpu-collapse__btn"
+                  aria-expanded={expanded}
+                  aria-controls={bodyId}
+                  aria-label={`${expanded ? 'Collapse' : 'Expand'} ${name}`}
+                  onClick={onToggle}
+                >
+                  <span>{expanded ? 'Collapse' : 'Expand'}</span>
+                  <ChevronDown className="ngpu-collapse__chevron" aria-hidden="true" />
+                </button>
+              ) : null}
+            </>
+          )
+        }
         busy={waiting}
       >
-        {down ? (
-          <EmptyState icon={Unplug} title={`${name} not responding`} compact>
-            {sentence(silent?.detail ?? 'The latest sample has no entry for this GPU')}
-            {others.length ? ` ${stillReport(others)}` : null}
-          </EmptyState>
-        ) : (
-          <>
-            <div className="nstats ngpu-section__stats">
-              <GpuStats c={c} />
-            </div>
-            <div className="nclock ngpu-section__clock">
-              <ThrottleNow nodeId={nodeId} index={index} smMax={gpu?.sm_mhz_max ?? null} gap={gap(gpuKey(index, 'throttle_mask'))} showInfoReasons={false} />
-              <CappedShare nodeId={nodeId} index={index} info={c.info} />
-            </div>
-          </>
-        )}
+        <div id={bodyId}>
+          {!expanded ? (
+            <GpuCompactSummary nodeId={nodeId} index={index} down={down} />
+          ) : down ? (
+            <EmptyState icon={Unplug} title={`${name} not responding`} compact>
+              {sentence(silent?.detail ?? 'The latest sample has no entry for this GPU')}
+              {others.length ? ` ${stillReport(others)}` : null}
+            </EmptyState>
+          ) : (
+            <>
+              <div className="nstats ngpu-section__stats">
+                <GpuStats c={c} />
+              </div>
+              <div className="nclock ngpu-section__clock">
+                <ThrottleNow nodeId={nodeId} index={index} smMax={gpu?.sm_mhz_max ?? null} gap={gap(gpuKey(index, 'throttle_mask'))} showInfoReasons={false} />
+                <CappedShare nodeId={nodeId} index={index} info={c.info} />
+              </div>
+            </>
+          )}
+        </div>
       </Panel>
     </GpuRangeProvider>
+  );
+}
+
+function GpuCompactSummary({ nodeId, index, down }: { nodeId: string; index: number; down: boolean }) {
+  const util = useLatest(nodeId, gpuSelector(index, 'util'));
+  const temp = useLatest(nodeId, gpuSelector(index, 'temp_c'));
+  const power = useLatest(nodeId, gpuSelector(index, 'power_w'));
+  if (down) return <p className="nmuted">Not responding</p>;
+  const parts = [
+    util != null ? `Util ${formatPercent(util)}` : null,
+    temp != null ? `Temp ${formatTemp(temp)}` : null,
+    power != null ? `Power ${formatWatts(power)}` : null,
+  ].filter((x): x is string => x !== null);
+  return (
+    <p className="ngpu-compact num">
+      {parts.length ? parts.join(' · ') : 'Waiting for telemetry…'}
+    </p>
   );
 }
 

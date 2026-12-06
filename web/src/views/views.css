@@ -1,13 +1,13 @@
 .view { display: flex; flex-direction: column; gap: var(--space-5); min-width: 0; }
 .view--flush { gap: var(--space-5); }
-.view--narrow { max-width: 880px; }
-.view__hero { display: grid; gap: var(--space-3); padding: var(--space-1) 0 var(--space-2); }
+.view--narrow { max-width: min(100%, 55rem); }
+.view__hero { display: grid; gap: var(--space-3); padding-block: var(--space-1) var(--space-2); padding-inline: 0; }
 
 .grid { display: grid; gap: var(--space-5); min-width: 0; }
-.grid--nodes { grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); }
-.grid--4 { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
-.grid--2 { grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); }
-.grid--2-1 { grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr); }
+.grid--nodes { grid-template-columns: repeat(auto-fit, minmax(min(100%, 26rem), 1fr)); }
+.grid--4 { grid-template-columns: repeat(auto-fit, minmax(min(100%, 13.75rem), 1fr)); }
+.grid--2 { grid-template-columns: repeat(auto-fit, minmax(min(100%, 26rem), 1fr)); }
+.grid--2-1 { grid-template-columns: minmax(0, 2fr) minmax(min(100%, 18.75rem), 1fr); }
 @media (max-width: 1100px) {
   .grid--2-1 { grid-template-columns: minmax(0, 1fr); }
 }
@@ -19,31 +19,30 @@
 .ph-stat { display: grid; gap: var(--space-2); }
 .ph-chart { display: flex; flex-direction: column; gap: var(--space-4); }
 .ph-rows { display: grid; }
-.ph-row { display: flex; align-items: center; gap: var(--space-3); height: 44px; border-bottom: var(--hairline) solid var(--separator); }
-.ph-row:last-child { border-bottom: 0; }
-.ph-statrow { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: var(--space-5); }
+.ph-row { display: flex; align-items: center; gap: var(--space-3); min-height: 2.75rem; border-block-end: var(--hairline) solid var(--separator); }
+.ph-row:last-child { border-block-end: 0; }
+.ph-statrow { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9.375rem), 1fr)); gap: var(--space-5); }
 
 /* Shared "Updated X ago" indicator */
 .updated-ago {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 0.3125rem;
   font-size: var(--fs-footnote);
   line-height: var(--lh-footnote);
   color: var(--text-3);
   white-space: nowrap;
 }
-.updated-ago svg { width: 13px; height: 13px; flex: none; }
+.updated-ago svg { width: 0.8125rem; height: 0.8125rem; flex: none; }
 .updated-ago--stale,
 .updated-ago--plain { color: var(--stale-text); }
 .updated-ago__suffix { color: var(--text-3); }
 
-/* Unified stale dimming: text drops to --text-3 (meets WCAG AA); graphics fade; chips keep their contrast. */
+/* Unified stale styling: high-contrast --stale-text tokens (WCAG AA) without opacity dimming. */
 .is-stale .is-stale-dim,
-.is-stale-block.is-stale-block *:not(.procs__badge, .procs__badge *),
+.is-stale-block.is-stale-block *:not(.procs__badge, .procs__badge *, .tone-crit, .tone-crit *, .tone-warn, .tone-warn *, .status, .status *),
 .is-stale .procs-table tbody td,
 .is-stale .procs-table tbody td :not(.procs__badge, .procs__badge *) {
-  color: var(--text-3);
+  color: var(--stale-text);
 }
-.is-stale-block { filter: saturate(0.25); }
-.is-stale-block :is(svg, canvas) { opacity: 0.5; }
+.is-stale-block { color: var(--stale-text); }

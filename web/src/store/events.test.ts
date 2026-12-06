@@ -43,4 +43,19 @@ describe('mergeEvents', () => {
   it('mergeEvent keeps the newer copy fields but monotonic flags', () => {
     expect(mergeEvent(ev(1, { acked: true, resolved_ts: 5 }), ev(1, { detail: 'new' }))).toMatchObject({ acked: true, resolved_ts: 5, detail: 'new' });
   });
+
+  it('mergeEvents lets newer REST fetched metadata win over stale current metadata while preserving monotonic flags', () => {
+    const current = [ev(10, { acked: true, detail: 'stale', title: 'Old title', severity: 'warning' })];
+    const fetched = [ev(10, { acked: false, resolved_ts: 200, detail: 'updated', title: 'New title', severity: 'critical' })];
+    const out = mergeEvents(current, fetched);
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({
+      id: 10,
+      acked: true,
+      resolved_ts: 200,
+      detail: 'updated',
+      title: 'New title',
+      severity: 'critical',
+    });
+  });
 });

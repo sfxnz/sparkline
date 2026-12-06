@@ -1,7 +1,7 @@
 // Initial load on a LAN profile (100 Mbps, 2 ms RTT, cold cache): time to first contentful paint and to an overview
 // showing live numbers on every node card, median of N fresh browser contexts, at 1x and 4x CPU throttling.
 //
-//   npm run build && node scripts/load.mjs [--runs 5] [--throttle 1,4] [--port 9713] [--dist dist]
+//   npm run build && node scripts/load.mjs [--runs 5] [--throttle 1,4] [--port 9713] [--dist dist] [--budget-ms 2000]
 import { chromium } from '@playwright/test';
 import { option, quantile, startDemo, waitLive } from './lib.mjs';
 
@@ -9,6 +9,7 @@ const runs = Number(option('runs', 5));
 const throttles = String(option('throttle', '1,4')).split(',').map(Number);
 const port = Number(option('port', process.env.PERF_PORT ?? 9713));
 const dist = option('dist', process.env.PERF_DIST);
+const budgetMs = Number(option('budget-ms', 2000));
 const LAN = { offline: false, latency: 2, downloadThroughput: (100e6 / 8) | 0, uploadThroughput: (100e6 / 8) | 0 };
 
 /** Runs before the app: note the first moment the overview shows live numbers. */
@@ -66,3 +67,11 @@ try {
 console.log('\n| CPU | first contentful paint (median) | overview with live numbers (median / worst) | bytes on the wire until live |');
 console.log('|---|---|---|---|');
 for (const r of rows) console.log(`| ${r.throttle}x | ${r.fcpMedian} ms | ${r.liveMedian} / ${r.liveMax} ms | ${r.transferKb} KB |`);
+
+const failures = rows.filter((r) => !Number.isFinite(r.liveMedian) || r.liveMedian >= budgetMs);
+if (failures.length) {
+  console.error(`\nFAIL: live overview median exceeded ${budgetMs} ms budget:`);
+  for (const r of failures) console.error(`  - ${r.throttle}x: ${r.liveMedian} ms`);
+  process.exit(1);
+}
+console.log(`\nPASS: live overview median < ${budgetMs} ms across all CPU profiles`);

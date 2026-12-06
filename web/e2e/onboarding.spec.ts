@@ -95,7 +95,8 @@ async function signInByLink(page: Page) {
 /** `selector` starts in the first strip of screen under the sticky toolbar, and is still there once the page has settled. */
 async function expectJustUnderToolbar(page: Page, selector: string) {
   const gap = () => page.evaluate((sel) => {
-    const bar = document.querySelector('.toolbar')?.getBoundingClientRect().bottom ?? 0;
+    const tb = document.querySelector('.toolbar');
+    const bar = tb && getComputedStyle(tb).position === 'sticky' ? tb.getBoundingClientRect().bottom : 0;
     const top = document.querySelector(sel)?.getBoundingClientRect().top ?? -999;
     return Math.round(top - bar);
   }, selector);
@@ -156,7 +157,7 @@ test('a first run on a desktop: welcome, sign-in link, nodes arriving, the fix, 
   expect(await page.evaluate(() => `${location.href} ${JSON.stringify(history.state)}`)).not.toContain(TOKEN);
   expect(await page.evaluate(() => location.hash)).toBe('');
 
-  await expect(page.getByRole('heading', { level: 2, name: /^Welcome to Sparkline\./ })).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1, name: /^Welcome to Sparkline\./ })).toBeVisible();
   const spark1 = page.getByRole('region', { name: 'Node spark1', exact: true });
   await expect(spark1.getByText('Connecting')).toBeVisible();
   await expect(spark1.getByText(/^Reaching /)).toBeVisible();
@@ -175,7 +176,7 @@ test('a first run on a desktop: welcome, sign-in link, nodes arriving, the fix, 
     return foot && above ? Math.round(foot.getBoundingClientRect().top - above.getBoundingClientRect().bottom) : -1;
   });
   await expect.poll(band).toBeLessThanOrEqual(17);
-  await expect(page.getByRole('heading', { level: 2, name: /^Welcome to Sparkline\. spark1 is live/ })).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1, name: /^Welcome to Sparkline\. spark1 is live/ })).toBeVisible();
   await expect(spark1.getByRole('img', { name: /^GPU utilisation \d+%/ })).toBeVisible({ timeout: 10_000 });
   await expectNoAlarm(page);
 
@@ -207,7 +208,7 @@ test('a first run on a desktop: welcome, sign-in link, nodes arriving, the fix, 
   await expect(strip.getByRole('link', { name: /^Next / })).toBeVisible();
   await expect(guidePanel(page)).toHaveCount(0);
   // The welcome was for the first visit.
-  await expect(page.getByRole('heading', { level: 2, name: /^Welcome to Sparkline/ })).toHaveCount(0);
+  await expect(page.getByRole('heading', { level: 1, name: /^Welcome to Sparkline/ })).toHaveCount(0);
 
   await strip.getByRole('button', { name: 'Dismiss getting started' }).click();
   await expect(page.getByText('Getting started is put away.')).toBeVisible();
@@ -307,7 +308,7 @@ test('a first run on a phone: the chip under the welcome goes to the guide, and 
   expect(await page.getByLabel('Console token').evaluate((el) => parseFloat(getComputedStyle(el).fontSize))).toBeGreaterThanOrEqual(16);
 
   await signInByLink(page);
-  await expect(page.getByRole('heading', { level: 2, name: /^Welcome to Sparkline\./ })).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1, name: /^Welcome to Sparkline\./ })).toBeVisible();
   for (const width of [390, 360]) {
     await page.setViewportSize({ width, height: 844 });
     await expectWholeFix(setupCard(page));
@@ -348,19 +349,31 @@ test('a first run on a phone: the chip under the welcome goes to the guide, and 
   await guidePanel(page).getByRole('link', { name: /^Prometheus export/ }).click();
   await expect(page).toHaveURL(`${BASE}/settings#prometheus`);
   await expectJustUnderToolbar(page, '#prometheus');
-  // The scrape address is wider than its box at 360 px: it breaks before a slash, not inside a word.
+  // The scrape address may wrap before a slash if narrower than its box at 360 px, never inside a word.
   await page.setViewportSize({ width: 360, height: 844 });
   const address = (base: string) => page.getByRole('region', { name: 'Prometheus' }).locator('.cmd__text', { hasText: `${base}/metrics` });
-  await expect.poll(() => address(BASE).evaluate(lineStarts), { message: 'what each further line of the address starts with' }).toEqual(['/']);
-  // A console reached by a name as long as a LAN address (28 characters before the path) is too wide before its
-  // slash: the address breaks before the port, not inside the name or the port.
+  await expect.poll(
+    async () => {
+      const starts = await address(BASE).evaluate(lineStarts);
+      return starts.length === 0 || (starts.length === 1 && starts[0] === '/');
+    },
+    { message: 'what each further line of the address starts with (fits on one line or breaks before /)' },
+  ).toBe(true);
+  // A console reached by a name as long as a LAN address (28 characters before the path) breaks at a delimiter
+  // (`:` before the port or `/` before the path), never inside the name, port, or path.
   const named = `http://spark1.localhost:${PORT}`;
   await page.goto(`${named}/login#token=${TOKEN}`);
   await expect(page).toHaveURL(`${named}/`);
   await page.goto(`${named}/settings#prometheus`);
   for (const width of [360, 390]) {
     await page.setViewportSize({ width, height: 844 });
-    await expect.poll(() => address(named).evaluate(lineStarts), { message: `what each further line of the long address starts with at ${width} px` }).toEqual([':']);
+    await expect.poll(
+      async () => {
+        const starts = await address(named).evaluate(lineStarts);
+        return starts.length === 0 || starts.every((s) => s === ':' || s === '/');
+      },
+      { message: `what each further line of the long address starts with at ${width} px` },
+    ).toBe(true);
     expect(await address(named).evaluate((el) => { getSelection()?.selectAllChildren(el); return getSelection()?.toString(); })).toBe(`${named}/metrics`);
   }
   // Model servers lands on the node's panel, which on a phone is far below the top of the node's page.

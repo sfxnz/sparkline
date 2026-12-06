@@ -1,21 +1,24 @@
 // The step between "Serve" and anything starting: the commit that will run, which node gets which rank, every
 // check, and the exact commands per node. Starting sends back the commit shown here, so the console can refuse if
 // the recipe moved in the meantime.
-import { Check as CheckIcon, Copy, Play } from 'lucide-react';
-import { useEffect, useId, useRef, useState } from 'react';
+import { Play } from 'lucide-react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Banner, ProblemBanner } from '../../design/components/Banner';
 import { Button } from '../../design/components/Button';
+import { CommandLine } from '../../design/components/CommandLine';
 import { Dialog } from '../../design/components/Dialog';
+import { FormField } from '../../design/components/FormField';
 import { InlineCode } from '../../design/components/InlineCode';
 import { ProblemState } from '../../design/components/ProblemState';
+import { Select } from '../../design/components/Select';
 import { Skeleton } from '../../design/components/Skeleton';
 import { StatusPill, type Status } from '../../design/components/StatusPill';
-import { useCopy } from '../../design/copy';
 import { ApiError, problemOf, recipesApi } from '../../lib/api';
 import type { Check, PlannedStep, Preflight, Problem, Recipe, Serve } from '../../lib/types';
 import { useQuery } from '../../lib/useQuery';
+import { useCluster } from '../../store/cluster';
 import { useServes } from '../../store/serve';
-import { checkLabel, checkLevel, commandText, commitDate, rankLabel, recipeName, shortSha, sortedChecks, stepLabel, type CheckLevel } from './model';
+import { checkLabel, checkLevel, commandText, commitDate, rankLabel, recipeName, shortSha, sortedChecks, stepLabel, swapAssignmentRank, type CheckLevel } from './model';
 
 export function ServeDialog({ recipe, onClose, onStarted }: { recipe: Recipe; onClose: () => void; onStarted: (serve: Serve) => void }) {
   const name = recipeName(recipe);
@@ -23,9 +26,13 @@ export function ServeDialog({ recipe, onClose, onStarted }: { recipe: Recipe; on
   const [starting, setStarting] = useState(false);
   /** A start the console refused. `conflict` (409): what the dialog showed is no longer what a start would do. */
   const [refused, setRefused] = useState<{ problem: Problem; sha: string; conflict: boolean } | null>(null);
+  const [customAssignments, setCustomAssignments] = useState<{ forPre: Preflight | null; map: Record<string, number> }>({ forPre: null, map: {} });
   const whyId = useId();
   const mountedRef = useRef(true);
   const startReqRef = useRef(0);
+
+  const clusterOrder = useCluster((s) => s.order);
+  const clusterNodes = useCluster((s) => s.nodes);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -38,13 +45,27 @@ export function ServeDialog({ recipe, onClose, onStarted }: { recipe: Recipe; on
 
   const pre = load.state === 'ready' || load.state === 'refresh-failed' ? load.data : null;
   const loadProblem = load.state === 'error' ? problemOf(load.error, `check whether ${name} can start`) : null;
+  const assignments = useMemo(
+    () => (pre ? (customAssignments.forPre === pre ? customAssignments.map : pre.assignments) : {}),
+    [pre, customAssignments],
+  );
+  const eligibleNodes = useMemo(() => {
+    if (!pre) return [];
+    const base = Object.keys(pre.assignments);
+    const surplus = clusterOrder.filter((id) => {
+      if (base.includes(id)) return false;
+      const st = clusterNodes[id]?.status;
+      return st !== 'offline' && st !== 'error';
+    });
+    return [...base, ...surplus];
+  }, [pre, clusterOrder, clusterNodes]);
 
   const start = () => {
     if (!pre || starting) return;
     const reqId = ++startReqRef.current;
     setStarting(true);
     setRefused(null);
-    recipesApi.start({ repo: recipe.repo, sha: pre.sha, assignments: pre.assignments, confirm: true }).then(
+    recipesApi.start({ repo: recipe.repo, sha: pre.sha, assignments, confirm: true }).then(
       (serve) => {
         useServes.getState().upsert([serve]);
         if (!mountedRef.current || reqId !== startReqRef.current) return;
@@ -76,6 +97,7 @@ export function ServeDialog({ recipe, onClose, onStarted }: { recipe: Recipe; on
       title={`Serve ${name}`}
       size="lg"
       className="serve-dialog"
+      busy={starting}
       footer={
         <>
           <p id={whyId} className="serve-dialog__why">{why}</p>
@@ -95,22 +117,43 @@ export function ServeDialog({ recipe, onClose, onStarted }: { recipe: Recipe; on
         {load.state === 'loading' ? (
           <>
             <p className="visually-hidden" role="status">Checking whether {name} can start…</p>
-            <Skeleton height={56} radius={10} />
-            <Skeleton height={120} radius={10} />
-            <Skeleton height={40} radius={10} />
+            <Skeleton height="3.5rem" radius="0.625rem" />
+            <Skeleton height="7.5rem" radius="0.625rem" />
+            <Skeleton height="2.5rem" radius="0.625rem" />
           </>
         ) : loadProblem ? (
           <ProblemState message={loadProblem.message} cause={loadProblem.cause} fix={loadProblem.fix} onRetry={reload} compact as="h3" />
         ) : pre ? (
-          <Plan pre={pre} />
+          <Plan
+            pre={pre}
+            assignments={assignments}
+            eligibleNodes={eligibleNodes}
+            customized={customAssignments.forPre === pre}
+            onSwap={(rank, node) => {
+              setCustomAssignments({ forPre: pre, map: swapAssignmentRank(assignments, rank, node) });
+            }}
+          />
         ) : null}
       </div>
     </Dialog>
   );
 }
 
-function Plan({ pre }: { pre: Preflight }) {
-  const nodes = Object.entries(pre.assignments).sort(([, a], [, b]) => a - b);
+function Plan({
+  pre,
+  assignments,
+  eligibleNodes,
+  customized,
+  onSwap,
+}: {
+  pre: Preflight;
+  assignments: Readonly<Record<string, number>>;
+  eligibleNodes: readonly string[];
+  customized: boolean;
+  onSwap: (rank: number, nextNode: string) => void;
+}) {
+  const nodes = Object.entries(assignments).sort(([, a], [, b]) => a - b);
+  const canSwap = nodes.length > 1 || eligibleNodes.length > nodes.length;
   const failed = pre.checks.filter((c) => !c.ok);
   const blocking = failed.filter((c) => c.blocking).length;
   const warnings = failed.length - blocking;
@@ -146,6 +189,27 @@ function Plan({ pre }: { pre: Preflight }) {
             </li>
           ))}
         </ul>
+        {canSwap ? (
+          <div className="serve-ranks__edit">
+            {nodes.map(([node, rank]) => {
+              const label = `${rankLabel(rank)} (rank ${rank})`;
+              return (
+                <FormField key={rank} label={label} className="serve-ranks__field">
+                  <Select
+                    size="sm"
+                    value={node}
+                    onChange={(e) => { onSwap(rank, e.target.value); }}
+                  >
+                    {eligibleNodes.map((candidate) => (
+                      <option key={candidate} value={candidate}>{candidate}</option>
+                    ))}
+                  </Select>
+                </FormField>
+              );
+            })}
+            {customized ? <p className="serve-sec__text">Assignments updated; starting uses the ranks shown above.</p> : null}
+          </div>
+        ) : null}
       </section>
 
       <section className="serve-sec">
@@ -194,29 +258,19 @@ function CheckRow({ check }: { check: Check }) {
 }
 
 function Commands({ node, steps }: { node: string; steps: readonly PlannedStep[] }) {
-  const { copied, copy } = useCopy();
   const n = steps.filter((s) => s.argv.length).length;
   return (
     <details className="serve-cmds">
       <summary>{node}: {n} {n === 1 ? 'command' : 'commands'}</summary>
-      <span className="visually-hidden" role="status">{copied ? (copied.ok ? `Copied step ${copied.key}` : 'The browser blocked the clipboard') : ''}</span>
       <ol className="serve-cmds__steps">
-        {steps.map((s, i) => {
-          const done = copied?.key === String(i + 1) && copied.ok;
-          return (
-            <li key={i} className="serve-cmds__step">
-              <div className="serve-cmds__head">
-                <span className="serve-cmds__label">{i + 1}. {stepLabel(s)}</span>
-                {s.argv.length ? (
-                  <Button size="sm" variant="ghost" icon={done ? <CheckIcon /> : <Copy />} aria-label={`Copy step ${i + 1} for ${node}`} onClick={() => { copy(String(i + 1), commandText(s.argv)); }}>
-                    {done ? 'Copied' : 'Copy'}
-                  </Button>
-                ) : null}
-              </div>
-              {s.argv.length ? <pre className="serve-cmds__pre">{commandText(s.argv)}</pre> : null}
-            </li>
-          );
-        })}
+        {steps.map((s, i) => (
+          <li key={i} className="serve-cmds__step">
+            <span className="serve-cmds__label">{i + 1}. {stepLabel(s)}</span>
+            {s.argv.length ? (
+              <CommandLine text={commandText(s.argv)} what={`step ${i + 1} for ${node}`} prompt={false} />
+            ) : null}
+          </li>
+        ))}
       </ol>
     </details>
   );

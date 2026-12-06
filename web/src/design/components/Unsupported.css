@@ -14,14 +14,14 @@
   justify-content: center;
   width: 100%;
   height: 100%;
-  min-height: 64px;
+  min-height: 4rem;
   border-radius: var(--radius-sm);
-  border: var(--hairline) dashed var(--separator-strong);
+  border: var(--hairline) dashed var(--control-border);
 }
 .unsupported__label { min-width: 0; }
 .unsupported__detail { white-space: pre-line; }
 .unsupported__detail--lines { white-space: normal; }
-.unsupported__line { display: block; padding-left: 1em; text-indent: -1em; }
+.unsupported__line { display: block; padding-inline-start: 1em; text-indent: -1em; }
 .unsupported__info {
   flex: none;
   display: inline-grid;
@@ -36,3 +36,10 @@
 }
 .unsupported__info:hover { color: var(--text-1); background: var(--fill-2); }
 .unsupported__info svg { width: 0.875rem; height: 0.875rem; }
+
+@media (pointer: coarse), (max-width: 40rem) {
+  .unsupported__info {
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+  }
+}

@@ -22,12 +22,12 @@
 .stat__number {
   font-size: var(--fs-title2);
   line-height: var(--lh-title2);
-  font-weight: 620;
+  font-weight: var(--fw-title2);
   letter-spacing: -0.02em;
   color: var(--text-1);
 }
 .stat--lg .stat__value { min-height: var(--lh-large-title); }
-.stat--lg .stat__number { font-size: var(--fs-large-title); line-height: var(--lh-large-title); font-weight: 650; }
+.stat--lg .stat__number { font-size: var(--fs-large-title); line-height: var(--lh-large-title); font-weight: var(--fw-large-title); }
 .stat__unit {
   font-size: var(--fs-subheadline);
   line-height: var(--lh-subheadline);
@@ -37,16 +37,17 @@
 .stat--lg .stat__unit { font-size: var(--fs-callout); }
 .stat__delta {
   display: inline-flex;
-  align-items: center;
+  align-self: baseline;
+  align-items: baseline;
   gap: 2px;
-  margin-left: var(--space-2);
+  margin-inline-start: var(--space-2);
   font-size: var(--fs-footnote);
   font-weight: 500;
   color: var(--text-2);
   font-variant-numeric: tabular-nums;
 }
-.stat__delta svg { width: 13px; height: 13px; }
-.stat__delta-label { color: var(--text-3); margin-left: 3px; }
+.stat__delta svg { width: 13px; height: 13px; align-self: center; }
+.stat__delta-label { color: var(--text-3); margin-inline-start: 3px; }
 .stat__unsupported { min-height: var(--lh-title2); display: flex; align-items: center; }
 .stat__footer { font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--text-3); }
 /* Not live: text drops to the tertiary colour, which still meets WCAG AA (opacity on text would not); graphics fade. */

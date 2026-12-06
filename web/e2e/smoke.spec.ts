@@ -21,9 +21,9 @@ for (const scheme of ['dark', 'light'] as const) {
       await noBackend(page);
       await page.goto('/');
       await expect(page.locator('html')).toHaveAttribute('data-theme', scheme);
-      await expect(page.getByRole('heading', { level: 1, name: 'Overview' })).toBeVisible();
+      await expect(page.locator('.toolbar__title')).toHaveText('Overview');
       await expect(page.getByRole('navigation', { name: 'Main' })).toBeVisible();
-      await expect(page.getByRole('heading', { name: 'Can’t reach Sparkline' })).toBeVisible();
+      await expect(page.getByRole('heading', { level: 1, name: 'Can’t reach Sparkline' })).toBeVisible();
       await expect(page.getByText('sparkline --demo')).toBeVisible();
       await expect(page.getByRole('button', { name: 'Retry' })).toBeVisible();
       await expect(page.getByRole('status').filter({ hasText: /^(Reconnecting in \d+ s|Reconnecting…)$/ })).toBeVisible();
@@ -43,7 +43,7 @@ for (const scheme of ['dark', 'light'] as const) {
 test('command palette opens with Ctrl+K, filters, and closes with Escape', async ({ page }) => {
   await noBackend(page);
   await page.goto('/');
-  await expect(page.getByRole('heading', { level: 1, name: 'Overview' })).toBeVisible();
+  await expect(page.locator('.toolbar__title')).toHaveText('Overview');
   await page.keyboard.press('Control+k');
   const input = page.getByRole('combobox', { name: /Search views/ });
   await expect(input).toBeFocused();
@@ -102,8 +102,7 @@ test('with a console: hello populates the sidebar and the indicator goes Live', 
   await expect(page.getByText('Demo', { exact: true })).toBeVisible();
   await page.keyboard.press('2');
   await expect(page).toHaveURL(/\/node\/spark2$/);
-  // The page heading stays for assistive tech; the node header is the visible title (shared element with its card).
-  await expect(page.getByRole('heading', { level: 1, name: 'spark2' })).toBeAttached();
-  await expect(page.getByRole('heading', { level: 2, name: 'spark2' })).toBeVisible();
+  // The node header is the primary <h1> (shared element with its card).
+  await expect(page.getByRole('heading', { level: 1, name: 'spark2' })).toBeVisible();
   await expect(page.getByRole('tab', { name: 'Summary' })).toHaveAttribute('aria-selected', 'true');
 });

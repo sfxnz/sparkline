@@ -5,7 +5,7 @@ import { ArrowLeft, CircleCheck, Clock, ClockFading, Play, TriangleAlert } from 
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { Button } from '../../design/components/Button';
-import { Dialog } from '../../design/components/Dialog';
+import { ConfirmDialog, Dialog } from '../../design/components/Dialog';
 import { Select } from '../../design/components/Select';
 import { nodeDisplayStatus, shownNodeStatus, statusLabel } from '../../design/components/StatusPill';
 import { useNow } from '../../design/useNow';
@@ -16,6 +16,7 @@ import type { BenchSpec, NetIfInfo, NodeState, NodeStatus } from '../../lib/type
 import { useCluster } from '../../store/cluster';
 import { useConnection } from '../../store/connection';
 import { liveStore } from '../../store/live';
+import { registerDirtyGuard } from '../../store/ui';
 import { isServing, topGpuProcess, workloadName } from '../shared/workloads';
 import {
   aboutDuration,
@@ -32,6 +33,7 @@ import {
   runnableNodes,
   runSentence,
   splitDescription,
+  stableJson,
   toForm,
   unestimated,
   usesGpu,
@@ -64,6 +66,10 @@ function initialPick(spec: BenchSpec, order: readonly string[], prev?: string[])
   const ok = runnableNodes(spec, order);
   const kept = (prev ?? []).filter((n) => ok.includes(n));
   if (kept.length >= spec.min_nodes) return kept.slice(0, spec.max_nodes ?? kept.length);
+  if (kept.length > 0) {
+    const filled = [...kept, ...ok.filter((n) => !kept.includes(n))];
+    return filled.slice(0, Math.max(1, spec.min_nodes));
+  }
   return ok.slice(0, Math.max(1, spec.min_nodes));
 }
 
@@ -99,16 +105,47 @@ export function ConfigureDialog({ spec, open, onClose, onRun, initialParams, ini
     return shown === 'healthy' || shown === 'unknown' ? '' : statusLabel(shown).toLowerCase();
   }, [stateByNode, consoleLive]);
 
-  const [form, setForm] = useState<FormValues>(() => toForm(spec, { ...defaultParams(spec), ...(initialParams as ParamValues | undefined) }));
-  const [nodes, setNodes] = useState<string[]>(() => initialPick(spec, known, initialNodes));
-  const [gpuChoice, setGpuChoice] = useState<GpuIndex>(() => initialGpuIndex ?? {});
+  const [initialSnap] = useState(() => {
+    const f = toForm(spec, { ...defaultParams(spec), ...(initialParams as ParamValues | undefined) });
+    const n = initialPick(spec, known, initialNodes);
+    const g = initialGpuIndex ?? {};
+    return {
+      form: f,
+      nodes: n,
+      gpuChoice: g,
+      key: stableJson({ form: f, nodes: n, gpuChoice: g }),
+    };
+  });
+  const [form, setForm] = useState<FormValues>(initialSnap.form);
+  const [nodes, setNodes] = useState<string[]>(initialSnap.nodes);
+  const [gpuChoice, setGpuChoice] = useState<GpuIndex>(initialSnap.gpuChoice);
   const [touched, setTouched] = useState(false);
   const [step, setStep] = useState<'configure' | 'review'>('configure');
+  const [discardOpen, setDiscardOpen] = useState(false);
   const backRef = useRef<HTMLButtonElement>(null);
   const reviewRef = useRef<HTMLButtonElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const [invalidNote, setInvalidNote] = useState('');
   const [focusInvalid, setFocusInvalid] = useState(0);
+
+  const modified = useMemo(
+    () => stableJson({ form, nodes, gpuChoice }) !== initialSnap.key,
+    [form, nodes, gpuChoice, initialSnap.key],
+  );
+  const dirty = open && (step === 'review' || modified);
+  const dirtyRef = useRef(dirty);
+  useEffect(() => {
+    dirtyRef.current = dirty;
+  }, [dirty]);
+
+  useEffect(() => {
+    if (!dirty) return;
+    return registerDirtyGuard({
+      id: `bench-config:${spec.id}`,
+      isDirty: () => dirtyRef.current,
+      label: `configuration for ${spec.name}`,
+    });
+  }, [dirty, spec.id, spec.name]);
 
   // After an invalid "Review & run": focus the first field with an error (rendered by now).
   useEffect(() => {
@@ -162,9 +199,18 @@ export function ConfigureDialog({ spec, open, onClose, onRun, initialParams, ini
     setFocusInvalid((k) => k + 1);
   };
 
-  const close = () => {
+  const closeNow = () => {
+    setDiscardOpen(false);
     setStep('configure');
     onClose();
+  };
+
+  const requestClose = () => {
+    if (dirty) {
+      setDiscardOpen(true);
+      return;
+    }
+    closeNow();
   };
 
   const railParam = spec.params.find((p) => p.name === RAIL);
@@ -172,39 +218,44 @@ export function ConfigureDialog({ spec, open, onClose, onRun, initialParams, ini
   const about = splitDescription(spec.description);
 
   return (
-    <Dialog
-      open={open}
-      onClose={close}
-      title={title}
-      size="md"
-      className="bench-config"
-      initialFocus={step === 'review' ? backRef : undefined}
-      description={step === 'configure' ? about.summary : undefined}
-      footer={
-        step === 'configure' ? (
-          <>
-            <span className="bench-config__estimate" aria-live="polite">
-              <Clock aria-hidden="true" />
-              <span>
-                Estimated <strong className="num">{aboutDuration(estimate)}</strong>
+    <>
+      <Dialog
+        open={open}
+        onClose={requestClose}
+        title={title}
+        size="md"
+        className="bench-config"
+        initialFocus={step === 'review' ? backRef : undefined}
+        description={step === 'configure' ? about.summary : undefined}
+        footer={
+          step === 'configure' ? (
+            <>
+              <span className="bench-config__estimate" aria-live="polite">
+                <Clock aria-hidden="true" />
+                <span>
+                  Estimated <strong className="num">{aboutDuration(estimate)}</strong>
+                </span>
+                {estimate === null ? <span className="bench-config__estimate-why">{notDgxSpark(unknownOn)}</span> : null}
               </span>
-              {estimate === null ? <span className="bench-config__estimate-why">{notDgxSpark(unknownOn)}</span> : null}
-            </span>
-            <span className="visually-hidden" role="status">{invalidNote}</span>
-            <Button variant="secondary" onClick={close}>Cancel</Button>
-            <Button ref={reviewRef} variant="primary" onClick={review} aria-disabled={!valid || undefined} className={!valid ? 'is-soft-disabled' : undefined}>
-              Review &amp; run…
-            </Button>
-          </>
-        ) : (
-          <>
-            <Button ref={backRef} variant="ghost" icon={<ArrowLeft />} onClick={() => { setStep('configure'); }} className="bench-config__back">Back</Button>
-            <Button variant="secondary" onClick={close}>Cancel</Button>
-            <Button variant="primary" icon={<Play />} disabled={!valid} onClick={() => { if (values && !nodeError) onRun(pickedNodes, values, gpuIndex); }}>Run benchmark</Button>
-          </>
-        )
-      }
-    >
+              {invalidNote && !valid ? (
+                <span className="ds-error bench-config__err" role="status">{invalidNote}</span>
+              ) : (
+                <span className="visually-hidden" role="status">{invalidNote}</span>
+              )}
+              <Button variant="secondary" onClick={requestClose}>Cancel</Button>
+              <Button ref={reviewRef} variant="primary" onClick={review} aria-disabled={!valid || undefined}>
+                Review &amp; run…
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button ref={backRef} variant="ghost" icon={<ArrowLeft />} onClick={() => { setStep('configure'); }} className="bench-config__back">Back</Button>
+              <Button variant="secondary" onClick={requestClose}>Cancel</Button>
+              <Button variant="primary" icon={<Play />} disabled={!valid} onClick={() => { if (values && !nodeError) onRun(pickedNodes, values, gpuIndex); }}>Run benchmark</Button>
+            </>
+          )
+        }
+      >
       {step === 'configure' ? (
         <div className="bench-config__body" ref={bodyRef}>
           {about.method ? (
@@ -238,7 +289,20 @@ export function ConfigureDialog({ spec, open, onClose, onRun, initialParams, ini
       ) : (
         <Review spec={spec} nodes={pickedNodes} gpuIndex={gpuIndex} gpuOn={gpuOn} values={values ?? {}} estimate={estimate} unknownOn={unknownOn} statusOf={statusOf} />
       )}
-    </Dialog>
+      </Dialog>
+      <ConfirmDialog
+        open={discardOpen}
+        onCancel={() => { setDiscardOpen(false); }}
+        onConfirm={closeNow}
+        title="Discard benchmark changes?"
+        consequences={[
+          step === 'review'
+            ? `leave the review step for ${spec.name} without starting a run`
+            : `discard your parameter or node edits for ${spec.name}`,
+        ]}
+        confirmLabel="Discard changes"
+      />
+    </>
   );
 }
 

@@ -5,7 +5,7 @@
 .tooltip {
   position: absolute;
   left: 50%;
-  z-index: 50;
+  z-index: var(--z-popover);
   width: max-content;
   max-width: 18rem;
   padding: 7px 10px;
@@ -16,9 +16,9 @@
   color: var(--text-1);
   font-size: var(--fs-footnote);
   line-height: var(--lh-footnote);
-  font-weight: 450;
+  font-weight: 400;
   letter-spacing: var(--ls-footnote);
-  text-align: left;
+  text-align: start;
   white-space: normal;
   pointer-events: none;
   opacity: 0;
@@ -29,11 +29,46 @@
     transform var(--dur-fast) var(--ease-out),
     visibility 0s linear var(--dur-fast);
 }
-.tooltip--top { bottom: calc(100% + 8px); }
-.tooltip--bottom { top: calc(100% + 8px); transform: translate(calc(-50% + var(--tt-shift, 0px)), -4px) scale(0.98); }
+.tooltip:not([data-open]) {
+  width: 0;
+  max-width: 0;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+}
+.tooltip[data-placement='top'] {
+  bottom: calc(100% + 8px);
+}
+.tooltip[data-placement='bottom'] {
+  top: calc(100% + 8px);
+  transform: translate(calc(-50% + var(--tt-shift, 0px)), -4px) scale(0.98);
+}
 .tooltip[data-open] {
+  pointer-events: auto;
   opacity: 1;
   visibility: visible;
   transform: translate(calc(-50% + var(--tt-shift, 0px)), 0) scale(1);
   transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out), visibility 0s;
+}
+/* Invisible 8px+ hover bridge between trigger and bubble (WCAG 1.4.13 Hoverable). */
+.tooltip[data-open]::before {
+  content: '';
+  position: absolute;
+  inset-inline: 0;
+  height: 10px;
+  pointer-events: auto;
+}
+.tooltip[data-placement='top'][data-open]::before {
+  top: 100%;
+}
+.tooltip[data-placement='bottom'][data-open]::before {
+  bottom: 100%;
+}
+
+@media (forced-colors: active) {
+  .tooltip {
+    border: 1px solid CanvasText;
+    box-shadow: none;
+  }
 }

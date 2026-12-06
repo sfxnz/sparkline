@@ -22,7 +22,8 @@ async function axeViolations(page: Page) {
 test('overview renders every demo node with a health sentence', async ({ page }) => {
   await page.goto('/');
   await ready(page);
-  await expect(page.getByRole('heading', { level: 1, name: 'Overview' })).toBeVisible();
+  await expect(page.locator('.toolbar__title')).toHaveText('Overview');
+  await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
   for (const id of ['spark1', 'spark2', 'spark3']) {
     await expect(page.getByRole("link", { name: new RegExp(`^${id}\\b.*open node details`) })).toBeVisible();
   }
@@ -127,12 +128,13 @@ test('lazy chunks that fail to load leave the rest of the overview working', asy
   await page.goto('/');
   await ready(page);
   await expect.poll(() => aborted).toBe(2);
-  await expect(page.getByRole('heading', { level: 1, name: 'Overview' })).toBeVisible();
+  await expect(page.locator('.toolbar__title')).toHaveText('Overview');
+  await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
   await expect(page.getByRole('link', { name: /^spark1\b.*open node details/ })).toBeVisible();
   await expect(page.getByRole('region', { name: 'GPU activity' })).toContainText('The GPU activity panel couldn’t be displayed');
   await page.keyboard.press('Control+k');
   await expect(page.getByRole('combobox', { name: /Search views/ })).toHaveCount(0);
-  await expect(page.getByRole('heading', { level: 1, name: 'Overview' })).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
   const html = page.locator('html');
   const flipped = (await html.getAttribute('data-theme')) === 'dark' ? 'light' : 'dark';
   await page.keyboard.press('t');

@@ -19,18 +19,22 @@ interface EventsStore {
 
 const sortNewest = (a: Event, b: Event) => b.ts - a.ts || b.id - a.id;
 
-/** Two copies of one event: acked and resolved only ever move forward, so keep the most advanced state. */
-export function mergeEvent(a: Event, b: Event): Event {
-  return { ...a, ...b, acked: a.acked || b.acked, resolved_ts: b.resolved_ts ?? a.resolved_ts };
+/** Two copies of one event: `incoming` updates fields over `existing`, while `acked` and `resolved_ts` move forward monotonically. */
+export function mergeEvent(existing: Event, incoming: Event): Event {
+  const resolved_ts =
+    existing.resolved_ts != null && incoming.resolved_ts != null
+      ? Math.max(existing.resolved_ts, incoming.resolved_ts)
+      : (incoming.resolved_ts ?? existing.resolved_ts);
+  return { ...existing, ...incoming, acked: existing.acked || incoming.acked, resolved_ts };
 }
 
 /** Union by id (newest first): /api/v1/events can arrive after the stream already delivered some events. */
 export function mergeEvents(current: readonly Event[], fetched: readonly Event[]): Event[] {
   const byId = new Map<number, Event>();
-  for (const e of fetched) byId.set(e.id, e);
+  for (const f of fetched) byId.set(f.id, f);
   for (const e of current) {
     const f = byId.get(e.id);
-    byId.set(e.id, f ? mergeEvent(f, e) : e);
+    byId.set(e.id, f ? mergeEvent(e, f) : e);
   }
   return [...byId.values()].sort(sortNewest);
 }

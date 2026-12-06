@@ -1,5 +1,5 @@
 import type { Event } from '../../lib/types';
-import { dayKey, filterEvents, groupByDay, linkRecoveries, NO_FILTERS, openAlerts } from './model';
+import { dayKey, filterEvents, groupByDay, isFiltered, linkRecoveries, NO_FILTERS, openAlerts, parseTimelineParams, timelineParamPatch } from './model';
 
 const ev = (id: number, patch: Partial<Event> = {}): Event => ({
   id, ts: 1_000 + id, node_id: 'spark1', severity: 'warning', kind: 'alert', rule_id: 'r', title: `e${id}`, detail: '', metric: 'gpu0.temp_c', value: null, resolved_ts: null, acked: false, ...patch,
@@ -13,12 +13,37 @@ describe('openAlerts', () => {
 });
 
 describe('filterEvents', () => {
-  it('filters by node, severity and kind together', () => {
-    const list = [ev(1), ev(2, { node_id: 'spark2' }), ev(3, { severity: 'info', kind: 'recovered' })];
+  it('filters by node, severity, kind and search query together', () => {
+    const list = [
+      ev(1, { title: 'GPU temperature high', detail: '82 °C on gpu0', metric: 'gpu0.temp_c' }),
+      ev(2, { node_id: 'spark2', title: 'Memory pressure', detail: 'swap active', metric: 'mem.swap_used' }),
+      ev(3, { severity: 'info', kind: 'recovered', title: 'GPU temperature normal' }),
+    ];
     expect(filterEvents(list, NO_FILTERS)).toHaveLength(3);
     expect(filterEvents(list, { ...NO_FILTERS, node: 'spark2' }).map((e) => e.id)).toEqual([2]);
     expect(filterEvents(list, { node: 'spark1', severity: 'info', kind: 'recovered' }).map((e) => e.id)).toEqual([3]);
     expect(filterEvents(list, { ...NO_FILTERS, kind: 'node' })).toEqual([]);
+    expect(filterEvents(list, { ...NO_FILTERS, q: 'pressure' }).map((e) => e.id)).toEqual([2]);
+    expect(filterEvents(list, { ...NO_FILTERS, q: 'GPU0.TEMP_C' }).map((e) => e.id)).toEqual([1, 3]);
+    expect(isFiltered({ ...NO_FILTERS, q: '  ' })).toBe(false);
+    expect(isFiltered({ ...NO_FILTERS, q: 'temp' })).toBe(true);
+  });
+
+  it('parses and serializes timeline URL parameters safely', () => {
+    expect(parseTimelineParams('?node=spark2&severity=critical&kind=alert&q=thermal&event=42')).toEqual({
+      filters: { node: 'spark2', severity: 'critical', kind: 'alert', q: 'thermal' },
+      eventId: 42,
+    });
+    expect(parseTimelineParams('?severity=bogus&kind=nope&event=-5')).toEqual({
+      filters: NO_FILTERS,
+      eventId: null,
+    });
+    expect(timelineParamPatch({ node: 'spark1', severity: 'all', kind: 'bench', q: 'run' })).toEqual({
+      node: 'spark1',
+      severity: null,
+      kind: 'bench',
+      q: 'run',
+    });
   });
 });
 

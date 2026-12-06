@@ -6,23 +6,23 @@
   gap: var(--space-2);
   padding: var(--space-10) var(--space-6);
   max-width: 34rem;
-  margin: 0 auto;
+  margin-inline: auto;
 }
 .state--compact { padding: var(--space-6) var(--space-4); gap: 6px; }
 .state__glyph {
   display: grid;
   place-items: center;
-  width: 48px;
-  height: 48px;
-  margin-bottom: var(--space-2);
+  width: 3rem;
+  height: 3rem;
+  margin-block-end: var(--space-2);
   border-radius: var(--radius-md);
   background: var(--fill-1);
   border: var(--hairline) solid var(--separator);
   color: var(--text-2);
 }
-.state__glyph svg { width: 22px; height: 22px; }
-.state--compact .state__glyph { width: 36px; height: 36px; border-radius: var(--radius-sm); margin-bottom: 2px; }
-.state--compact .state__glyph svg { width: 18px; height: 18px; }
+.state__glyph svg { width: 1.375rem; height: 1.375rem; }
+.state--compact .state__glyph { width: 2.25rem; height: 2.25rem; border-radius: var(--radius-sm); margin-block-end: 2px; }
+.state--compact .state__glyph svg { width: 1.125rem; height: 1.125rem; }
 .state__glyph--problem { color: var(--warn); background: var(--warn-bg); border-color: transparent; }
 .state__title {
   font-size: var(--fs-title3);
@@ -36,9 +36,9 @@
 /* Never wider than the state: a centred item wider than its box is cut off on both sides (a snippet on a phone). */
 .state__copy { font-size: var(--fs-callout); line-height: var(--lh-callout); color: var(--text-2); text-wrap: pretty; max-width: min(28rem, 100%); }
 .state--compact .state__copy { font-size: var(--fs-footnote); line-height: var(--lh-footnote); }
-.state__actions { display: flex; gap: var(--space-2); margin-top: var(--space-3); }
-.state--compact .state__actions { margin-top: var(--space-1); }
-.state__footnote { font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--text-3); margin-top: var(--space-1); }
+.state__actions { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--space-2); margin-block-start: var(--space-3); }
+.state--compact .state__actions { margin-block-start: var(--space-1); }
+.state__footnote { font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--text-3); margin-block-start: var(--space-1); max-width: 100%; }
 
 .state__details {
   display: grid;
@@ -49,9 +49,45 @@
   border-radius: var(--radius-md);
   background: var(--fill-1);
   border: var(--hairline) solid var(--separator);
-  text-align: left;
+  text-align: start;
 }
-.state--compact .state__details { padding: var(--space-3); gap: var(--space-2); margin-top: var(--space-2); }
-.state__details dt { font-size: var(--fs-caption); line-height: var(--lh-caption); font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-3); margin-bottom: 3px; }
+.state--compact .state__details { padding: var(--space-3); gap: var(--space-2); margin-block-start: var(--space-2); }
+.state__details dt { font-size: var(--fs-caption); line-height: var(--lh-caption); font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-3); margin-block-end: 3px; }
 .state__details dd { margin: 0; font-size: var(--fs-callout); line-height: var(--lh-callout); color: var(--text-1); }
 .state--compact .state__details dd { font-size: var(--fs-footnote); line-height: var(--lh-footnote); }
+
+.state__error-extra {
+  display: grid;
+  gap: var(--space-2);
+  justify-items: center;
+  width: 100%;
+}
+.state__tech {
+  width: 100%;
+  max-width: 28rem;
+  text-align: start;
+  border-radius: var(--radius-sm);
+  border: var(--hairline) solid var(--separator);
+  background: var(--fill-1);
+  padding: var(--space-2) var(--space-3);
+}
+.state__tech summary {
+  cursor: pointer;
+  color: var(--text-2);
+  font-weight: 500;
+}
+.state__tech-body {
+  display: grid;
+  gap: var(--space-2);
+  margin-block-start: var(--space-2);
+  overflow-x: auto;
+}
+.state__tech-stack {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-caption);
+  line-height: var(--lh-caption);
+  color: var(--text-3);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

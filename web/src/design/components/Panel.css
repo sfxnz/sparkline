@@ -8,20 +8,31 @@
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: var(--space-3);
   padding: var(--space-4) var(--space-5) 0;
-  min-height: 52px;
+  min-height: 3.25rem;
 }
-.panel__titles { min-width: 0; display: grid; gap: 2px; }
+.panel__titles { min-width: 0; flex: 1 1 auto; display: grid; gap: 2px; }
 .panel__title {
   font-size: var(--fs-headline);
   line-height: var(--lh-headline);
   font-weight: var(--fw-headline);
   letter-spacing: var(--ls-headline);
   color: var(--text-1);
+  text-wrap: balance;
 }
-.panel__subtitle { font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--text-2); }
-.panel__actions { display: flex; align-items: center; gap: var(--space-1); flex: none; margin: -4px -6px 0 0; }
+.panel__subtitle { font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--text-2); text-wrap: pretty; }
+.panel__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-block: -4px 0;
+  margin-inline: 0 -6px;
+}
 .panel__body { padding: var(--space-4) var(--space-5) var(--space-5); flex: 1; min-height: 0; }
 .panel--flush .panel__body { padding: var(--space-2) 0 0; }
 /* Content panels sit over the smooth ambient background, where a backdrop blur is visually indistinguishable from

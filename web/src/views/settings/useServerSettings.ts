@@ -78,6 +78,7 @@ export function useSectionForm(
   fields: readonly SettingsKey[],
   saveFields: SaveSection,
   onDirtyChange?: (dirty: boolean) => void,
+  onSaved?: () => void,
 ) {
   const [draft, setDraft] = useState<Draft>(() => toDraft(current));
   const draftRef = useRef<Draft>(draft);
@@ -85,6 +86,11 @@ export function useSectionForm(
   const [touched, setTouched] = useState(false);
   const mountedRef = useRef(true);
   const prevCurrentRef = useRef(current);
+  const onSavedRef = useRef(onSaved);
+
+  useEffect(() => {
+    onSavedRef.current = onSaved;
+  }, [onSaved]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -161,6 +167,7 @@ export function useSectionForm(
       if (!editedInFlight) {
         setTouched(false);
         setStatus({ kind: 'saved' });
+        onSavedRef.current?.();
       } else {
         setStatus({ kind: 'idle' });
       }

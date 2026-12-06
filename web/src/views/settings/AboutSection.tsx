@@ -2,11 +2,13 @@ import { Compass, LogOut } from 'lucide-react';
 import { useState } from 'react';
 import { useLocation } from 'wouter';
 import { paths } from '../../app/routes';
+import { Badge } from '../../design/components/Badge';
 import { Button } from '../../design/components/Button';
 import { Panel } from '../../design/components/Panel';
 import { ProblemBanner } from '../../design/components/ProblemBanner';
 import { StatusPill, nodeDisplayStatus } from '../../design/components/StatusPill';
 import { Table, type Column } from '../../design/components/Table';
+import { useToast } from '../../design/components/Toast';
 import { api, problemOf } from '../../lib/api';
 import { DASH } from '../../lib/format';
 import { guideStage, isNewNode } from '../../lib/onboarding';
@@ -27,7 +29,7 @@ const COLUMNS: readonly Column<NodeState>[] = [
   { id: 'kernel', header: 'Kernel', render: (n) => (n.info ? <code className="set-code">{n.info.kernel}</code> : DASH) },
 ];
 
-export function AboutSection() {
+export function AboutSection({ highlighted }: { highlighted?: boolean }) {
   const version = useCluster((s) => s.cluster?.version);
   const demo = useCluster((s) => s.cluster?.demo ?? false);
   const order = useCluster((s) => s.order);
@@ -35,8 +37,33 @@ export function AboutSection() {
   const rows = order.map((id) => nodes[id]).filter((n): n is NodeState => n !== undefined);
   const onboarding = useCluster((s) => s.onboarding);
   const [, navigate] = useLocation();
+  const { toast } = useToast();
   const [signingOut, setSigningOut] = useState(false);
+  const [reopening, setReopening] = useState(false);
   const [error, setError] = useState<ReturnType<typeof problemOf> | null>(null);
+
+  const openGuide = async () => {
+    if (reopening) return;
+    const wasFinished = useCluster.getState().onboarding?.finished != null;
+    setReopening(true);
+    setError(null);
+    try {
+      await reopenGuide();
+      if (wasFinished && useCluster.getState().onboarding?.finished != null) {
+        const prob = problemOf(new Error('The console did not save the guide change.'), 'reopen the getting-started guide');
+        setError(prob);
+        toast({ title: 'Could not reopen guide', description: prob.message, tone: 'crit', assertive: true });
+        return;
+      }
+      navigate(paths.overview);
+    } catch (e) {
+      const prob = problemOf(e, 'reopen the getting-started guide');
+      setError(prob);
+      toast({ title: 'Could not reopen guide', description: prob.message, tone: 'crit', assertive: true });
+    } finally {
+      setReopening(false);
+    }
+  };
 
   const signOut = async () => {
     setSigningOut(true);
@@ -52,12 +79,17 @@ export function AboutSection() {
   };
 
   return (
-    <Panel title="About" subtitle="Versions reported by the console and each node’s agent.">
+    <Panel
+      id="about"
+      className={highlighted ? 'set-panel--highlight' : undefined}
+      title="About"
+      subtitle="Versions reported by the console and each node’s agent."
+    >
       <div className="set-rows">
         <SettingRow id="set-version" title="Sparkline" description={demo ? 'Running with simulated telemetry (sparkline --demo). Nothing here touches real hardware.' : 'Console and web app.'}>
           <span className="set-version">
             <span className="num t-headline">{version ? `v${version}` : DASH}</span>
-            {demo ? <span className="set-demo">Demo</span> : null}
+            {demo ? <Badge tone="accent" size="sm" className="set-demo">Demo</Badge> : null}
           </span>
         </SettingRow>
         <div className="set-table">
@@ -71,7 +103,14 @@ export function AboutSection() {
               ? 'The short guide to what Sparkline does. It was put away for everyone who uses this console. Open it again on the overview.'
               : 'The short guide to what Sparkline does. It is open on the overview.'}
           >
-            <Button size="sm" variant="secondary" icon={<Compass />} onClick={() => { void reopenGuide(); navigate(paths.overview); }}>
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<Compass />}
+              disabled={reopening}
+              aria-busy={reopening || undefined}
+              onClick={() => { void openGuide(); }}
+            >
               Open getting started
             </Button>
           </SettingRow>

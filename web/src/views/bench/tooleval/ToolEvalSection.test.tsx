@@ -1,7 +1,8 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { announce } from '../../../design/components/LiveAnnouncer';
 import type { BenchRun, NodeBenchState } from '../../../lib/types';
+import { useBench } from '../../../store/bench';
 import { run as benchRun } from '../fixtures';
 import { evalRun, FIXTURES, NOW } from './fixtures';
 import { ToolEvalSection } from './ToolEvalSection';
@@ -13,6 +14,11 @@ vi.mock('../../../design/components/LiveAnnouncer', async (importActual) => ({
 
 beforeEach(() => {
   vi.mocked(announce).mockClear();
+  useBench.setState({ runs: {}, trialSnapshots: {} });
+});
+
+afterEach(() => {
+  useBench.setState({ runs: {}, trialSnapshots: {} });
 });
 
 const show = (run: BenchRun) => render(<ToolEvalSection run={run} spec={undefined} />);
@@ -363,5 +369,46 @@ describe('several trials', () => {
     expect(trials).toHaveTextContent('Trial 3 of 5 · stoppedMean 85.5 ± 3.5 · 2 of 5 finished');
     expect(within(trials).getByRole('img', { name: /^Score per trial on a 0 to 100 scale: trial 1 88%, trial 2 83%; trial 3 stopped; 2 still to run; mean 85\.5$/ })).toBeInTheDocument();
     expect(screen.getByText(/69 scenarios finished of 69 · each one’s latest trial/)).toBeInTheDocument();
+  });
+
+  it('makes ScenarioDialog trial pills interactive, switching captured trials or explaining historical fallback', () => {
+    // 1. Historical run where only trial 8 detail was saved by server: clicking Trial 1 shows honest fallback + return button.
+    const histRun = FIXTURES.trialsDone();
+    const view1 = show(histRun);
+    fireEvent.click(screen.getByRole('button', { name: 'Direct Specialist Match' }));
+    const dlg1 = screen.getByRole('dialog', { name: 'TC-01 · Direct Specialist Match' });
+    const t8Btn = within(dlg1).getByRole('button', { name: /^Trial 8/ });
+    const t1Btn = within(dlg1).getByRole('button', { name: /^Trial 1/ });
+    expect(t8Btn).toHaveAttribute('aria-pressed', 'true');
+    expect(t1Btn).toHaveAttribute('aria-pressed', 'false');
+
+    fireEvent.click(t1Btn);
+    expect(t1Btn).toHaveAttribute('aria-pressed', 'true');
+    expect(t8Btn).toHaveAttribute('aria-pressed', 'false');
+    expect(within(dlg1).getByText(/This historical run only saved the verdict, tool calls, and trace for trial 8/)).toBeInTheDocument();
+    fireEvent.click(within(dlg1).getByRole('button', { name: 'View trial 8' }));
+    expect(t8Btn).toHaveAttribute('aria-pressed', 'true');
+    view1.unmount();
+
+    // 2. Run with captured trial_records: clicking Trial 1 switches verdict, tool calls, and trace.
+    const withTrials = withRecord(histRun, 'TC-01', {
+      trial_records: {
+        1: {
+          trial: 1,
+          verdict: 'fail',
+          summary: 'Trial 1 used web_search fallback.',
+          tool_calls: ['web_search(query=weather Berlin)'],
+          trace: 'Trace captured in trial 1',
+          s: 2.4,
+        },
+      },
+    });
+    show(withTrials);
+    fireEvent.click(screen.getByRole('button', { name: 'Direct Specialist Match' }));
+    const dlg2 = screen.getByRole('dialog', { name: 'TC-01 · Direct Specialist Match' });
+    fireEvent.click(within(dlg2).getByRole('button', { name: /^Trial 1/ }));
+    expect(within(dlg2).getByText('Trial 1 used web_search fallback.')).toBeInTheDocument();
+    expect(within(dlg2).getByText('web_search(query=weather Berlin)')).toBeInTheDocument();
+    expect(within(dlg2).getByText('Trace captured in trial 1')).toBeInTheDocument();
   });
 });

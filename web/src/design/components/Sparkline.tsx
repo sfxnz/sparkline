@@ -43,7 +43,7 @@ export function sparkX(d: Data, i: number, w: number): number {
   return (i / Math.max(1, n - 1)) * (w - 2) + 1;
 }
 
-/** Small canvas line chart: DPR-aware, tactile hover readout, keyboard focusable with a text summary. */
+/** Small canvas line chart: DPR-aware, tactile hover readout, keyboard focusable with a text summary and SR scrub readout. */
 export function Sparkline({ label, format, values, ts, source, store = liveStore, height = 40, min, max }: Props) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -56,17 +56,32 @@ export function Sparkline({ label, format, values, ts, source, store = liveStore
   const rectRef = useRef<DOMRect | null>(null);
   const formatRef = useRef(format);
   const [summary, setSummary] = useState('');
+  const [scrubAnnouncement, setScrubAnnouncement] = useState<{ text: string; n: number }>({ text: '', n: 0 });
   const themeVersion = useThemeVersion();
 
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
     const w = width.current;
+    const readout = readoutRef.current;
+    const { values: vs } = data.current;
+    const c = cursor.current;
+    const cv = c === null ? null : vs[c];
+
+    if (readout) {
+      if (c !== null && cv != null) {
+        const t = data.current.ts[c];
+        readout.textContent = t !== undefined ? `${formatRef.current(cv)} · ${formatAgo(t, serverNow())}` : formatRef.current(cv);
+        readout.dataset.visible = 'true';
+      } else {
+        delete readout.dataset.visible;
+      }
+    }
+
     if (!canvas || !w) return;
     const ctx = setupCanvas(canvas, w, height);
     if (!ctx) return;
     const theme = readChartTheme();
     const color = theme.series[0] ?? '#7286ff';
-    const { values: vs } = data.current;
     const n = vs.length;
     const s = summarize(vs);
     if (n < 2 || s.min === null || s.max === null) return;
@@ -115,9 +130,6 @@ export function Sparkline({ label, format, values, ts, source, store = liveStore
     }
     flush();
 
-    const c = cursor.current;
-    const cv = c === null ? null : vs[c];
-    const readout = readoutRef.current;
     if (c !== null && cv != null) {
       const px = x(c);
       ctx.strokeStyle = theme.separator;
@@ -133,13 +145,6 @@ export function Sparkline({ label, format, values, ts, source, store = liveStore
       ctx.lineWidth = 2;
       ctx.strokeStyle = theme.surface;
       ctx.stroke();
-      if (readout) {
-        const t = data.current.ts[c];
-        readout.textContent = t !== undefined ? `${formatRef.current(cv)} · ${formatAgo(t, serverNow())}` : formatRef.current(cv);
-        readout.dataset.visible = 'true';
-      }
-    } else if (readout) {
-      delete readout.dataset.visible;
     }
   }, [height, min, max]);
 
@@ -242,7 +247,7 @@ export function Sparkline({ label, format, values, ts, source, store = liveStore
   // Size + DPR.
   useEffect(() => {
     const el = wrapRef.current;
-    if (!el) return;
+    if (!el || typeof ResizeObserver !== 'function') return;
     const ro = new ResizeObserver((entries) => {
       width.current = entries[0]?.contentRect.width ?? el.clientWidth;
       rectRef.current = null;
@@ -288,17 +293,36 @@ export function Sparkline({ label, format, values, ts, source, store = liveStore
   const onLeave = () => {
     rectRef.current = null;
     setCursorAt(null);
+    setScrubAnnouncement((s) => (s.text ? { text: '', n: s.n } : s));
     draw();
   };
   const onKeyDown = (e: KeyboardEvent) => {
     const n = data.current.values.length;
     if (!n) return;
     const c = cursor.current ?? n - 1;
-    const next = e.key === 'ArrowLeft' ? Math.max(0, c - 1) : e.key === 'ArrowRight' ? Math.min(n - 1, c + 1) : e.key === 'Home' ? 0 : e.key === 'End' ? n - 1 : e.key === 'Escape' ? null : undefined;
+    const rtl = wrapRef.current ? getComputedStyle(wrapRef.current).direction === 'rtl' : false;
+    const stepLeft = rtl ? Math.min(n - 1, c + 1) : Math.max(0, c - 1);
+    const stepRight = rtl ? Math.max(0, c - 1) : Math.min(n - 1, c + 1);
+    const next =
+      e.key === 'ArrowLeft' ? stepLeft
+      : e.key === 'ArrowRight' ? stepRight
+      : e.key === 'Home' ? 0
+      : e.key === 'End' ? n - 1
+      : e.key === 'Escape' ? null
+      : undefined;
     if (next === undefined) return;
     e.preventDefault();
     setCursorAt(next);
     draw();
+    if (next === null) {
+      setScrubAnnouncement((s) => (s.text ? { text: '', n: s.n } : s));
+      return;
+    }
+    const v = data.current.values[next];
+    const t = data.current.ts[next];
+    const valueText = v != null && !Number.isNaN(v) ? formatRef.current(v) : 'No data';
+    const liveText = t !== undefined ? `${valueText}, ${formatAgo(t, serverNow())}` : valueText;
+    setScrubAnnouncement((s) => ({ text: liveText, n: s.n + 1 }));
   };
 
   return (
@@ -322,6 +346,9 @@ export function Sparkline({ label, format, values, ts, source, store = liveStore
     >
       <canvas ref={canvasRef} className="sparkline__canvas" style={{ height }} />
       <div ref={readoutRef} className="sparkline__readout" aria-hidden="true" />
+      <div className="visually-hidden" aria-live="polite" aria-atomic="true">
+        <span key={scrubAnnouncement.n}>{scrubAnnouncement.text}</span>
+      </div>
     </div>
   );
 }

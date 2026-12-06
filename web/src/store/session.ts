@@ -55,8 +55,27 @@ export function dispatch(msg: WsMessage): void {
       void seedLive([...known], liveStore, 900, () => sessionGeneration === gen);
       void loadEvents(); // every (re)connect: events raised while disconnected are back-filled too
       // Reconcile bench/serve stores on reconnect if already populated (avoids extra boot fetches when empty).
-      if (Object.keys(useBench.getState().runs).length > 0) {
-        void benchApi.runs().then((runs) => { if (sessionGeneration === gen) useBench.getState().upsertMany(runs); }, () => undefined);
+      const benchRuns = useBench.getState().runs;
+      if (Object.keys(benchRuns).length > 0) {
+        const prevActiveIds = new Set(
+          Object.values(benchRuns)
+            .filter((r) => r.status === 'queued' || r.status === 'running')
+            .map((r) => r.id),
+        );
+        void benchApi.runs().then((runs) => {
+          if (sessionGeneration !== gen) return;
+          useBench.getState().upsertMany(runs);
+          const curRuns = useBench.getState().runs;
+          const toRefresh = new Set<string>(prevActiveIds);
+          for (const r of Object.values(curRuns)) {
+            if (r.status === 'queued' || r.status === 'running') toRefresh.add(r.id);
+          }
+          for (const id of toRefresh) {
+            void benchApi.run(id).then((detail) => {
+              if (sessionGeneration === gen) useBench.getState().upsert(detail);
+            }, () => undefined);
+          }
+        }, () => undefined);
       }
       if (Object.keys(useServes.getState().serves).length > 0) {
         void recipesApi.serves().then((serves) => { if (sessionGeneration === gen) useServes.getState().upsert(serves); }, () => undefined);
@@ -123,17 +142,125 @@ export function loadEvents(): Promise<void> {
   );
 }
 
+export const AUTH_CHANNEL_NAME = 'sparkline.auth';
+
+const TAB_ID =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+
+type AuthSyncEvent = { type: 'signed-in' | 'signed-out'; tabId?: string; ts?: number; nonce?: number };
+
 let socket: ReconnectingSocket | null = null;
 let offUnauthorized: (() => void) | null = null;
+let authChannel: BroadcastChannel | null = null;
+let authStorageFallbackActive = false;
+let wasUnauthorized = false;
 
 const handleOffline = () => {
   socket?.markOffline();
 };
 
+function handleAuthSyncMessage(raw: unknown): void {
+  if (!raw || typeof raw !== 'object') return;
+  const msg = raw as Partial<AuthSyncEvent>;
+  if (msg.tabId && msg.tabId === TAB_ID) return;
+  if (msg.type === 'signed-out') {
+    if (socket) {
+      socket.markUnauthorized();
+    } else {
+      wasUnauthorized = true;
+      useConnection.setState({
+        status: 'unauthorized',
+        everLive: useConnection.getState().everLive,
+        retryAt: null,
+        attempts: 0,
+        lastError: null,
+      });
+    }
+    notifySessionChange();
+  } else if (msg.type === 'signed-in') {
+    if (socket?.getState().status === 'unauthorized' || useConnection.getState().status === 'unauthorized') {
+      wasUnauthorized = false;
+      retryConnection();
+    }
+  }
+}
+
+function onAuthStorage(ev: StorageEvent): void {
+  if (ev.key !== AUTH_CHANNEL_NAME || !ev.newValue) return;
+  try {
+    handleAuthSyncMessage(JSON.parse(ev.newValue));
+  } catch {
+    /* ignore malformed storage payload */
+  }
+}
+
+function stopAuthSync(): void {
+  if (authChannel) {
+    try {
+      authChannel.close();
+    } catch {
+      /* already closed */
+    }
+    authChannel = null;
+  }
+  if (authStorageFallbackActive && typeof window !== 'undefined') {
+    window.removeEventListener('storage', onAuthStorage);
+    authStorageFallbackActive = false;
+  }
+}
+
+function startAuthSync(): void {
+  stopAuthSync();
+  if (typeof BroadcastChannel === 'function') {
+    try {
+      const ch = new BroadcastChannel(AUTH_CHANNEL_NAME);
+      ch.onmessage = (ev) => { handleAuthSyncMessage(ev.data); };
+      authChannel = ch;
+      return;
+    } catch {
+      /* fall through to localStorage fallback */
+    }
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('storage', onAuthStorage);
+    authStorageFallbackActive = true;
+  }
+}
+
+export function broadcastAuth(type: 'signed-in' | 'signed-out'): void {
+  const payload: AuthSyncEvent = { type, tabId: TAB_ID, ts: Date.now(), nonce: Math.random() };
+  if (authChannel) {
+    try {
+      authChannel.postMessage(payload);
+      return;
+    } catch {
+      /* fall through */
+    }
+  }
+  if (typeof BroadcastChannel === 'function') {
+    try {
+      const ch = new BroadcastChannel(AUTH_CHANNEL_NAME);
+      ch.postMessage(payload);
+      ch.close();
+      return;
+    } catch {
+      /* fall through to localStorage fallback */
+    }
+  }
+  try {
+    localStorage.setItem(AUTH_CHANNEL_NAME, JSON.stringify(payload));
+  } catch {
+    /* private mode / blocked storage */
+  }
+}
+
 export function startSession(): ReconnectingSocket {
   if (socket) return socket;
   const s = new ReconnectingSocket({ url: () => streamUrl(), checkAuth, onMessage: dispatch });
   let lost = false;
+  wasUnauthorized = s.getState().status === 'unauthorized';
   s.subscribe((state) => {
     // Announce the live -> lost transition and the recovery once each; the countdown itself stays silent.
     if (!lost && useConnection.getState().status === 'live' && (state.status === 'reconnecting' || state.status === 'offline')) {
@@ -143,10 +270,17 @@ export function startSession(): ReconnectingSocket {
       lost = false;
       announce('Reconnected to Sparkline.', 'warning'); // 'info' is filtered by the announcer
     }
+    if (state.status === 'unauthorized') {
+      wasUnauthorized = true;
+    } else if (state.status === 'live' && wasUnauthorized) {
+      wasUnauthorized = false;
+      broadcastAuth('signed-in');
+    }
     useConnection.setState(state);
   });
   socket = s;
   offUnauthorized = onUnauthorized(() => { s.markUnauthorized(); });
+  startAuthSync();
   window.addEventListener('online', retryConnection);
   window.addEventListener('offline', handleOffline);
   s.start();
@@ -158,6 +292,9 @@ export function retryConnection(): void {
 }
 
 export function stopSession(): void {
+  wasUnauthorized = false;
+  broadcastAuth('signed-out');
+  stopAuthSync();
   sessionGeneration++;
   eventsRequest++;
   if (eventsRetry) {

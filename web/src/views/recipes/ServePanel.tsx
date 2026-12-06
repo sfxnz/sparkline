@@ -1,14 +1,16 @@
 // One serve: what it is doing on each node, live from the stream's store, the address to send requests to once it
 // answers, its log tail, and Stop.
-import { Check, Copy, ScrollText, Square } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Gauge, ScrollText, Square } from 'lucide-react';
+import { useMemo, useRef, useState, useEffect } from 'react';
+import { Link } from 'wouter';
+import { Badge } from '../../design/components/Badge';
 import { Button } from '../../design/components/Button';
+import { CommandLine } from '../../design/components/CommandLine';
 import { ConfirmDialog } from '../../design/components/Dialog';
 import { Panel } from '../../design/components/Panel';
 import { ProblemBanner } from '../../design/components/ProblemBanner';
 import { ProblemState } from '../../design/components/ProblemState';
 import { StatusPill } from '../../design/components/StatusPill';
-import { useCopy } from '../../design/copy';
 import { useNow } from '../../design/useNow';
 import { problemOf, recipesApi } from '../../lib/api';
 import { andList, formatAgo } from '../../lib/format';
@@ -30,7 +32,6 @@ export function ServePanel({ serve }: { serve: Serve }) {
   const [confirming, setConfirming] = useState(false);
   const [stopSent, setStopSent] = useState(false);
   const [problem, setProblem] = useState<Problem | null>(null);
-  const { copied, copy } = useCopy();
 
   const look = STATUS_LOOK[serve.status];
   const nodes = useMemo(() => Object.values(serve.nodes).sort((a, b) => a.rank - b.rank), [serve.nodes]);
@@ -60,6 +61,7 @@ export function ServePanel({ serve }: { serve: Serve }) {
       className="serve"
       actions={
         <>
+          <Badge tone="neutral" size="sm">port {serve.port}</Badge>
           <ServeStatusPill status={serve.status} finishedTs={serve.finished_ts} />
           {isActive(serve.status) ? (
             <Button variant="destructive" size="sm" icon={<Square />} disabled={!canStop || stopping} onClick={() => { setConfirming(true); }} aria-label={stopping ? undefined : `Stop ${serve.name}`}>
@@ -81,13 +83,15 @@ export function ServePanel({ serve }: { serve: Serve }) {
         ) : null}
 
         {serve.status === 'serving' ? (
-          <div className="serve__address">
-            <span className="serve__address-k">Send requests to</span>
-            <code>{address}</code>
-            <Button size="sm" variant="ghost" icon={copied?.ok ? <Check /> : <Copy />} onClick={() => { copy('address', address); }} aria-label={copied?.ok ? undefined : 'Copy the address'}>
-              {copied?.ok ? 'Copied' : 'Copy'}
-            </Button>
-            <span className="visually-hidden" role="status">{copied ? (copied.ok ? 'Copied the address' : 'The browser blocked the clipboard') : ''}</span>
+          <div className="serve__endpoint">
+            <div className="serve__address">
+              <span className="serve__address-k">Send requests to</span>
+              <CommandLine text={address} what="the address" prompt={false} />
+            </div>
+            <Link href={`/benchmarks?configure=1&node=${encodeURIComponent(serve.head)}`} className="btn btn--secondary btn--sm">
+              <span className="btn__icon" aria-hidden="true"><Gauge /></span>
+              Run benchmark
+            </Link>
           </div>
         ) : null}
 

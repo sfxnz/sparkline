@@ -119,4 +119,17 @@ describe('ModelServersPanel', () => {
   it('is absent for a silent node that never sent a sample', () => {
     expect(open(null, { status: 'offline' })).toBeNull();
   });
+
+  it('links running model servers to /benchmarks?configure=1&node=<nodeId> and /fit, omitting stopped servers', () => {
+    open({});
+    const readyCard = screen.getByRole('region', { name: 'Model server on port 8000' });
+    const benchLink = within(readyCard).getByRole('link', { name: 'Run benchmark' });
+    expect(benchLink).toHaveAttribute('href', `/benchmarks?configure=1&node=${NODE}`);
+    const fitLink = within(readyCard).getByRole('link', { name: 'Check fit' });
+    expect(fitLink).toHaveAttribute('href', `/fit?repo=Qwen3-32B&node=${NODE}`);
+
+    const downCard = screen.getByRole('region', { name: 'Model server on port 9931' });
+    expect(within(downCard).queryByRole('link', { name: 'Run benchmark' })).not.toBeInTheDocument();
+    expect(within(downCard).queryByRole('link', { name: 'Check fit' })).not.toBeInTheDocument();
+  });
 });

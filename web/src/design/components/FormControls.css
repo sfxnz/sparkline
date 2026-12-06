@@ -4,20 +4,25 @@
 .ds-switch {
   --w: 2.375rem;
   --h: 1.375rem;
+  --switch-dir: 1;
   position: relative;
   flex: none;
   width: var(--w);
   height: var(--h);
   padding: 0;
-  border: var(--hairline) solid var(--separator-strong);
+  border: var(--hairline) solid var(--control-border);
   border-radius: var(--radius-full);
   background: var(--fill-3);
   transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
 }
+:dir(rtl) .ds-switch,
+[dir='rtl'] .ds-switch {
+  --switch-dir: -1;
+}
 .ds-switch__knob {
   position: absolute;
-  top: 2px;
-  left: 2px;
+  inset-block-start: 2px;
+  inset-inline-start: 2px;
   width: calc(var(--h) - 6px);
   height: calc(var(--h) - 6px);
   border-radius: 50%;
@@ -26,9 +31,106 @@
   transition: transform var(--dur-base) var(--ease-out);
 }
 .ds-switch[aria-checked='true'] { background: var(--accent-fill); border-color: transparent; }
-.ds-switch[aria-checked='true'] .ds-switch__knob { transform: translateX(calc(var(--w) - var(--h))); }
+.ds-switch[aria-checked='true'] .ds-switch__knob { transform: translateX(calc(var(--switch-dir) * (var(--w) - var(--h)))); }
 .ds-switch:disabled { opacity: 0.45; cursor: not-allowed; }
 .ds-switch:focus-visible { border-radius: var(--radius-full); }
+
+/* ------------------------------------------------------------------ checkbox */
+.ds-checkbox-wrap {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.ds-checkbox-wrap.is-disabled { opacity: 0.45; }
+.ds-checkbox {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  cursor: pointer;
+  user-select: none;
+  min-width: 0;
+}
+.ds-checkbox-wrap.is-disabled .ds-checkbox { cursor: not-allowed; }
+.ds-checkbox__control {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 1.125rem;
+  height: 1.125rem;
+  margin-block-start: 0.125rem;
+}
+.ds-checkbox__input {
+  appearance: none;
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  border-radius: var(--radius-xs);
+  border: var(--hairline) solid var(--control-border);
+  background: var(--fill-1);
+  cursor: inherit;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
+}
+.ds-checkbox__input:hover:not(:disabled) { background: var(--fill-2); }
+.ds-checkbox__input:checked,
+.ds-checkbox__input:indeterminate {
+  background: var(--accent-fill);
+  border-color: var(--accent-fill);
+}
+.ds-checkbox__input:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 1px var(--focus-ring), 0 0 0 4px var(--accent-soft);
+}
+.ds-checkbox__mark {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--text-on-accent);
+  pointer-events: none;
+  opacity: 0;
+  transform: scale(0.8);
+  transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+}
+.ds-checkbox__mark svg { width: 0.8125rem; height: 0.8125rem; }
+.ds-checkbox__input:checked:not(:indeterminate) ~ .ds-checkbox__mark--check { opacity: 1; transform: scale(1); }
+.ds-checkbox__input:indeterminate ~ .ds-checkbox__mark--indeterminate { opacity: 1; transform: scale(1); }
+.ds-checkbox__label { font-size: var(--fs-callout); line-height: var(--lh-callout); color: var(--text-1); }
+.ds-checkbox__hint {
+  font-size: var(--fs-footnote);
+  line-height: var(--lh-footnote);
+  color: var(--text-3);
+  padding-inline-start: calc(1.125rem + var(--space-2));
+}
+
+/* ------------------------------------------------------------------ form field */
+.ds-formfield {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.ds-formfield__label {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-1);
+  font-size: var(--fs-callout);
+  line-height: var(--lh-callout);
+  font-weight: 600;
+  color: var(--text-1);
+}
+.ds-formfield__req { color: var(--crit-text); }
+.ds-formfield__control { display: grid; min-width: 0; }
+.ds-formfield__hint {
+  margin: 0;
+  font-size: var(--fs-footnote);
+  line-height: var(--lh-footnote);
+  color: var(--text-3);
+}
 
 /* ------------------------------------------------------------------ select */
 .ds-select { position: relative; display: inline-flex; align-items: center; min-width: 0; }
@@ -37,9 +139,10 @@
   min-height: 2rem;
   width: 100%;
   min-width: 0;
-  padding: 0 1.75rem 0 var(--space-3);
+  padding-block: 0;
+  padding-inline: var(--space-3) 1.75rem;
   border-radius: var(--radius-sm);
-  border: var(--hairline) solid var(--separator-strong);
+  border: var(--hairline) solid var(--control-border);
   background: var(--fill-1);
   color: var(--text-1);
   font-size: var(--fs-callout);
@@ -48,25 +151,30 @@
   transition: border-color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
 }
 .ds-select select:hover { background: var(--fill-2); }
-.ds-select select:focus-visible { outline: none; border-color: var(--focus-ring); box-shadow: 0 0 0 1px var(--focus-ring), 0 0 0 4px var(--accent-soft); }
+.ds-select select:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 1px var(--focus-ring), 0 0 0 4px var(--accent-soft);
+}
 .ds-select select option { background: var(--surface-3); color: var(--text-1); }
-.ds-select--sm select { min-height: 1.75rem; font-size: var(--fs-footnote); padding-left: var(--space-2); border-radius: var(--radius-ctl); }
-.ds-select__icon { position: absolute; right: 8px; width: 13px; height: 13px; color: var(--text-3); pointer-events: none; }
+.ds-select--sm select { min-height: 1.75rem; font-size: var(--fs-footnote); padding-inline-start: var(--space-2); border-radius: var(--radius-ctl); }
+.ds-select__icon { position: absolute; inset-inline-end: 8px; width: 13px; height: 13px; color: var(--text-3); pointer-events: none; }
 
 /* ------------------------------------------------------------------ number field with unit */
 .ds-numfield { display: inline-flex; flex-direction: column; gap: 4px; min-width: 0; }
 .ds-field { display: inline-flex; align-items: center; position: relative; min-width: 0; }
-.ds-field .input { min-height: 2rem; font-size: var(--fs-callout); font-variant-numeric: tabular-nums; text-align: right; }
+.ds-field .input { min-height: 2rem; font-size: var(--fs-callout); font-variant-numeric: tabular-nums; text-align: end; }
 .ds-field__unit {
   position: absolute;
-  right: var(--space-3);
+  inset-inline-end: var(--space-3);
   font-size: var(--fs-footnote);
   color: var(--text-2);
   pointer-events: none;
 }
-.ds-field--unit .input { padding-right: 2.6rem; }
-.ds-error { font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--crit-text); display: flex; gap: 4px; align-items: flex-start; }
-.ds-error svg { width: 13px; height: 13px; flex: none; margin-top: 2px; }
+.ds-field--unit .input { padding-inline-end: 2.6rem; }
+.ds-error { font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--crit-text); display: flex; gap: 4px; align-items: flex-start; margin: 0; }
+.ds-error svg { width: 13px; height: 13px; flex: none; margin-block-start: 2px; }
 
 /* ------------------------------------------------------------------ inline banner */
 .ds-banner {
@@ -81,7 +189,79 @@
   font-size: var(--fs-callout);
   line-height: var(--lh-callout);
 }
-.ds-banner > svg { width: 18px; height: 18px; color: var(--tone); margin-top: 1px; }
+.ds-banner > svg { width: 18px; height: 18px; color: var(--tone); margin-block-start: 1px; }
 .ds-banner__title { font-weight: 600; color: var(--text-1); }
-.ds-banner__text { color: var(--text-2); font-size: var(--fs-footnote); line-height: var(--lh-footnote); margin-top: 2px; }
+.ds-banner__text { color: var(--text-2); font-size: var(--fs-footnote); line-height: var(--lh-footnote); margin-block-start: 2px; }
 .ds-banner__action { align-self: center; }
+
+@media (pointer: coarse), (max-width: 40rem) {
+  .ds-switch::after {
+    content: '';
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 2.75rem;
+    height: 2.75rem;
+    min-width: 44px;
+    min-height: 44px;
+    transform: translate(-50%, -50%);
+  }
+  .ds-checkbox {
+    min-height: 2.75rem;
+    align-items: center;
+  }
+  .ds-checkbox__control {
+    margin-block-start: 0;
+  }
+  .ds-checkbox__control::after {
+    content: '';
+    position: absolute;
+    inset: -0.8125rem;
+  }
+  .ds-select select,
+  .ds-select--sm select,
+  .ds-field .input {
+    min-height: 2.75rem;
+  }
+}
+
+@media (forced-colors: active) {
+  .ds-switch {
+    border: 2px solid ButtonText;
+    background: Canvas;
+  }
+  .ds-switch[aria-checked='true'] {
+    background: Highlight;
+    border-color: Highlight;
+  }
+  .ds-switch__knob {
+    background: ButtonText;
+  }
+  .ds-switch[aria-checked='true'] .ds-switch__knob {
+    background: HighlightText;
+  }
+  .ds-checkbox__input {
+    border: 2px solid ButtonText;
+    background: Canvas;
+  }
+  .ds-checkbox__input:checked,
+  .ds-checkbox__input:indeterminate {
+    background: Highlight;
+    border-color: Highlight;
+  }
+  .ds-checkbox__mark {
+    color: HighlightText;
+  }
+  .ds-checkbox__input:focus-visible {
+    outline-color: Highlight;
+  }
+  .ds-select select {
+    border: 1px solid ButtonText;
+  }
+  .ds-select select:focus-visible {
+    outline-color: Highlight;
+  }
+  .ds-banner {
+    border: 1px solid CanvasText;
+  }
+}

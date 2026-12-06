@@ -14,13 +14,16 @@ import { usePrefs } from '../store/prefs';
 import { useServes } from '../store/serve';
 import { liveStore } from '../store/live';
 import { dispatch } from '../store/session';
-import { useUi } from '../store/ui';
+import { registerDirtyGuard, resolveDirtyPrompt, useUi } from '../store/ui';
 import { serve } from '../views/recipes/fixtures';
 import { CommandPaletteSlot, useGlobalShortcuts } from './App';
 import { CommandPalette } from './CommandPalette';
 import { ConnectionIndicator, connectionLabel } from './ConnectionIndicator';
 import { problemCopy } from './ConnectionProblem';
 import { loginErrorCopy } from './Login';
+import { Shell, clearScrollHistoryForTests } from './Shell';
+import { ShortcutsHelp } from './ShortcutsHelp';
+import { useStaleBuild } from './staleBuild';
 import { documentTitle, isNodeRouteActive, pageKey, pageTitle } from './routes';
 
 const cluster: ClusterState = {
@@ -360,5 +363,309 @@ describe('CommandPaletteSlot', () => {
     expect(usePrefs.getState().theme).toBe(themeBefore);
 
     act(() => { useUi.getState().setPalette(false); });
+  });
+
+  it('updates aria-expanded, skips the listbox on Tab, closes via Cancel, and shows a recoverable Banner on chunk error', async () => {
+    const user = userEvent.setup();
+    useUi.getState().setPalette(false);
+    useCluster.getState().setHello(cluster);
+    render(
+      <Router hook={memoryLocation({ path: '/' }).hook}>
+        <CommandPalette />
+      </Router>,
+    );
+    act(() => { useUi.getState().setPalette(true); });
+    const input = screen.getByRole('combobox', { name: /Search views/ });
+    expect(input).toHaveAttribute('aria-expanded', 'true');
+
+    const listbox = screen.getByRole('listbox', { name: 'Results' });
+    expect(listbox).toHaveAttribute('tabindex', '-1');
+
+    // Tab moves straight from input to Cancel button without stopping on the listbox.
+    await user.tab();
+    const cancel = screen.getByRole('button', { name: 'Cancel' });
+    expect(cancel).toHaveFocus();
+
+    // Typing a non-matching query sets aria-expanded="false".
+    await user.click(input);
+    await user.type(input, 'zzzznotfound');
+    expect(input).toHaveAttribute('aria-expanded', 'false');
+
+    // Clicking Cancel closes the palette.
+    await user.click(cancel);
+    expect(useUi.getState().paletteOpen).toBe(false);
+  });
+
+  it('surfaces a recoverable Banner when user-initiated palette load fails and retries cleanly', async () => {
+    const user = userEvent.setup();
+    useUi.getState().setPalette(false);
+    useCluster.getState().setHello(cluster);
+    let attempt = 0;
+    const load = vi.fn(() => {
+      attempt++;
+      return attempt < 3 ? Promise.reject(new Error('network error')) : Promise.resolve(CommandPalette);
+    });
+    render(
+      <Router hook={memoryLocation({ path: '/' }).hook}>
+        <CommandPaletteSlot load={load} />
+      </Router>,
+    );
+    await waitFor(() => { expect(load).toHaveBeenCalledTimes(1); });
+    // Initial background preload failure must not flash an error banner.
+    expect(screen.queryByText('Couldn’t open command palette')).toBeNull();
+
+    // User opens palette and chunk fails: banner appears.
+    act(() => { useUi.getState().setPalette(true); });
+    expect(await screen.findByText('Couldn’t open command palette')).toBeInTheDocument();
+
+    // Retry succeeds and clears the error banner.
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByRole('combobox', { name: /Search views/ })).toBeInTheDocument();
+    expect(screen.queryByText('Couldn’t open command palette')).toBeNull();
+    act(() => { useUi.getState().setPalette(false); });
+  });
+
+  it('guards both go() and act-guide navigation with confirmDiscardIfDirty when dirty', async () => {
+    const user = userEvent.setup();
+    useUi.getState().setPalette(false);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(() =>
+      Promise.resolve(new Response(JSON.stringify({ started: 1, finished: null, reopened: true, seen: [] }), { status: 200, headers: { 'content-type': 'application/json' } })));
+    useCluster.getState().setHello({ ...cluster, onboarding: { started: 1, finished: 2, reopened: false, seen: [] } });
+    const loc = memoryLocation({ path: '/settings', record: true });
+
+    render(
+      <Router hook={loc.hook}>
+        <CommandPalette />
+      </Router>,
+    );
+
+    const unregister = registerDirtyGuard({ id: 'palette-dirty', isDirty: () => true, label: 'Settings' });
+    try {
+      // go() route command is gated by dirty prompt.
+      act(() => { useUi.getState().setPalette(true); });
+      await user.type(screen.getByRole('combobox', { name: /Search views/ }), 'alerts');
+      await user.keyboard('{Enter}');
+      expect(loc.history.at(-1)).toBe('/settings');
+      expect(useUi.getState().dirtyPrompt.open).toBe(true);
+      act(() => { resolveDirtyPrompt(false); });
+      expect(loc.history.at(-1)).toBe('/settings');
+
+      // act-guide is also gated by dirty prompt until confirmed.
+      act(() => { useUi.getState().setPalette(true); });
+      await user.type(screen.getByRole('combobox', { name: /Search views/ }), 'getting started');
+      await user.keyboard('{Enter}');
+      expect(loc.history.at(-1)).toBe('/settings');
+      expect(useUi.getState().dirtyPrompt.open).toBe(true);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      act(() => { resolveDirtyPrompt(true); });
+      expect(loc.history.at(-1)).toBe('/');
+      await waitFor(() => {
+        expect(fetchSpy).toHaveBeenCalledWith('/api/v1/onboarding', expect.objectContaining({ method: 'PUT' }));
+      });
+    } finally {
+      unregister();
+      fetchSpy.mockRestore();
+      useUi.setState({ guideWanted: false });
+    }
+  });
+});
+
+describe('global shortcuts and dirty guard', () => {
+  it('supports g c, g f, /, armedChord feedback, and dirty-guard confirmation', async () => {
+    const user = userEvent.setup();
+    useUi.getState().setPalette(false);
+    useUi.getState().setHelp(false);
+    usePrefs.getState().set({ singleKeyShortcuts: true });
+    useCluster.getState().setHello(cluster);
+
+    function Harness() {
+      useGlobalShortcuts();
+      return <ShortcutsHelp />;
+    }
+
+    const loc = memoryLocation({ path: '/', record: true });
+    render(
+      <Router hook={loc.hook}>
+        <Harness />
+      </Router>,
+    );
+
+    await user.keyboard('g');
+    expect(useUi.getState().armedChord).toBe('g');
+    await user.keyboard('c');
+    expect(useUi.getState().armedChord).toBeNull();
+    expect(loc.history.at(-1)).toBe('/recommendations');
+
+    await user.keyboard('gf');
+    expect(loc.history.at(-1)).toBe('/fit');
+
+    await user.keyboard('/');
+    expect(useUi.getState().modal).toBe('palette');
+    act(() => { useUi.getState().setPalette(false); });
+
+    await user.keyboard('?');
+    expect(screen.getByRole('dialog', { name: 'Keyboard shortcuts' })).toBeInTheDocument();
+    expect(screen.getByText('Go to Recommendations')).toBeInTheDocument();
+    expect(screen.getByText('Go to Will it fit?')).toBeInTheDocument();
+    act(() => { useUi.getState().setHelp(false); });
+
+    const unregister = registerDirtyGuard({ id: 'test-dirty', isDirty: () => true, label: 'Alert rules' });
+    await user.keyboard('go');
+    // Blocked while dirtyPrompt is open.
+    expect(loc.history.at(-1)).toBe('/fit');
+    expect(useUi.getState().dirtyPrompt.open).toBe(true);
+    act(() => { resolveDirtyPrompt(true); });
+    expect(loc.history.at(-1)).toBe('/');
+    unregister();
+  });
+});
+
+describe('Shell', () => {
+  afterEach(() => {
+    clearScrollHistoryForTests();
+    useStaleBuild.setState({ staleDetected: false, reason: null, failures: 0 });
+    vi.restoreAllMocks();
+  });
+
+  it('uses <Link> for brand and Wall mode, omits <h1> from toolbar, renders <h1> on ConnectionProblem, and guards dirty link clicks', async () => {
+    const user = userEvent.setup();
+    useConnection.setState({ status: 'reconnecting', everLive: false, retryAt: null, attempts: 1, lastError: 'unreachable' });
+    useCluster.getState().setHello(cluster);
+    const loc = memoryLocation({ path: '/settings', record: true });
+
+    render(
+      <Router hook={loc.hook}>
+        <Shell />
+      </Router>,
+    );
+
+    // Brand and Wall mode are genuine navigation links.
+    expect(screen.getByRole('link', { name: /Sparkline/ })).toHaveAttribute('href', '/');
+    expect(screen.getByRole('link', { name: 'Wall mode' })).toHaveAttribute('href', '/wall');
+
+    // Toolbar displays title visually without emitting <h1>; ConnectionProblem owns the page <h1>.
+    const headings = screen.getAllByRole('heading', { level: 1 });
+    expect(headings).toHaveLength(1);
+    expect(headings[0]).toHaveTextContent('Can’t reach Sparkline');
+
+    // Armed chord hint and stale-build recovery banner render cleanly.
+    act(() => {
+      useUi.getState().setArmedChord('g');
+      useStaleBuild.setState({ staleDetected: true, reason: 'fresh', failures: 1 });
+    });
+    expect(screen.getByText(/then o · a · b · c · f · r · s/)).toBeInTheDocument();
+    expect(screen.getByText('A newer version of Sparkline is available')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(screen.queryByText('A newer version of Sparkline is available')).toBeNull();
+    act(() => { useUi.getState().setArmedChord(null); });
+
+    // Clicking sidebar link while dirty opens ConfirmDialog and waits for confirmation.
+    const unregister = registerDirtyGuard({ id: 'settings-dirty', isDirty: () => true, label: 'Settings' });
+    await user.click(screen.getByRole('link', { name: 'Alerts' }));
+    expect(screen.getByRole('dialog', { name: 'Discard unsaved changes?' })).toBeInTheDocument();
+    expect(loc.history.at(-1)).toBe('/settings');
+
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(loc.history.at(-1)).toBe('/settings');
+
+    await user.click(screen.getByRole('link', { name: 'Alerts' }));
+    await user.click(screen.getByRole('button', { name: 'Discard changes' }));
+    expect(loc.history.at(-1)).toBe('/alerts');
+    unregister();
+  });
+
+  it('restores scroll position on popstate Back and resets scroll on push navigation', () => {
+    useConnection.setState({ status: 'reconnecting', everLive: false, retryAt: null, attempts: 1, lastError: 'unreachable' });
+    useCluster.getState().setHello(cluster);
+    let scrollYValue = 0;
+    Object.defineProperty(window, 'scrollY', { configurable: true, get: () => scrollYValue });
+    const scrollToSpy = vi.spyOn(window, 'scrollTo').mockImplementation((_x, y) => {
+      if (typeof y === 'number') scrollYValue = y;
+    });
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb: FrameRequestCallback) => {
+      cb(0);
+      return 1;
+    });
+
+    try {
+      const loc = memoryLocation({ path: '/', record: true });
+      const view = render(
+        <Router hook={loc.hook}>
+          <Shell />
+        </Router>,
+      );
+
+      // Simulate scrolling down on '/'.
+      scrollYValue = 420;
+      act(() => { window.dispatchEvent(new Event('scroll')); });
+
+      // Forward push navigation to '/alerts' resets scroll to 0.
+      act(() => { loc.navigate('/alerts'); });
+      view.rerender(
+        <Router hook={loc.hook}>
+          <Shell />
+        </Router>,
+      );
+      expect(scrollToSpy).toHaveBeenCalledWith(0, 0);
+      expect(scrollYValue).toBe(0);
+
+      // Simulate Back (popstate) returning to '/' -> restores 420.
+      act(() => {
+        window.dispatchEvent(new PopStateEvent('popstate'));
+        loc.navigate('/');
+      });
+      view.rerender(
+        <Router hook={loc.hook}>
+          <Shell />
+        </Router>,
+      );
+      expect(scrollToSpy).toHaveBeenCalledWith(0, 420);
+      expect(scrollYValue).toBe(420);
+    } finally {
+      rafSpy.mockRestore();
+    }
+  });
+
+  it('auto-collapses sidebar at 200% root font scaling on 1440x900 and switches to mobile drawer at 1280x800', () => {
+    useConnection.setState({ status: 'reconnecting', everLive: false, retryAt: null, attempts: 1, lastError: 'unreachable' });
+    useCluster.getState().setHello(cluster);
+    usePrefs.getState().set({ sidebarCollapsed: false });
+    const origWidth = window.innerWidth;
+    const origFontSize = document.documentElement.style.fontSize;
+
+    try {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1440 });
+      document.documentElement.style.fontSize = '100%';
+      const { container } = render(
+        <Router hook={memoryLocation({ path: '/' }).hook}>
+          <Shell />
+        </Router>,
+      );
+
+      const shellEl = container.querySelector('.shell');
+      expect(shellEl).not.toHaveClass('shell--collapsed');
+      expect(shellEl).not.toHaveClass('shell--mobile');
+
+      // 1440px / 32px (200% root font) = 45rem <= 61.5rem -> collapses sidebar without mobile drawer.
+      act(() => {
+        document.documentElement.style.fontSize = '200%';
+        window.dispatchEvent(new Event('resize'));
+      });
+      expect(shellEl).toHaveClass('shell--collapsed');
+      expect(shellEl).toHaveClass('shell--compact');
+      expect(shellEl).not.toHaveClass('shell--mobile');
+
+      // 1280px / 32px (200% root font) = 40rem <= 40rem -> mobile drawer + menu toggle.
+      act(() => {
+        Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+        window.dispatchEvent(new Event('resize'));
+      });
+      expect(shellEl).toHaveClass('shell--mobile');
+      expect(screen.getByRole('button', { name: 'Open navigation menu' })).toBeInTheDocument();
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origWidth });
+      document.documentElement.style.fontSize = origFontSize;
+    }
   });
 });

@@ -1,15 +1,27 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useBench } from '../../store/bench';
 import { useCluster } from '../../store/cluster';
 import { useConnection } from '../../store/connection';
+import { hasUnsavedChanges } from '../../store/ui';
+import Benchmarks from '../Benchmarks';
+import { Compare } from './Compare';
 import { ConfigureDialog } from './ConfigureDialog';
-import { LLM, MATMUL, RDMA, result } from './fixtures';
+import { LLM, MATMUL, RDMA, result, run } from './fixtures';
 import { History } from './History';
 import { Availability, DeltaBadge } from './parts';
 import { deltaLook } from './model';
 
 beforeEach(() => {
+  window.history.replaceState(null, '', '/');
+  useBench.setState({ runs: {}, trialSnapshots: {} });
   useCluster.setState({ order: ['spark1', 'spark2', 'spark3'], nodes: {} });
+});
+
+afterEach(() => {
+  window.history.replaceState(null, '', '/');
+  useBench.setState({ runs: {}, trialSnapshots: {} });
+  vi.unstubAllGlobals();
 });
 
 describe('ConfigureDialog', () => {
@@ -157,5 +169,86 @@ describe('DeltaBadge', () => {
     render(<DeltaBadge delta={deltaLook(r.value, r.baseline, r.better, 5)} />);
     expect(screen.queryByText('Regression')).toBeNull();
     expect(screen.getByText(', better')).toBeInTheDocument();
+  });
+});
+
+describe('M10 landmarks, URL deep-linking, and ConfigureDialog dirty guard', () => {
+  it('renders semantic <h1> landmarks on /benchmarks and /benchmarks/compare', () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) =>
+        Promise.resolve(
+          new Response(JSON.stringify(url.includes('/catalog') ? [MATMUL] : []), { status: 200, headers: { 'content-type': 'application/json' } }),
+        ),
+      ),
+    );
+    const home = render(<Benchmarks />);
+    expect(screen.getByRole('heading', { level: 1, name: 'Benchmarks' })).toBeInTheDocument();
+    home.unmount();
+
+    window.history.replaceState(null, '', '/benchmarks/compare?ids=r1');
+    const few = render(<Compare />);
+    expect(screen.getByRole('heading', { level: 1, name: 'Compare benchmark runs' })).toBeInTheDocument();
+    few.unmount();
+
+    window.history.replaceState(null, '', '/benchmarks/compare?ids=r1,r2');
+    render(<Compare />);
+    expect(screen.getByRole('heading', { level: 1, name: 'Compare 2 runs' })).toBeInTheDocument();
+  });
+
+  it('opens ConfigureDialog from ?configure=1&node=spark2 and opens RunView from ?run=<id>', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) => {
+        if (url.includes('/catalog')) {
+          return Promise.resolve(new Response(JSON.stringify([MATMUL]), { status: 200, headers: { 'content-type': 'application/json' } }));
+        }
+        return Promise.resolve(new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } }));
+      }),
+    );
+    window.history.replaceState(null, '', '/benchmarks?configure=1&node=spark2');
+    const view = render(<Benchmarks />);
+    await waitFor(() => { expect(screen.getByRole('dialog', { name: 'Configure GPU matmul' })).toBeInTheDocument(); });
+    expect(screen.getByRole('checkbox', { name: /spark2/ })).toBeChecked();
+    view.unmount();
+
+    const r = run({ id: 'r-deep', bench_id: 'gpu-matmul', status: 'succeeded' });
+    useBench.setState({ runs: { 'r-deep': r } });
+    window.history.replaceState(null, '', '/benchmarks?run=r-deep');
+    render(<Benchmarks />);
+    expect(screen.getByRole('heading', { level: 1, name: /GPU matmul|gpu-matmul/ })).toBeInTheDocument();
+  });
+
+  it('warns before discarding modified or step-2 edits and shows visible validation without .is-soft-disabled', () => {
+    const onClose = vi.fn();
+    render(<ConfigureDialog spec={MATMUL} open onClose={onClose} onRun={() => undefined} />);
+
+    // Unedited Cancel closes immediately without a discard confirmation.
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    onClose.mockClear();
+
+    // Invalid input does not apply .is-soft-disabled and renders visible validation feedback.
+    const iterations = screen.getByLabelText('Iterations');
+    fireEvent.change(iterations, { target: { value: '9999' } });
+    const reviewBtn = screen.getByRole('button', { name: /Review & run/ });
+    expect(reviewBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(reviewBtn).not.toHaveClass('is-soft-disabled');
+    fireEvent.click(reviewBtn);
+    expect(screen.getByText('Fix 1 field to continue.')).toHaveClass('bench-config__err');
+
+    // Dirty guard is registered; closing prompts Discard benchmark changes?.
+    expect(hasUnsavedChanges()).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    const confirm = screen.getByRole('dialog', { name: 'Discard benchmark changes?' });
+    expect(confirm).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Dismissing confirmation keeps editing; confirming discards.
+    fireEvent.click(within(confirm).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog', { name: 'Discard benchmark changes?' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }));
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

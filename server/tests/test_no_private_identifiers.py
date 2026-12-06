@@ -176,7 +176,7 @@ def test_nul_separated_text_is_scanned_by_line():
 def test_binary_is_scanned_by_printable_runs_without_ipv6():
     blob = (
         b"\x89PNG\r\n\x1a\n\x00\xff/home/someone/projects/x\x00\x9cbox.tail1234ab.ts.net\xfe"
-        b"\x01lan 10.1.2.3\x02/ho\x03ab::cd:ef\x04"
+        b"\x01lan 10.1.2.3\x02/ho\x03ab::cd:ef\x04ffFBBbbb\x05"
     )
     text, binary = text_of(blob)
     assert binary

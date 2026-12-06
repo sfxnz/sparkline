@@ -8,6 +8,7 @@ import { Panel } from '../../design/components/Panel';
 import { ProblemState } from '../../design/components/ProblemState';
 import { Skeleton } from '../../design/components/Skeleton';
 import { useNow } from '../../design/useNow';
+import { updateSearchParams } from '../../lib/prefs';
 import type { BenchRun, BenchSpec, Problem } from '../../lib/types';
 import { useBench } from '../../store/bench';
 import { serverNow } from '../../store/cluster';
@@ -36,25 +37,38 @@ export function Home() {
   const q = new URLSearchParams(search);
   const configureId = q.get('configure');
   const fromId = q.get('from');
+  const nodeParam = q.get('node');
+  const benchParam = q.get('bench');
   const [picked, setPicked] = useState<{ spec: BenchSpec; key: number } | null>(null);
 
   // Narrow subscription: only watch the single `?from=` run if present in the URL.
   const from = useBench((s) => (fromId ? s.runs[fromId] : undefined));
 
-  // ?configure=<id>[&from=<run>] (Run again) opens the dialog as long as it is in the URL; closing drops it.
+  // ?configure=<id>|1[&node=<id>][&from=<run>] opens the dialog as long as it is in the URL; closing drops configure/from.
   // If `from` is requested and the run list is still loading, wait until it settles so ConfigureDialog mounts once
   // with the initial values rather than remounting mid-edit.
-  const wantedSpec = configureId ? specs.find((s) => s.id === configureId) : undefined;
+  const wantedSpec =
+    configureId === '1' || configureId === 'true'
+      ? (benchParam ? specs.find((s) => s.id === benchParam) : undefined)
+        ?? (nodeParam ? specs.find((s) => s.availability[nodeParam] === null) : undefined)
+        ?? specs.find((s) => s.id === 'gpu-matmul')
+        ?? specs[0]
+      : configureId
+        ? specs.find((s) => s.id === configureId)
+        : undefined;
   const waitingForFrom = !!fromId && !from && list.state === 'loading';
   const dialog =
     picked ??
     (wantedSpec && !waitingForFrom
-      ? { spec: wantedSpec, from, key: `url:${wantedSpec.id}|${fromId ?? ''}` }
+      ? { spec: wantedSpec, from, key: `url:${wantedSpec.id}|${fromId ?? ''}|${nodeParam ?? ''}` }
       : null);
 
   const closeDialog = () => {
     setPicked(null);
-    if (wantedSpec) navigate(location, { replace: true });
+    if (wantedSpec) {
+      const nextSearch = updateSearchParams({ configure: null, from: null }, search);
+      navigate(`${location}${nextSearch}`, { replace: true });
+    }
   };
 
   const open = useCallback((spec: BenchSpec) => {
@@ -76,6 +90,7 @@ export function Home() {
 
   return (
     <div className="view bench-home">
+      <h1 className="visually-hidden">Benchmarks</h1>
       <header className="bench-intro">
         <p className="bench-intro__text">
           Whitelisted, parameter-checked benchmarks for the cluster. Each one says how long it takes and how hard it
@@ -104,7 +119,7 @@ export function Home() {
           spec={dialog.spec}
           open
           initialParams={'from' in dialog && dialog.from?.bench_id === dialog.spec.id ? dialog.from.params : undefined}
-          initialNodes={'from' in dialog ? dialog.from?.nodes : undefined}
+          initialNodes={'from' in dialog ? (dialog.from?.nodes ?? (nodeParam ? [nodeParam] : undefined)) : undefined}
           initialGpuIndex={'from' in dialog ? dialog.from?.gpu_index : undefined}
           onClose={closeDialog}
           onRun={(nodes, params, gpuIndex) => {

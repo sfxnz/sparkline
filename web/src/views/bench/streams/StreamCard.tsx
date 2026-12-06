@@ -1,12 +1,15 @@
 // One concurrent request as a card: slot, state, live tokens/s, the text it is writing (reasoning muted above the
 // answer, newest line at the bottom), and tokens against the output limit. A card is a button: it opens the stream
 // large in a dialog that stays live. Text types itself (typewriter.ts); everything else re-renders with the snapshot.
-import { CircleX } from 'lucide-react';
-import type { CSSProperties } from 'react';
+import { Check, CircleX, Copy, Pause, Play } from 'lucide-react';
+import { useState, type CSSProperties } from 'react';
 import { AnimatedNumber } from '../../../design/components/AnimatedNumber';
+import { Badge } from '../../../design/components/Badge';
+import { Button } from '../../../design/components/Button';
 import { Dialog } from '../../../design/components/Dialog';
 import { Skeleton } from '../../../design/components/Skeleton';
 import '../../../design/components/StatusPill.css';
+import { useCopy } from '../../../design/copy';
 import { MODELLED_FIGURES, type Modelled } from '../model';
 import { ModelledNote } from '../parts';
 import { formatMs, formatTokS, slotLabel, STATE_LOOK, streamSummary, type CardState, type Density, type SlotText, type Stream } from './model';
@@ -220,26 +223,50 @@ interface DialogProps extends TextProps {
 
 /** One stream large: its numbers, and everything this page has seen it write (still typing while live). */
 export function StreamDialog({ stream: s, text, state, live, requests, context, showcase = false, modelled = null, onClose }: DialogProps) {
-  const rate = s.tok_s;
+  const [frozen, setFrozen] = useState<{
+    stream: Stream;
+    text: SlotText | undefined;
+    state: CardState;
+  } | null>(null);
+  const paused = frozen !== null;
+  const shownStream = frozen ? frozen.stream : s;
+  const shownText = frozen ? frozen.text : text;
+  const shownState = frozen ? frozen.state : state;
+  const { copied, copy } = useCopy();
+  const isCopied = copied?.key === 'stream' && copied.ok;
+  const copyStatus = copied
+    ? (copied.ok ? `Copied stream ${slotLabel(shownStream.slot)}` : 'The browser blocked the clipboard')
+    : '';
+
+  const thinkVal = shownText?.think ?? shownStream.think;
+  const answerVal = shownText?.answer ?? shownStream.text;
+  const copyBody = [
+    thinkVal ? `Thinking:\n${thinkVal.trim()}` : '',
+    answerVal ? answerVal.trim() : '',
+    shownState === 'error' && shownStream.error ? `Error: ${shownStream.error}` : '',
+  ].filter(Boolean).join('\n\n');
+
+  const rate = shownStream.tok_s;
   const facts: [string, string][] = [
-    [state === 'done' ? 'Decode speed' : live ? 'Speed now' : 'Last speed', rate == null ? '—' : `${formatTokS(rate)} tok/s`],
-    ['Peak', s.peak_tok_s == null ? '—' : `${formatTokS(s.peak_tok_s)} tok/s`],
-    ['Tokens', s.max ? `${s.tokens} of ${s.max}` : String(s.tokens)],
-    ['Time to first token', formatMs(s.ttft_ms)],
-    ['Elapsed', formatMs(s.elapsed_ms)],
+    [shownState === 'done' ? 'Decode speed' : live ? 'Speed now' : 'Last speed', rate == null ? '—' : `${formatTokS(rate)} tok/s`],
+    ['Peak', shownStream.peak_tok_s == null ? '—' : `${formatTokS(shownStream.peak_tok_s)} tok/s`],
+    ['Tokens', shownStream.max ? `${shownStream.tokens} of ${shownStream.max}` : String(shownStream.tokens)],
+    ['Time to first token', formatMs(shownStream.ttft_ms)],
+    ['Elapsed', formatMs(shownStream.elapsed_ms)],
   ];
   return (
     <Dialog
       open
       onClose={onClose}
-      title={`Stream ${slotLabel(s.slot)}`}
-      description={[showcase ? s.label : s.req ? (requests ? `Request ${s.req} of ${requests}` : `Request ${s.req}`) : 'No request yet', context].filter(Boolean).join(' · ')}
+      title={`Stream ${slotLabel(shownStream.slot)}`}
+      description={[showcase ? shownStream.label : shownStream.req ? (requests ? `Request ${shownStream.req} of ${requests}` : `Request ${shownStream.req}`) : 'No request yet', context].filter(Boolean).join(' · ')}
       size="lg"
       className="strm-dialog"
     >
       <ModelledNote modelled={modelled} figures={MODELLED_FIGURES.streams} />
       <div className="strm-dialog__top">
-        <StatePill state={state} />
+        <StatePill state={shownState} />
+        {paused ? <Badge tone="warn" size="sm">Paused</Badge> : null}
         <dl className="strm-dialog__facts">
           {facts.map(([k, v]) => (
             <div key={k}>
@@ -248,24 +275,50 @@ export function StreamDialog({ stream: s, text, state, live, requests, context, 
             </div>
           ))}
         </dl>
+        <div className="strm-dialog__actions">
+          {live ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={paused ? <Play /> : <Pause />}
+              aria-pressed={paused}
+              className={paused ? 'is-pressed' : undefined}
+              onClick={() => {
+                setFrozen((cur) => (cur ? null : { stream: s, text, state }));
+              }}
+            >
+              Pause follow
+            </Button>
+          ) : null}
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={isCopied ? <Check /> : <Copy />}
+            disabled={!copyBody}
+            onClick={() => { copy('stream', copyBody); }}
+          >
+            {isCopied ? 'Copied' : 'Copy'}
+          </Button>
+        </div>
       </div>
-      {/* Bottom-anchored (column-reverse), so it follows new text unless the reader scrolls up. Focusable to scroll. */}
+      <span className="visually-hidden" role="status">{copyStatus}</span>
+      {/* Bottom-anchored (column-reverse) while following, or top-down (is-paused) when paused. Focusable to scroll. */}
       {/* eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex */}
-      <div className="strm-dialog__scroll" tabIndex={0} role="region" aria-label={`Text of stream ${slotLabel(s.slot)}`}>
+      <div className={`strm-dialog__scroll${paused ? ' is-paused' : ''}`} tabIndex={0} role="region" aria-label={`Text of stream ${slotLabel(shownStream.slot)}`}>
         <div className="strm-dialog__text" aria-live="off">
-          {state === 'wait' ? (
+          {shownState === 'wait' ? (
             <p className="strm-wait">Waiting for the first token…</p>
-          ) : state === 'idle' ? (
+          ) : shownState === 'idle' ? (
             <p className="strm-wait">No request yet.</p>
-          ) : state === 'stopped' && !(text?.answer ?? s.text) && !(text?.think ?? s.think) ? (
+          ) : shownState === 'stopped' && !answerVal && !thinkVal ? (
             <p className="strm-wait">Stopped before the first token.</p>
           ) : (
-            <StreamText stream={s} text={text} state={state} live={live} />
+            <StreamText stream={shownStream} text={shownText} state={shownState} live={live && !paused} />
           )}
-          {state === 'error' && s.error ? (
+          {shownState === 'error' && shownStream.error ? (
             <p className="strm-error tone-crit">
               <CircleX aria-hidden="true" />
-              {s.error}
+              {shownStream.error}
             </p>
           ) : null}
         </div>

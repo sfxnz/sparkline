@@ -1,11 +1,12 @@
 // One recommended setting: what it is, what each node says about it (with Apply and Undo where a click can do it),
 // what owners claim for it, whether Sparkline measured it, what could go wrong, the commands by hand and the sources.
-import { Check, CircleCheck, CircleHelp, CircleSlash, Copy, Lightbulb, MessagesSquare, TriangleAlert, type LucideIcon } from 'lucide-react';
+import { ArrowRight, Check, CircleCheck, CircleHelp, CircleSlash, Copy, Lightbulb, MessagesSquare, TriangleAlert, type LucideIcon } from 'lucide-react';
 import { useState } from 'react';
+import { Link } from 'wouter';
+import { Badge, type BadgeTone } from '../../design/components/Badge';
 import { Banner, ProblemBanner } from '../../design/components/Banner';
 import { Button } from '../../design/components/Button';
 import { Panel } from '../../design/components/Panel';
-import '../../design/components/StatusPill.css';
 import { Table, type Column } from '../../design/components/Table';
 import { useCopy } from '../../design/copy';
 import { sentence } from '../../lib/format';
@@ -13,8 +14,6 @@ import type { Problem, RecGoal, RecMeasurement, RecMetric, RecState, Recommendat
 import { actionFor, byHandNote, survivesReboot, takesEffect, type NodeRow, type Standing, type Verb } from './model';
 import { rowKey, type RowStatus } from './useRecommendations';
 
-/** Where the evidence files (docs/recommendations/<id>.md) can be read. */
-const EVIDENCE_BASE = 'https://github.com/sfxnz/sparkline/blob/main/';
 const BY_HAND = 'Apply or undo by hand';
 
 const GOAL: Record<RecGoal, string> = {
@@ -27,28 +26,29 @@ const GOAL: Record<RecGoal, string> = {
 interface Look {
   label: string;
   icon: LucideIcon;
-  tone: string;
+  tone: BadgeTone;
+  textTone?: string;
 }
 const STATE: Record<RecState, Look> = {
-  'not-applied': { label: 'Recommended', icon: Lightbulb, tone: 'rec-tone-accent' },
-  applied: { label: 'Applied', icon: CircleCheck, tone: 'tone-ok' },
-  'not-applicable': { label: 'Not applicable', icon: CircleSlash, tone: 'tone-stale' },
-  unknown: { label: 'Unknown', icon: CircleHelp, tone: 'tone-stale' },
+  'not-applied': { label: 'Recommended', icon: Lightbulb, tone: 'accent' },
+  applied: { label: 'Applied', icon: CircleCheck, tone: 'ok' },
+  'not-applicable': { label: 'Not applicable', icon: CircleSlash, tone: 'stale' },
+  unknown: { label: 'Unknown', icon: CircleHelp, tone: 'stale' },
 };
-const NO_ANSWER: Look = { label: 'No answer', icon: TriangleAlert, tone: 'tone-warn' };
+const NO_ANSWER: Look = { label: 'No answer', icon: TriangleAlert, tone: 'warn' };
 const FAILED: Record<string, string> = { apply: 'Apply failed', undo: 'Undo failed', reapply: 'Applying it again at boot failed' };
 const BUTTON: Record<Verb, { idle: string; pending: string }> = {
   apply: { idle: 'Apply', pending: 'Applying…' },
   undo: { idle: 'Undo', pending: 'Undoing…' },
 };
 
-/** State as icon + words in its tone, never colour alone. */
+/** State as icon + words in its tone inside design-system Badge, never colour alone. */
 function Pill({ label, icon: Icon, tone }: Look) {
   return (
-    <span className={`status status--pill status--sm rec-pill ${tone}`}>
-      <Icon className="status__icon" aria-hidden="true" strokeWidth={2.25} />
-      <span className="status__label">{label}</span>
-    </span>
+    <Badge tone={tone} size="sm" className="rec-pill">
+      <Icon className="rec-pill__icon" aria-hidden="true" strokeWidth={2.25} />
+      <span>{label}</span>
+    </Badge>
   );
 }
 
@@ -68,6 +68,7 @@ function PassiveProblem({ problem }: { problem: Problem }) {
 }
 
 export type AskHandler = (recId: string, node: string, verb: Verb) => void;
+export type AskBatchHandler = (recId: string, nodes: string[]) => void;
 
 function NodeItem({
   rec,
@@ -159,6 +160,7 @@ function Evidence({ title, measurement: m }: { title: string; measurement: RecMe
       </p>
     );
   }
+  const summaryDeltas = m.results.map((r) => `${r.label}: ${r.before} → ${r.after} ${r.unit}`).join('; ');
   return (
     <div className="rec-evidence">
       <p className="rec-evidence__state tone-ok">
@@ -168,9 +170,8 @@ function Evidence({ title, measurement: m }: { title: string; measurement: RecMe
       <p className="rec-evidence__meta">{m.date} · {m.machine}</p>
       <Table caption={`Measured before and after: ${title}`} columns={METRIC_COLUMNS} rows={m.results} rowKey={(r) => r.label} />
       <p className="rec-evidence__meta">{m.method}</p>
-      <p>
-        <a href={`${EVIDENCE_BASE}${m.doc}`} target="_blank" rel="noreferrer">Evidence file<NewTab /></a>
-      </p>
+      {summaryDeltas ? <p className="rec-evidence__summary">Measured summary: {summaryDeltas}.</p> : null}
+      {m.doc ? <p className="rec-evidence__meta">Local evidence reference: <code>{m.doc}</code></p> : null}
     </div>
   );
 }
@@ -198,93 +199,154 @@ interface Props {
   standing: Standing;
   /** Row status map keyed by `rowKey(node, rec.id)`. */
   statuses: Readonly<Record<string, RowStatus | null>>;
+  focusNode?: string | null;
   onAsk: AskHandler;
+  onAskAll: AskBatchHandler;
   onDismissError: (node: string, recId: string) => void;
 }
 
-export function RecCard({ rec, rows, standing, statuses, onAsk, onDismissError }: Props) {
+export function RecCard({ rec, rows, standing, statuses, focusNode, onAsk, onAskAll, onDismissError }: Props) {
   // Open from the start where typing the commands is the only way: not one-click, or a node without the helper.
   const byHandFirst = !rec.one_click || rows.some((r) => r.item && r.item.state === 'not-applied' && r.helper);
   // Once the user explicitly toggles <details>, respect their choice across 15s polls.
   const [manualOpen, setManualOpen] = useState<boolean | null>(null);
   const detailsOpen = manualOpen ?? byHandFirst;
+  const [secondaryManualOpen, setSecondaryManualOpen] = useState<boolean | null>(null);
+  const secondaryDefault = standing !== 'done';
+  const secondaryOpen = secondaryManualOpen ?? secondaryDefault;
+
   const note = byHandNote(rec);
+  const eligibleApplyNodes = rows
+    .filter((r) => {
+      if (actionFor(rec, r) !== 'apply') return false;
+      const st = statuses[rowKey(r.node, rec.id)];
+      return !(st && 'pending' in st);
+    })
+    .map((r) => r.node);
+
+  const nodeQuery = focusNode ? `node=${encodeURIComponent(focusNode)}` : '';
+  const fitHref = nodeQuery ? `/fit?${nodeQuery}` : '/fit';
+  const benchHref = nodeQuery ? `/benchmarks?configure=1&${nodeQuery}` : '/benchmarks?configure=1';
+
+  const secondaryContent = (
+    <div className="rec-secondary__body">
+      <dl className="rec-facts">
+        <div>
+          <dt className="rec-h">Claimed benefit</dt>
+          <dd>{rec.benefit}</dd>
+        </div>
+        <div>
+          <dt className="rec-h">Claimed cost</dt>
+          <dd>{rec.cost}</dd>
+        </div>
+        <div>
+          <dt className="rec-h">Takes effect</dt>
+          <dd>{takesEffect(rec)}</dd>
+        </div>
+        <div>
+          <dt className="rec-h">Survives a reboot</dt>
+          <dd>{survivesReboot(rec)}</dd>
+        </div>
+      </dl>
+
+      <div>
+        <h3 className="rec-h">Evidence</h3>
+        <Evidence title={rec.title} measurement={rec.measurement} />
+      </div>
+
+      <div>
+        <h3 className="rec-h">What could go wrong</h3>
+        <ul className="rec-list">
+          {rec.risks.map((r) => <li key={r}>{r}</li>)}
+        </ul>
+      </div>
+
+      <details
+        className="rec-manual"
+        open={detailsOpen}
+        onToggle={(e) => {
+          const next = e.currentTarget.open;
+          if (next !== detailsOpen) setManualOpen(next);
+        }}
+      >
+        <summary>{BY_HAND}</summary>
+        {note ? <p className="rec-manual__note">{note}</p> : null}
+        <Commands label="To apply" name={`the commands to apply ${rec.title}`} commands={rec.apply} />
+        <Commands label="To undo" name={`the commands to undo ${rec.title}`} commands={rec.undo} />
+      </details>
+
+      <div>
+        <h3 className="rec-h">Sources</h3>
+        <ul className="rec-list">
+          {rec.sources.map((s) => (
+            <li key={`${s.url} ${s.title}`}>
+              <a href={s.url} target="_blank" rel="noreferrer">{s.title}<NewTab /></a>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </div>
+  );
+
   return (
     <Panel className="rec-card" title={rec.title} subtitle={GOAL[rec.goal]} actions={<Pill {...standingLook(standing, rows)} />}>
       <div className="rec-body">
         <p className="rec-summary">{rec.summary}</p>
 
         {rows.length ? (
-          <ul className="rec-nodes" aria-label={`${rec.title}: your nodes`}>
-            {rows.map((row) => (
-              <NodeItem
-                key={row.node}
-                rec={rec}
-                row={row}
-                status={statuses[rowKey(row.node, rec.id)] ?? null}
-                onAsk={onAsk}
-                onDismissError={onDismissError}
-              />
-            ))}
-          </ul>
+          <div className="rec-nodes-wrap">
+            {eligibleApplyNodes.length >= 2 ? (
+              <div className="rec-nodes-bar">
+                <span className="rec-nodes-bar__label">{eligibleApplyNodes.length} nodes ready</span>
+                <Button size="sm" variant="primary" onClick={() => { onAskAll(rec.id, eligibleApplyNodes); }}>
+                  Apply on all nodes
+                </Button>
+              </div>
+            ) : null}
+            <ul className="rec-nodes" aria-label={`${rec.title}: your nodes`}>
+              {rows.map((row) => (
+                <NodeItem
+                  key={row.node}
+                  rec={rec}
+                  row={row}
+                  status={statuses[rowKey(row.node, rec.id)] ?? null}
+                  onAsk={onAsk}
+                  onDismissError={onDismissError}
+                />
+              ))}
+            </ul>
+          </div>
         ) : (
           <p className="rec-node__note">No nodes are configured yet.</p>
         )}
 
-        <dl className="rec-facts">
-          <div>
-            <dt className="rec-h">Claimed benefit</dt>
-            <dd>{rec.benefit}</dd>
-          </div>
-          <div>
-            <dt className="rec-h">Claimed cost</dt>
-            <dd>{rec.cost}</dd>
-          </div>
-          <div>
-            <dt className="rec-h">Takes effect</dt>
-            <dd>{takesEffect(rec)}</dd>
-          </div>
-          <div>
-            <dt className="rec-h">Survives a reboot</dt>
-            <dd>{survivesReboot(rec)}</dd>
-          </div>
-        </dl>
+        {standing === 'done' ? (
+          <details
+            className="rec-secondary"
+            open={secondaryOpen}
+            onToggle={(e) => {
+              const next = e.currentTarget.open;
+              if (next !== secondaryOpen) setSecondaryManualOpen(next);
+            }}
+          >
+            <summary>Details, evidence &amp; sources</summary>
+            {secondaryContent}
+          </details>
+        ) : (
+          secondaryContent
+        )}
 
-        <div>
-          <h3 className="rec-h">Evidence</h3>
-          <Evidence title={rec.title} measurement={rec.measurement} />
-        </div>
-
-        <div>
-          <h3 className="rec-h">What could go wrong</h3>
-          <ul className="rec-list">
-            {rec.risks.map((r) => <li key={r}>{r}</li>)}
-          </ul>
-        </div>
-
-        <details
-          className="rec-manual"
-          open={detailsOpen}
-          onToggle={(e) => {
-            const next = e.currentTarget.open;
-            if (next !== detailsOpen) setManualOpen(next);
-          }}
-        >
-          <summary>{BY_HAND}</summary>
-          {note ? <p className="rec-manual__note">{note}</p> : null}
-          <Commands label="To apply" name={`the commands to apply ${rec.title}`} commands={rec.apply} />
-          <Commands label="To undo" name={`the commands to undo ${rec.title}`} commands={rec.undo} />
-        </details>
-
-        <div>
-          <h3 className="rec-h">Sources</h3>
-          <ul className="rec-list">
-            {rec.sources.map((s) => (
-              <li key={`${s.url} ${s.title}`}>
-                <a href={s.url} target="_blank" rel="noreferrer">{s.title}<NewTab /></a>
-              </li>
-            ))}
-          </ul>
+        <div className="rec-links">
+          {rec.goal === 'roomier' ? (
+            <Link href={fitHref} className="btn btn--secondary btn--sm">
+              <span>Check fit</span>
+              <ArrowRight className="rec-links__icon" aria-hidden="true" />
+            </Link>
+          ) : null}
+          <Link href={benchHref} className="btn btn--secondary btn--sm">
+            <span>Run benchmark</span>
+            <ArrowRight className="rec-links__icon" aria-hidden="true" />
+          </Link>
         </div>
       </div>
     </Panel>

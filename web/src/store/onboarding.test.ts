@@ -1,7 +1,9 @@
 import type { ClusterState, Onboarding } from '../lib/types';
 import { useCluster } from './cluster';
+import { finishGuide, reopenGuide } from './guide';
 import { patchOnboarding } from './onboarding';
 import { checkAuth, dispatch, useAuthInfo } from './session';
+import { useUi } from './ui';
 
 const row: Onboarding = { started: 100, finished: null, reopened: false, seen: [] };
 const cluster = (onboarding?: Onboarding): ClusterState => ({
@@ -102,5 +104,29 @@ describe('onboarding transport', () => {
     vi.stubGlobal('fetch', reply(200, { authenticated: true, auth_required: true, demo: false }));
     await checkAuth();
     expect(useAuthInfo.getState().firstRun).toBe(false);
+  });
+
+  it('prevents a failing finishGuide from rolling back a concurrent reopenGuide', async () => {
+    let rejectFinish: (err: unknown) => void = () => undefined;
+    const fetchSpy = vi
+      .fn()
+      .mockImplementationOnce(() => new Promise<Response>((_, reject) => { rejectFinish = reject; }))
+      .mockImplementationOnce(() => Promise.resolve(new Response(JSON.stringify(row), { status: 200, headers: { 'Content-Type': 'application/json' } })));
+    vi.stubGlobal('fetch', fetchSpy);
+
+    useUi.setState({ guideLeft: null, guideWanted: false });
+    const finishing = finishGuide('dismissed');
+    expect(useUi.getState().guideLeft).toBe('dismissed');
+
+    const reopening = reopenGuide();
+    expect(useUi.getState().guideLeft).toBeNull();
+    expect(useUi.getState().guideWanted).toBe(true);
+
+    await vi.waitFor(() => { expect(fetchSpy).toHaveBeenCalledTimes(1); });
+    rejectFinish(new TypeError('Failed to fetch'));
+    await finishing;
+    await reopening;
+    expect(useUi.getState().guideLeft).toBeNull();
+    expect(useUi.getState().guideWanted).toBe(true);
   });
 });

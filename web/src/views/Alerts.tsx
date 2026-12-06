@@ -14,6 +14,7 @@ export default function Alerts() {
   const acker = useAck();
   return (
     <div className="view alerts-view">
+      <h1 className="visually-hidden">Alerts</h1>
       <OpenAlerts loading={state.status === 'loading'} acker={acker} />
       <Timeline load={state} onRetry={retry} />
       <NotifyChannels />

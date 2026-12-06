@@ -1,8 +1,9 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { clearToasts, ToastProvider } from '../../design/components/Toast';
 import type { BenchResult, BenchRun, NodeBenchState } from '../../lib/types';
 import { useBench } from '../../store/bench';
-import { result } from './fixtures';
+import { result, run as benchRun } from './fixtures';
 import { RunView } from './RunView';
 import { LIVE_4, llmRun, nodeState, showcaseDetail, showcaseRun } from './streams/fixtures';
 import { evalRun, FIXTURES } from './tooleval/fixtures';
@@ -10,12 +11,14 @@ import { evalRun, FIXTURES } from './tooleval/fixtures';
 vi.mock('./RunChart', () => ({ RunChart: () => null }));
 
 beforeEach(() => {
+  clearToasts();
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
 });
 afterEach(() => {
+  clearToasts();
   vi.unstubAllGlobals();
-  useBench.setState({ runs: {} });
+  useBench.setState({ runs: {}, trialSnapshots: {} });
 });
 
 const show = (run: BenchRun) => {
@@ -142,5 +145,68 @@ describe('figures modelled on other hardware', () => {
     const { container } = show(make());
     expect(screen.queryByText(/modelled/i)).toBeNull();
     expect(container.textContent).not.toContain('†');
+  });
+});
+
+describe('M10 RunView landmarks, Compare with baseline, and export error handling', () => {
+  it('renders an <h1> landmark alongside the <h2> benchmark title and a 1-click Compare with baseline link', () => {
+    const baseline = benchRun({
+      id: 'base-1',
+      bench_id: 'gpu-matmul',
+      params_key: 'p1',
+      baseline_for: true,
+      status: 'succeeded',
+      results: [result({ metric: 'tflops', label: 'BF16 TFLOPS', value: 100 })],
+    });
+    const current = benchRun({
+      id: 'cur-1',
+      bench_id: 'gpu-matmul',
+      params_key: 'p1',
+      baseline_for: false,
+      status: 'succeeded',
+      results: [result({ metric: 'tflops', label: 'BF16 TFLOPS', value: 110, baseline: 100 })],
+    });
+    useBench.setState({ runs: { [baseline.id]: baseline, [current.id]: current } });
+
+    render(<RunView id={current.id} />);
+    expect(screen.getByRole('heading', { level: 1, name: /gpu-matmul/i })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 2, name: /gpu-matmul/i })).toBeInTheDocument();
+
+    const compareLink = screen.getByRole('link', { name: 'Compare with baseline' });
+    expect(compareLink).toHaveAttribute('href', '/benchmarks/compare?ids=base-1,cur-1');
+  });
+
+  it('surfaces fetch/Blob export errors via ProblemBanner and Toast without silent download failures', async () => {
+    const r = benchRun({
+      id: 'exp-1',
+      bench_id: 'gpu-matmul',
+      status: 'succeeded',
+      results: [result({ metric: 'tflops', label: 'BF16 TFLOPS', value: 100 })],
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) => {
+        if (url.includes('/export')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ problem: { message: 'Export store offline', cause: 'Disk read error', fix: 'Retry shortly.' } }),
+              { status: 500, headers: { 'content-type': 'application/json' } },
+            ),
+          );
+        }
+        return new Promise(() => {});
+      }),
+    );
+
+    useBench.setState({ runs: { [r.id]: r } });
+    render(
+      <ToastProvider>
+        <RunView id={r.id} />
+      </ToastProvider>,
+    );
+
+    fireEvent.click(screen.getByRole('link', { name: 'JSON' }));
+    await waitFor(() => { expect(screen.getByLabelText('Notifications')).toHaveTextContent('Export store offline'); });
+    expect(within(screen.getByRole('region', { name: 'Results' })).getByRole('alert')).toHaveTextContent('Export store offline');
   });
 });

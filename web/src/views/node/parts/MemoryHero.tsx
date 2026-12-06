@@ -34,6 +34,10 @@ export function MemoryHero({ nodeId, total, layout }: { nodeId: string; total: n
   const used = b.segments.filter((s) => s.group === 'used');
   const avail = b.segments.filter((s) => s.group === 'available');
   const sum = (xs: MemSegment[]) => xs.reduce((a, s) => a + s.fraction, 0);
+  const usedFrac = sum(used);
+  const availFrac = sum(avail);
+  const showUsedBracket = usedFrac >= 0.12;
+  const showAvailBracket = availFrac >= 0.12;
   const label = `${layout.name}: ${formatBytes(b.available)} available of ${formatBytes(b.total)}. ${b.segments.map((s) => `${s.label} ${formatBytes(s.bytes)} (${share(s)})`).join(', ')}.`;
 
   return (
@@ -62,11 +66,19 @@ export function MemoryHero({ nodeId, total, layout }: { nodeId: string; total: n
           ))}
         </div>
         <div className="membar__groups" aria-hidden="true">
-          <span className="membar__group" style={{ width: `calc(${(sum(used) * 100).toFixed(3)}% - 2px)` }}>
-            <span className="membar__group-name">In use</span> <span className="num">{formatBytes(b.used)}</span>
+          <span className="membar__group" style={{ width: `calc(${(usedFrac * 100).toFixed(3)}% - 2px)` }}>
+            {showUsedBracket ? (
+              <>
+                <span className="membar__group-name">In use</span> <span className="num">{formatBytes(b.used)}</span>
+              </>
+            ) : null}
           </span>
-          <span className="membar__group" style={{ width: `${(sum(avail) * 100).toFixed(3)}%` }}>
-            <span className="membar__group-name">Available</span> <span className="num">{formatBytes(b.available)}</span>
+          <span className="membar__group" style={{ width: `${(availFrac * 100).toFixed(3)}%` }}>
+            {showAvailBracket ? (
+              <>
+                <span className="membar__group-name">Available</span> <span className="num">{formatBytes(b.available)}</span>
+              </>
+            ) : null}
           </span>
         </div>
       </div>

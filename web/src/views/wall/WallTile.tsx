@@ -13,16 +13,18 @@ import { bytesParts, DASH, formatAgo, formatPercent, tempParts, wattsParts, type
 import { nodeGpuKey } from '../../lib/gpu';
 import { nicHeading, nicModel, noLinkReason } from '../../lib/interconnect';
 import type { ReadingTotal } from '../../lib/metrics';
+import type { TimeRange } from '../../lib/prefs';
 import type { NodeInfo } from '../../lib/types';
 import { useNodeDisplayStatus } from '../../store/attention';
 import { serverNow, useCluster } from '../../store/cluster';
 import { useConnection } from '../../store/connection';
 import { liveStore } from '../../store/live';
+import { usePrefs } from '../../store/prefs';
 import { useNodeGpuGap } from '../node/parts/useGpuGap';
 import { useBreath } from '../overview/hooks';
 import { shallowEqual, useAcross, useLiveValue, useNodeFreshness, type Freshness } from '../shared/live';
 import { useTotalFrom } from '../shared/totalGap';
-import { cx7Throughput, gbpsParts, interconnectNames } from './model';
+import { cx7Throughput, gbpsParts, interconnectNames, wallSparkRange } from './model';
 
 /** Single shared window-resize store so N wall tiles share ONE `resize` listener. */
 const vhListeners = new Set<() => void>();
@@ -123,7 +125,9 @@ function Freshness({ id, freshness, fresh }: { id: string; freshness: Freshness;
   );
 }
 
-export function WallTile({ id }: { id: string }) {
+export function WallTile({ id, range }: { id: string; range?: TimeRange }) {
+  const prefRange = usePrefs((s) => s.timeRange);
+  const spark = wallSparkRange(range ?? prefRange);
   const info = useCluster((s) => s.nodes[id]?.info ?? null);
   const { freshness } = useNodeFreshness(id);
   const display = useNodeDisplayStatus(id);
@@ -160,7 +164,7 @@ export function WallTile({ id }: { id: string }) {
             <TotalFrom node={id} field="util" />
           </div>
           <div className="wall-tile__spark">
-            <Sparkline label={`${id} GPU utilisation${utilFrom ? ` (${utilFrom})` : ''}, last 5 minutes`} source={{ node: id, metric: nodeGpuKey(info, 'util'), windowS: 300 }} format={(n) => formatPercent(n)} min={0} max={100} height={sparkH} />
+            <Sparkline label={`${id} GPU utilisation${utilFrom ? ` (${utilFrom})` : ''}, ${spark.phrase}`} source={{ node: id, metric: nodeGpuKey(info, 'util'), windowS: spark.windowS }} format={(n) => formatPercent(n)} min={0} max={100} height={sparkH} />
           </div>
           <dl className="wall-tile__stats">
             <div>
@@ -191,9 +195,9 @@ function TileSkeleton({ sparkH, linkLabel }: { sparkH: number; linkLabel: string
     <div className="wall-tile__body" aria-hidden="true">
       <div className="wall-tile__hero">
         <span className="wall-label">GPU utilisation</span>
-        <Skeleton width="40%" height="1em" radius={12} className="wall-skel-hero" />
+        <Skeleton width="40%" height="1em" radius="0.75rem" className="wall-skel-hero" />
       </div>
-      <Skeleton height={sparkH} radius={10} />
+      <Skeleton height={sparkH} radius="0.625rem" />
       <dl className="wall-tile__stats">
         {['GPU temperature', 'GPU power', 'Memory available', linkLabel].map((l) => (
           <div key={l}>

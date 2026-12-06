@@ -10,6 +10,7 @@ import { Banner } from '../../../design/components/Banner';
 import { Button } from '../../../design/components/Button';
 import { announce } from '../../../design/components/LiveAnnouncer';
 import { Panel } from '../../../design/components/Panel';
+import { toast } from '../../../design/components/Toast';
 import type { BenchRun } from '../../../lib/types';
 import { valueWithUnit } from '../model';
 import { Board } from './Board';
@@ -259,14 +260,22 @@ function SummaryNotes({ summary, violations, capped, warnings: all, trials }: { 
 
 /** Upstream's own JSON as a file (it never leaves the browser). */
 function download(data: unknown, name: string) {
-  const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = name;
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => { URL.revokeObjectURL(url); }, 10_000);
+  try {
+    const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => { URL.revokeObjectURL(url); }, 10_000);
+  } catch (e: unknown) {
+    toast({
+      title: 'Couldn’t export tool-eval-bench JSON',
+      description: e instanceof Error ? e.message : 'The browser could not prepare the download.',
+      tone: 'crit',
+    });
+  }
 }
 
 function Credits({ summary, runId }: { summary: Summary; runId: string }) {

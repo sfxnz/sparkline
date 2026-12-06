@@ -1,5 +1,7 @@
 import { RotateCw } from 'lucide-react';
+import { useEffect, useRef } from 'react';
 import { Button } from '../design/components/Button';
+import { announce } from '../design/components/LiveAnnouncer';
 import { useNow } from '../design/useNow';
 import { isNewNode } from '../lib/onboarding';
 import type { ConnState } from '../lib/ws';
@@ -39,6 +41,18 @@ export function ConnectionIndicator({ showRetry = true }: { showRetry?: boolean 
   });
   const { text, tone } = state.status === 'live' && noneAnswered ? { text: 'Connected', tone: 'stale' } : connectionLabel(state, now);
   const canRetry = showRetry && (state.status === 'reconnecting' || state.status === 'offline');
+
+  const prevStatusRef = useRef<ConnState['status'] | null>(null);
+  useEffect(() => {
+    const prev = prevStatusRef.current;
+    prevStatusRef.current = state.status;
+    if (prev === null || prev === state.status) return;
+    if (state.status === 'live' && (prev === 'reconnecting' || prev === 'offline')) {
+      announce('Reconnected to Sparkline.', 'info');
+    } else if (prev === 'live' && (state.status === 'reconnecting' || state.status === 'offline')) {
+      announce('Connection to Sparkline lost. Reconnecting…', 'warning');
+    }
+  }, [state.status]);
 
   return (
     <div className="conn">

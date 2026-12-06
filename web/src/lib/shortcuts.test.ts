@@ -64,10 +64,38 @@ describe('shortcuts', () => {
     const { h, calls } = setup();
     h(key('1', { altKey: true }));
     h(key('o', { metaKey: true }));
+    h(key('k', { ctrlKey: true, shiftKey: true }));
+    h(key('k', { ctrlKey: true, altKey: true }));
     const ev = key('k', { ctrlKey: true });
     h(ev);
     expect(calls).toEqual(['palette']);
     expect(ev.defaultPrevented).toBe(true);
+    h(key('k', { metaKey: true }));
+    expect(calls).toEqual(['palette', 'palette']);
+  });
+
+  it('reports armed chord prefixes and clears them on match, mismatch, or timeout', () => {
+    vi.useFakeTimers();
+    const armed: (string | null)[] = [];
+    const calls: string[] = [];
+    const h = createShortcutHandler(
+      [
+        { keys: 'g o', run: () => calls.push('overview') },
+        { keys: '1', run: () => calls.push('node1') },
+      ],
+      { now: () => Date.now(), timeoutMs: 1000, onArmedChange: (p) => armed.push(p) },
+    );
+    h(key('g'));
+    expect(armed).toEqual(['g']);
+    h(key('o'));
+    expect(calls).toEqual(['overview']);
+    expect(armed).toEqual(['g', null]);
+
+    h(key('g'));
+    expect(armed).toEqual(['g', null, 'g']);
+    vi.advanceTimersByTime(1000);
+    expect(armed).toEqual(['g', null, 'g', null]);
+    vi.useRealTimers();
   });
 
   it('fires only modifier chords while single-key shortcuts are turned off', () => {

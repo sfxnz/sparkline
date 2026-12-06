@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { Mock } from 'vitest';
 import type { RecommendationsView } from '../../lib/types';
@@ -50,7 +50,14 @@ describe('Recommendations', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+    window.history.replaceState(null, '', '/');
     useCluster.setState({ order: [] });
+  });
+
+  it('exposes a semantic <h1> heading', async () => {
+    serve(view([gpuCap], { spark2: node([notApplied]) }));
+    render(<Recommendations />);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Recommendations' })).toBeInTheDocument();
   });
 
   describe('what each node says', () => {
@@ -145,7 +152,7 @@ describe('Recommendations', () => {
       expect(screen.queryByRole('table')).not.toBeInTheDocument();
     });
 
-    it('shows a measurement with its numbers before and after, its method and its evidence file', async () => {
+    it('shows a measurement locally with its numbers, summary, method and local doc reference (no external github.com link)', async () => {
       serve(view([{ ...gpuCap, measurement, verified: true }], { spark2: node([notApplied]) }));
       render(<Recommendations />);
       expect(await screen.findByText('Measured on a DGX Spark')).toBeInTheDocument();
@@ -156,9 +163,9 @@ describe('Recommendations', () => {
       expect(power.getByText('51 W')).toBeInTheDocument();
       expect(within(screen.getByRole('row', { name: /Decode speed/ })).getByText('51.4 tokens/s')).toBeInTheDocument();
       expect(screen.getByText(measurement.method)).toBeInTheDocument();
-      const file = screen.getByRole('link', { name: /Evidence file/ });
-      expect(file).toHaveAttribute('href', expect.stringMatching(/\/docs\/recommendations\/gpu-clock-cap\.md$/));
-      expect(file).toHaveAttribute('target', '_blank');
+      expect(screen.getByText(/Measured summary: GPU power under load: 84 → 51 W; Decode speed: 51\.3 → 51\.4 tokens\/s\./)).toBeInTheDocument();
+      expect(screen.getByText('docs/recommendations/gpu-clock-cap.md', { selector: 'code' })).toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: /Evidence file/ })).not.toBeInTheDocument();
     });
   });
 
@@ -409,6 +416,76 @@ describe('Recommendations', () => {
       unmount();
       await tick(5_000);
       expect(fetchSpy.mock.calls.length).toBe(callsBeforeUnmount);
+    });
+  });
+
+  describe('filtering, batch apply, collapsed applied details and workflow links', () => {
+    it('supports ?node=&category= URL deep-linking and Needs action / Applied status filter', async () => {
+      window.history.replaceState(null, '', '/recommendations?node=spark1&category=roomier');
+      serve(
+        view([gpuCap, headless], {
+          spark1: node([notApplied, item(headless.id, 'applied', 'Boots without the desktop', { managed: true })]),
+          spark2: node([notApplied, item(headless.id, 'not-applied', 'Boots to the desktop')]),
+        }),
+      );
+      render(<Recommendations />);
+      await screen.findByRole('heading', { name: headless.title });
+      // Filtered to roomier -> only headless is shown, and only spark1 row is shown
+      expect(screen.queryByRole('heading', { name: GPU })).not.toBeInTheDocument();
+      const hCard = card(headless.title);
+      expect(hCard.getAllByRole('listitem').filter((li) => li.classList.contains('rec-node'))).toHaveLength(1);
+      expect(hCard.getByText('spark1')).toBeInTheDocument();
+
+      // Switch category back to all and filter by Needs action vs Applied
+      await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Filter by category' }), 'all');
+      expect(screen.getByRole('heading', { name: GPU })).toBeInTheDocument();
+
+      await userEvent.click(screen.getByRole('radio', { name: 'Needs action' }));
+      expect(screen.getByRole('heading', { name: GPU })).toBeInTheDocument();
+      expect(screen.queryByRole('heading', { name: headless.title })).not.toBeInTheDocument();
+
+      await userEvent.click(screen.getByRole('radio', { name: 'Applied' }));
+      expect(screen.getByRole('heading', { name: headless.title })).toBeInTheDocument();
+      expect(screen.queryByRole('heading', { name: GPU })).not.toBeInTheDocument();
+    });
+
+    it('collapses secondary disclosures on already-applied items and links to /fit and /benchmarks', async () => {
+      serve(
+        view([gpuCap, headless], {
+          spark1: node([notApplied, item(headless.id, 'applied', 'Boots without the desktop', { managed: true })]),
+        }),
+      );
+      render(<Recommendations />);
+      await screen.findByRole('heading', { name: headless.title });
+
+      const appliedDetails = card(headless.title).getByText('Details, evidence & sources').closest('details') as HTMLDetailsElement;
+      expect(appliedDetails.open).toBe(false);
+      // Roomier card links to /fit and /benchmarks?configure=1; cooler card links to /benchmarks?configure=1
+      expect(card(headless.title).getByRole('link', { name: 'Check fit' })).toHaveAttribute('href', '/fit');
+      expect(card(headless.title).getByRole('link', { name: 'Run benchmark' })).toHaveAttribute('href', '/benchmarks?configure=1');
+      expect(card(GPU).queryByRole('link', { name: 'Check fit' })).not.toBeInTheDocument();
+      expect(card(GPU).getByRole('link', { name: 'Run benchmark' })).toHaveAttribute('href', '/benchmarks?configure=1');
+    });
+
+    it('supports batch "Apply on all nodes" with a unified ConfirmDialog', async () => {
+      const { fetchSpy } = serve(
+        view([gpuCap], {
+          spark1: node([notApplied]),
+          spark2: node([notApplied]),
+        }),
+      );
+      render(<Recommendations />);
+      await screen.findByRole('heading', { name: GPU });
+
+      await userEvent.click(card(GPU).getByRole('button', { name: 'Apply on all nodes' }));
+      const dialog = within(screen.getByRole('dialog', { name: `Apply “${GPU}” on 2 nodes?` }));
+      expect(dialog.getByText(/spark1 and spark2/)).toBeInTheDocument();
+      await userEvent.click(dialog.getByRole('button', { name: 'Apply on 2 nodes' }));
+
+      await waitFor(() => {
+        const posts = fetchSpy.mock.calls.filter(([, init]) => init?.method === 'POST');
+        expect(posts).toHaveLength(2);
+      });
     });
   });
 });

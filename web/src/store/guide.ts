@@ -35,10 +35,14 @@ export function loadGuideFacts(): Promise<void> {
 
 export const markGuideItem = (id: string) => patchOnboarding({ seen: [id] });
 
+let guideEpoch = 0;
+
 export async function finishGuide(how: 'dismissed' | 'complete'): Promise<void> {
+  const epoch = ++guideEpoch;
   const prevLeft = useUi.getState().guideLeft;
   useUi.setState({ guideLeft: how });
   await patchOnboarding({ finished: true });
+  if (epoch !== guideEpoch) return;
   if (useCluster.getState().onboarding?.finished == null) {
     useUi.setState({ guideLeft: prevLeft });
   }
@@ -49,6 +53,7 @@ export const setGuideOpen = (open: boolean) => { usePrefs.getState().set({ guide
 /** Bring the guide to the person: the overview scrolls to it (the caller navigates there). One line becomes every
  *  row, since they asked for it; a guide already shown in full leaves this browser's preference alone. */
 export function wantGuide(): void {
+  guideEpoch++;
   const view = guideView(useCluster.getState().onboarding, usePrefs.getState().guideOpen);
   if (view === 'strip') setGuideOpen(true);
   useUi.setState({ guideWanted: true, guideLeft: null });
@@ -57,6 +62,7 @@ export function wantGuide(): void {
 /** "Open getting started" and "Bring it back". A guide still in progress is only brought into view: reopening it
  *  would stop it from putting itself away when its last row is done. */
 export function reopenGuide(): Promise<void> {
+  guideEpoch++;
   setGuideOpen(true);
   useUi.setState({ guideWanted: true, guideLeft: null });
   if (useCluster.getState().onboarding?.finished == null) return Promise.resolve();

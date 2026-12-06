@@ -15,7 +15,7 @@ interface Props<T extends string> {
   children: ReactNode;
 }
 
-/** ARIA tabs (automatic activation): roving tabindex, arrows/Home/End move and select. */
+/** ARIA tabs (automatic activation): roving tabindex, RTL-aware arrows/Home/End move and select. */
 export function Tabs<T extends string>({ label, items, value, onChange, children }: Props<T>) {
   const base = useId();
   const refs = useRef<(HTMLButtonElement | null)[]>([]);
@@ -29,8 +29,9 @@ export function Tabs<T extends string>({ label, items, value, onChange, children
     if (!el) return;
     const update = () => {
       const more = el.scrollWidth - el.clientWidth;
-      el.dataset.fadeStart = String(more > 1 && el.scrollLeft > 1);
-      el.dataset.fadeEnd = String(more > 1 && el.scrollLeft < more - 1);
+      const pos = Math.abs(el.scrollLeft);
+      el.dataset.fadeStart = String(more > 1 && pos > 1);
+      el.dataset.fadeEnd = String(more > 1 && pos < more - 1);
     };
     update();
     el.addEventListener('scroll', update, { passive: true });
@@ -48,9 +49,12 @@ export function Tabs<T extends string>({ label, items, value, onChange, children
 
   const onKeyDown = (e: KeyboardEvent) => {
     const last = items.length - 1;
+    const rtl = listRef.current ? getComputedStyle(listRef.current).direction === 'rtl' : false;
+    const forward = index === last ? 0 : index + 1;
+    const backward = index === 0 ? last : index - 1;
     const next =
-      e.key === 'ArrowRight' ? (index === last ? 0 : index + 1)
-      : e.key === 'ArrowLeft' ? (index === 0 ? last : index - 1)
+      e.key === 'ArrowRight' ? (rtl ? backward : forward)
+      : e.key === 'ArrowLeft' ? (rtl ? forward : backward)
       : e.key === 'Home' ? 0
       : e.key === 'End' ? last
       : null;

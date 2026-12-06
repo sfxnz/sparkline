@@ -58,7 +58,7 @@ export function ConnectionProblem({ state: stateProp }: { state?: ConnState }) {
         <div className="conn-problem__glyph" aria-hidden="true">
           <Icon strokeWidth={1.75} />
         </div>
-        <h2 id="conn-problem-title" className="conn-problem__title">{copy.title}</h2>
+        <h1 id="conn-problem-title" className="conn-problem__title">{copy.title}</h1>
         <dl className="conn-problem__details">
           <div>
             <dt>Likely cause</dt>

@@ -1,7 +1,8 @@
 // After a sweep: how the server scaled from one stream to many. Three small multiples share a doubling (log2) level
 // axis — output tokens/s, decode tokens/s per request, time to first token p50–p95 — with the peak-throughput level
 // emphasised in each and hover linked across them; the table below holds every value (the charts' table view).
-import { useMemo, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { Badge } from '../../../design/components/Badge';
 import { Panel } from '../../../design/components/Panel';
 import { Table, type Column } from '../../../design/components/Table';
 import { axisLabels } from '../../../charts/theme';
@@ -114,11 +115,16 @@ function LevelChart({ title, levels, series, format, axis, label, peak, hover, o
         aria-label={summary}
         // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
         tabIndex={0}
+        onPointerDown={(e) => {
+          const next = nearest(e.clientX, e.currentTarget);
+          if (e.pointerType === 'touch' && next === hover) onHover(null);
+          else if (next !== hover) onHover(next);
+        }}
         onPointerMove={(e) => {
           const next = nearest(e.clientX, e.currentTarget);
           if (next !== hover) onHover(next);
         }}
-        onPointerLeave={() => { if (hover !== null) onHover(null); }}
+        onPointerLeave={(e) => { if (e.pointerType !== 'touch' && hover !== null) onHover(null); }}
         onFocus={() => { onHover(peak ?? levels[0] ?? null); }}
         onBlur={() => { if (hover !== null) onHover(null); }}
         onKeyDown={onKey}
@@ -182,6 +188,16 @@ function SweepCharts({
   peak: number | null;
 }) {
   const [hover, setHover] = useState<number | null>(null);
+  useEffect(() => {
+    if (hover === null) return;
+    const onDown = (e: PointerEvent) => {
+      if (e.pointerType !== 'touch') return;
+      if (e.target instanceof Element && e.target.closest('.strm-multiples')) return;
+      setHover(null);
+    };
+    document.addEventListener('pointerdown', onDown);
+    return () => { document.removeEventListener('pointerdown', onDown); };
+  }, [hover]);
   const has = (values: readonly (number | null)[]) => values.some((v) => v != null);
   return (
     <div className="strm-multiples">
@@ -231,7 +247,7 @@ export function SweepPanel({ levels: rows, planned, status, actions }: Props) {
       render: (r) => (
         <span className="strm-level-cell">
           <span className="num">{r.level}</span>
-          {r.level === peak ? <span className="strm-peak">Peak</span> : null}
+          {r.level === peak ? <Badge tone="accent" size="sm" className="strm-peak">Peak</Badge> : null}
         </span>
       ),
     },

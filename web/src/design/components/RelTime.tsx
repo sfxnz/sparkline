@@ -8,7 +8,7 @@ const fullDate = (ts: number) =>
 /** "4 min ago" in a <time> carrying the absolute timestamp; ticks on the shared visibility-aware clock. */
 export function RelTime({ ts, className, intervalMs = 10_000, prefix }: { ts: number; className?: string; intervalMs?: number; prefix?: string }) {
   const now = useNow(intervalMs);
-  const clockOffset = useCluster.getState().clockOffset;
+  const clockOffset = useCluster((s) => s.clockOffset);
   const ago = formatAgo(ts, now / 1000 + clockOffset);
   return (
     <time dateTime={new Date(ts * 1000).toISOString()} title={fullDate(ts)} className={className}>

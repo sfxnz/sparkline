@@ -3,14 +3,16 @@
 // text of each stream. An llm-showcase run streams the same way and afterwards shows every stream's whole text instead
 // (or, when the run recorded none, the last snapshot's). Runs without stream data (older runs and agents, or a run that failed before streaming) render
 // nothing, and the run view's own panels explain them.
-import { ChevronRight } from 'lucide-react';
+import { Check, ChevronRight, Copy } from 'lucide-react';
 import { Fragment, useMemo, useState, type ReactNode } from 'react';
+import { Button } from '../../../design/components/Button';
 import { Panel } from '../../../design/components/Panel';
 import { SegmentedControl } from '../../../design/components/SegmentedControl';
+import { useCopy } from '../../../design/copy';
 import type { BenchRun, RunStatus } from '../../../lib/types';
 import { isActive, llmLevels, modelledNodes, type Modelled } from '../model';
 import { Grid, LivePanel, LiveSkeleton } from './LivePanel';
-import { cardState, densityFor, parseDetail, parseLive, parseShowcase, recordedLevels, streamNodes, textsOf, type LiveSnapshot } from './model';
+import { cardState, densityFor, parseDetail, parseLive, parseShowcase, recordedLevels, slotLabel, streamNodes, textsOf, type LiveSnapshot } from './model';
 import { ShowcaseOutputs } from './ShowcaseOutputs';
 import { StreamCard, StreamDialog } from './StreamCard';
 import { SweepPanel } from './SweepPanel';
@@ -75,10 +77,32 @@ const ENDED: Partial<Record<RunStatus, string>> = { succeeded: 'finished', cance
 function FinalOutputs({ snap, status, sweep, actions, modelled }: { snap: LiveSnapshot; status: RunStatus; sweep: boolean; actions: ReactNode; modelled: Modelled | null }) {
   const [shown, setShown] = useState(false);
   const [open, setOpen] = useState<number | null>(null);
+  const { copied, copy } = useCopy();
   const texts = useMemo(() => textsOf(snap), [snap]);
   const n = snap.streams.length;
   const density = densityFor(n, 'auto');
   const opened = open === null ? undefined : snap.streams.find((s) => s.slot === open);
+  const isCopied = copied?.key === 'final' && copied.ok;
+  const copyStatus = copied
+    ? (copied.ok ? `Copied ${n === 1 ? 'the stream' : `${n} final outputs`}` : 'The browser blocked the clipboard')
+    : '';
+  const copyTextAll = useMemo(
+    () =>
+      snap.streams
+        .map((s) => {
+          const t = texts.get(s.slot);
+          const think = (t?.think ?? s.think).trim();
+          const answer = (t?.answer ?? s.text).trim();
+          const parts = [`## Stream ${slotLabel(s.slot)}`];
+          if (s.label) parts.push(`> ${s.label}`);
+          if (think) parts.push('### Thinking', think);
+          parts.push('### Answer', answer || '_No answer._');
+          if (s.error) parts.push(`**Failed:** ${s.error}`);
+          return parts.join('\n\n');
+        })
+        .join('\n\n'),
+    [snap.streams, texts],
+  );
   return (
     <Panel
       title="Final outputs"
@@ -86,17 +110,31 @@ function FinalOutputs({ snap, status, sweep, actions, modelled }: { snap: LiveSn
       actions={actions}
       className="strm-outputs"
     >
+      <span className="visually-hidden" role="status">{copyStatus}</span>
       <details className="strm-outputs__details" open={shown} onToggle={(e) => { setShown(e.currentTarget.open); }}>
         <summary>
           <ChevronRight aria-hidden="true" />
           {shown ? 'Hide' : 'Show'} {n} {n === 1 ? 'stream' : 'streams'}
         </summary>
         {shown ? (
-          <Grid density={density} count={n} label="Final outputs">
-            {snap.streams.map((s) => (
-              <StreamCard key={s.slot} stream={s} text={texts.get(s.slot)} state={cardState(s, false)} density={density} requests={snap.requests} showcase={snap.showcase} live={false} onOpen={setOpen} />
-            ))}
-          </Grid>
+          <>
+            <div className="strm-outputs__bar">
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={isCopied ? <Check /> : <Copy />}
+                disabled={!copyTextAll}
+                onClick={() => { copy('final', copyTextAll); }}
+              >
+                {isCopied ? 'Copied' : 'Copy'}
+              </Button>
+            </div>
+            <Grid density={density} count={n} label="Final outputs">
+              {snap.streams.map((s) => (
+                <StreamCard key={s.slot} stream={s} text={texts.get(s.slot)} state={cardState(s, false)} density={density} requests={snap.requests} showcase={snap.showcase} live={false} onOpen={setOpen} />
+              ))}
+            </Grid>
+          </>
         ) : null}
       </details>
       {opened ? (

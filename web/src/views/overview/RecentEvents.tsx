@@ -32,8 +32,9 @@ const viewAll = (
 
 export function RecentEvents() {
   const all = useEvents((s) => s.events);
+  const clockOffset = useCluster((s) => s.clockOffset);
   const incidents = useMemo(() => recentIncidents(all, COUNT), [all]);
-  const now = useNow(15_000, incidents.length > 0) / 1000 + useCluster.getState().clockOffset;
+  const now = useNow(15_000, incidents.length > 0) / 1000 + clockOffset;
   return (
     <Panel title="Recent events" actions={viewAll} className="ov-events">
       {incidents.length ? (
@@ -45,22 +46,24 @@ export function RecentEvents() {
             const open = e.kind === 'alert' && !resolved;
             return (
               <li key={e.id} className={`ov-event${resolved ? ' ov-event--resolved' : ''}`}>
-                <span className={`ov-event__sev ${m.tone}`}>
-                  <Icon aria-hidden="true" strokeWidth={2.25} />
-                  <span>{m.label}</span>
-                </span>
-                <span className="ov-event__body">
-                  <span className="ov-event__title" title={e.title}>{e.title}</span>
-                  <span className="ov-event__detail">
-                    {open ? <span className="ov-event__open">Open · </span> : null}
-                    {resolved && e.resolved_ts != null
-                      ? `Was ${e.severity} · lasted ${formatDuration(e.resolved_ts - e.ts)}${recovery ? ` · ${recovery.detail.split(' · ')[0] ?? ''}` : ''}`
-                      : e.detail}
+                <Link href={`${paths.alerts}?event=${e.id}`} className="ov-event__link">
+                  <span className={`ov-event__sev ${m.tone}`}>
+                    <Icon aria-hidden="true" strokeWidth={2.25} />
+                    <span>{m.label}</span>
                   </span>
-                </span>
-                <time className="ov-event__time" dateTime={new Date(at * 1000).toISOString()} title={formatClock(at)}>
-                  {formatAgo(at, now)}
-                </time>
+                  <span className="ov-event__body">
+                    <span className="ov-event__title" title={e.title}>{e.title}</span>
+                    <span className="ov-event__detail">
+                      {open ? <span className="ov-event__open">Open · </span> : null}
+                      {resolved && e.resolved_ts != null
+                        ? `Was ${e.severity} · lasted ${formatDuration(e.resolved_ts - e.ts)}${recovery ? ` · ${recovery.detail.split(' · ')[0] ?? ''}` : ''}`
+                        : e.detail}
+                    </span>
+                  </span>
+                  <time className="ov-event__time" dateTime={new Date(at * 1000).toISOString()} title={formatClock(at)}>
+                    {formatAgo(at, now)}
+                  </time>
+                </Link>
               </li>
             );
           })}

@@ -61,9 +61,10 @@ export function Stat({ label, value, format, delta, stale, updatedAt, unsupporte
 
 function StaleNote({ updatedAt }: { updatedAt: number | null }) {
   const now = useNow(1000, updatedAt != null);
+  const clockOffset = useCluster((s) => s.clockOffset);
   return (
     <div className="stat__footer stat__footer--stale">
-      {updatedAt ? `Updated ${formatAgo(updatedAt, now / 1000 + useCluster.getState().clockOffset)}` : 'No recent data'}
+      {updatedAt ? `Updated ${formatAgo(updatedAt, now / 1000 + clockOffset)}` : 'No recent data'}
     </div>
   );
 }

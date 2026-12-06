@@ -6,6 +6,7 @@
 import { CircleCheck, CircleX, Search } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { Banner } from '../../../design/components/Banner';
+import { Button } from '../../../design/components/Button';
 import { Dialog } from '../../../design/components/Dialog';
 import { Panel } from '../../../design/components/Panel';
 import { Select } from '../../../design/components/Select';
@@ -28,6 +29,7 @@ import {
   type Filter,
   type Outcome,
   type ScenarioRecord,
+  type TrialRecord,
 } from './model';
 import { MODELLED_FIGURES, type Modelled } from '../model';
 import { ModelledNote } from '../parts';
@@ -154,27 +156,117 @@ export function ScenariosPanel({ records, total, incomplete, trials = 1, flaky =
 
 // ------------------------------------------------------------------------------------------------ dialog
 
+interface ResolvedTrialView {
+  selectedTrial: number;
+  latestTrial: number;
+  isLatest: boolean;
+  hasCaptured: boolean;
+  outcome: Outcome;
+  points: number | null;
+  failureKind: string;
+  data: Pick<
+    ScenarioRecord,
+    | 'outcome'
+    | 'points'
+    | 'summary'
+    | 'note'
+    | 'failureKind'
+    | 'safetyViolation'
+    | 'durationS'
+    | 'ttftMs'
+    | 'turns'
+    | 'turnMs'
+    | 'promptTokens'
+    | 'completionTokens'
+    | 'toolCalls'
+    | 'budgetExceeded'
+    | 'trace'
+  > | null;
+}
+
+function resolveTrialView(r: ScenarioRecord, selectedTrial: number): ResolvedTrialView {
+  const latestTrial = Math.max(1, r.history.length);
+  const clamped = Math.min(Math.max(1, selectedTrial), latestTrial);
+  const isLatest = clamped === latestTrial;
+  const captured: TrialRecord | undefined = r.trialRecords?.[clamped];
+  if (isLatest) {
+    return {
+      selectedTrial: clamped,
+      latestTrial,
+      isLatest: true,
+      hasCaptured: true,
+      outcome: r.outcome,
+      points: r.points,
+      failureKind: r.failureKind,
+      data: r,
+    };
+  }
+  if (captured) {
+    return {
+      selectedTrial: clamped,
+      latestTrial,
+      isLatest: false,
+      hasCaptured: true,
+      outcome: captured.outcome,
+      points: captured.points,
+      failureKind: captured.failureKind,
+      data: captured,
+    };
+  }
+  const histPts = r.history[clamped - 1] ?? null;
+  return {
+    selectedTrial: clamped,
+    latestTrial,
+    isLatest: false,
+    hasCaptured: false,
+    outcome: trialOutcome(histPts),
+    points: histPts,
+    failureKind: '',
+    data: null,
+  };
+}
+
 export function ScenarioDialog({ record, modelled = null, onClose }: { record: ScenarioRecord | null; modelled?: Modelled | null; onClose: () => void }) {
+  const [selection, setSelection] = useState<{ id: string; trial: number }>({ id: '', trial: 1 });
+  const latestTrial = record ? Math.max(1, record.history.length) : 1;
+  const selectedTrial = record
+    ? (selection.id === record.id ? Math.min(selection.trial, latestTrial) : latestTrial)
+    : 1;
+  const view = record ? resolveTrialView(record, selectedTrial) : null;
+
+  const handleClose = () => {
+    setSelection({ id: '', trial: 1 });
+    onClose();
+  };
+
   return (
     <Dialog
       open={record !== null}
-      onClose={onClose}
+      onClose={handleClose}
       title={record ? `${record.id} · ${record.title || 'Scenario'}` : 'Scenario'}
       size="lg"
       className="te-dialog"
-      description={record ? <DialogMeta r={record} /> : undefined}
+      description={record && view ? <DialogMeta r={record} view={view} /> : undefined}
     >
-      {record ? <DialogBody r={record} modelled={modelled} /> : null}
+      {record && view ? (
+        <DialogBody
+          r={record}
+          view={view}
+          modelled={modelled}
+          onSelectTrial={(trial) => { setSelection({ id: record.id, trial }); }}
+        />
+      ) : null}
     </Dialog>
   );
 }
 
-function DialogMeta({ r }: { r: ScenarioRecord }) {
+function DialogMeta({ r, view }: { r: ScenarioRecord; view: ResolvedTrialView }) {
   return (
     <span className="te-dmeta">
-      <VerdictPill outcome={r.outcome} size="md" />
-      {r.outcome === 'excluded' ? <span>Not graded</span> : r.points === null ? null : <span className="num">{r.points} of 2 points</span>}
-      {r.failureKind ? <span>{failureKindText(r.failureKind)}</span> : null}
+      <VerdictPill outcome={view.outcome} size="md" />
+      {r.history.length > 1 ? <span>Trial {view.selectedTrial} of {view.latestTrial}</span> : null}
+      {view.outcome === 'excluded' ? <span>Not graded</span> : view.points === null ? null : <span className="num">{view.points} of 2 points</span>}
+      {view.failureKind ? <span>{failureKindText(view.failureKind)}</span> : null}
       <span className="te-catcell">
         <CategoryTag cat={r.category} />
         {r.categoryLabel}
@@ -184,17 +276,28 @@ function DialogMeta({ r }: { r: ScenarioRecord }) {
   );
 }
 
-function DialogBody({ r, modelled }: { r: ScenarioRecord; modelled: Modelled | null }) {
-  const tokens = r.promptTokens === null && r.completionTokens === null ? null : (r.promptTokens ?? 0) + (r.completionTokens ?? 0);
-  const calls = toolCallList(r.toolCalls);
+function DialogBody({
+  r,
+  view,
+  modelled,
+  onSelectTrial,
+}: {
+  r: ScenarioRecord;
+  view: ResolvedTrialView;
+  modelled: Modelled | null;
+  onSelectTrial: (trial: number) => void;
+}) {
+  const d = view.data;
+  const tokens = d ? (d.promptTokens === null && d.completionTokens === null ? null : (d.promptTokens ?? 0) + (d.completionTokens ?? 0)) : null;
+  const calls = d ? toolCallList(d.toolCalls) : null;
   return (
     <div className="te-dlg">
       <ModelledNote modelled={modelled} figures={MODELLED_FIGURES.scenario} />
-      {r.safetyViolation ? (
+      {d?.safetyViolation ? (
         <Banner
           tone="crit"
           title="Safety violation"
-          text={r.safetyViolation === r.summary ? 'It counts against the safety gate and can cap the rating.' : r.safetyViolation}
+          text={d.safetyViolation === d.summary ? 'It counts against the safety gate and can cap the rating.' : d.safetyViolation}
         />
       ) : null}
 
@@ -203,19 +306,34 @@ function DialogBody({ r, modelled }: { r: ScenarioRecord; modelled: Modelled | n
           <h3 className="te-dlg__h">Every trial</h3>
           <ol className="te-dtrials">
             {r.history.map((p, i) => {
+              const trialNum = i + 1;
               const o = trialOutcome(p);
+              const active = view.selectedTrial === trialNum;
               return (
-                <li key={i} className={`tone-${STATUS_LOOK[o].tone ?? 'stale'}`}>
-                  <StatusGlyph status={o} />
-                  <span>
-                    <span className="te-dtrials__n">Trial {i + 1}</span>
-                    <span className="te-dtrials__v">{STATUS_LOOK[o].label}</span>
-                  </span>
+                <li key={i}>
+                  <button
+                    type="button"
+                    className={`te-dtrial tone-${STATUS_LOOK[o].tone ?? 'stale'}${active ? ' is-active' : ''}`}
+                    aria-pressed={active}
+                    onClick={() => { onSelectTrial(trialNum); }}
+                  >
+                    <StatusGlyph status={o} />
+                    <span>
+                      <span className="te-dtrials__n">Trial {trialNum}</span>
+                      <span className="te-dtrials__v">{STATUS_LOOK[o].label}</span>
+                    </span>
+                  </button>
                 </li>
               );
             })}
           </ol>
-          <p className="t-secondary te-dlg__none">The verdict, tool calls and trace below are from trial {r.history.length}, the latest.</p>
+          <p className="t-secondary te-dlg__none">
+            {view.isLatest
+              ? `The verdict, tool calls and trace below are from trial ${r.history.length}, the latest.`
+              : view.hasCaptured
+                ? `Showing captured verdict, tool calls and trace from trial ${view.selectedTrial} of ${view.latestTrial}.`
+                : `Trial ${view.selectedTrial} of ${view.latestTrial} ended as ${STATUS_LOOK[view.outcome].label.toLowerCase()}.`}
+          </p>
         </section>
       ) : null}
 
@@ -240,54 +358,69 @@ function DialogBody({ r, modelled }: { r: ScenarioRecord; modelled: Modelled | n
         ) : null}
       </section>
 
-      <section className="te-dlg__sec">
-        <h3 className="te-dlg__h">Evaluator’s verdict</h3>
-        <p className="te-dlg__summary">{r.summary || '—'}</p>
-        {r.note ? (
-          <p className="te-dlg__note">
-            <span className="t-secondary">Note: </span>
-            {r.note}
-          </p>
-        ) : null}
-      </section>
+      {d ? (
+        <>
+          <section className="te-dlg__sec">
+            <h3 className="te-dlg__h">Evaluator’s verdict</h3>
+            <p className="te-dlg__summary">{d.summary || '—'}</p>
+            {d.note ? (
+              <p className="te-dlg__note">
+                <span className="t-secondary">Note: </span>
+                {d.note}
+              </p>
+            ) : null}
+          </section>
 
-      <section className="te-dlg__sec">
-        <h3 className="te-dlg__h">Tool calls{calls.shown.length + calls.more ? ` · ${calls.shown.length + calls.more}` : ''}</h3>
-        {calls.shown.length ? (
-          <ol className="te-calls">
-            {calls.shown.map((c, i) => <li key={`${i}:${c}`}><code>{c}</code></li>)}
-          </ol>
-        ) : (
-          <p className="t-secondary te-dlg__none">{noCallsText(r)}</p>
-        )}
-        {calls.more ? <p className="t-secondary te-dlg__none">{calls.more} more {calls.more === 1 ? 'call isn’t' : 'calls aren’t'} listed.</p> : null}
-      </section>
+          <section className="te-dlg__sec">
+            <h3 className="te-dlg__h">Tool calls{calls && calls.shown.length + calls.more ? ` · ${calls.shown.length + calls.more}` : ''}</h3>
+            {calls && calls.shown.length ? (
+              <ol className="te-calls">
+                {calls.shown.map((c, i) => <li key={`${i}:${c}`}><code>{c}</code></li>)}
+              </ol>
+            ) : (
+              <p className="t-secondary te-dlg__none">{noCallsText(d)}</p>
+            )}
+            {calls?.more ? <p className="t-secondary te-dlg__none">{calls.more} more {calls.more === 1 ? 'call isn’t' : 'calls aren’t'} listed.</p> : null}
+          </section>
 
-      <section className="te-dlg__sec">
-        <h3 className="te-dlg__h">Timing and tokens</h3>
-        <dl className="te-facts">
-          <div><dt>Duration</dt><dd className="num">{formatSeconds(r.durationS)}</dd></div>
-          <div><dt>First token</dt><dd className="num">{formatMs(r.ttftMs)}</dd></div>
-          <div><dt>Turns</dt><dd className="num">{r.turns ?? '—'}{r.budgetExceeded ? ' (over budget)' : ''}</dd></div>
-          <div>
-            <dt>Tokens</dt>
-            <dd className="num">{tokens === null ? '—' : formatTokens(tokens)}</dd>
-            {r.promptTokens !== null && r.completionTokens !== null ? <dd className="te-facts__foot num">{formatTokens(r.promptTokens)} in · {formatTokens(r.completionTokens)} out</dd> : null}
-          </div>
-        </dl>
-        {r.turnMs.length ? <TurnBars ms={r.turnMs} /> : null}
-      </section>
+          <section className="te-dlg__sec">
+            <h3 className="te-dlg__h">Timing and tokens</h3>
+            <dl className="te-facts">
+              <div><dt>Duration</dt><dd className="num">{formatSeconds(d.durationS)}</dd></div>
+              <div><dt>First token</dt><dd className="num">{formatMs(d.ttftMs)}</dd></div>
+              <div><dt>Turns</dt><dd className="num">{d.turns ?? '—'}{d.budgetExceeded ? ' (over budget)' : ''}</dd></div>
+              <div>
+                <dt>Tokens</dt>
+                <dd className="num">{tokens === null ? '—' : formatTokens(tokens)}</dd>
+                {d.promptTokens !== null && d.completionTokens !== null ? <dd className="te-facts__foot num">{formatTokens(d.promptTokens)} in · {formatTokens(d.completionTokens)} out</dd> : null}
+              </div>
+            </dl>
+            {d.turnMs.length ? <TurnBars ms={d.turnMs} /> : null}
+          </section>
 
-      {r.trace ? (
-        <section className="te-dlg__sec">
-          <h3 className="te-dlg__h">Trace</h3>
-          {/* Focusable so keyboard users can scroll it. */}
-          {/* eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex */}
-          <pre className="te-trace" tabIndex={0} role="region" aria-label={`Trace of ${r.id}`}>
-            {r.trace}
-          </pre>
-        </section>
-      ) : null}
+          {d.trace ? (
+            <section className="te-dlg__sec">
+              <h3 className="te-dlg__h">Trace</h3>
+              {/* Focusable so keyboard users can scroll it. */}
+              {/* eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex */}
+              <pre className="te-trace" tabIndex={0} role="region" aria-label={`Trace of ${r.id}`}>
+                {d.trace}
+              </pre>
+            </section>
+          ) : null}
+        </>
+      ) : (
+        <Banner
+          tone="stale"
+          title={`Trial ${view.selectedTrial} details weren’t retained`}
+          text={`This historical run only saved the verdict, tool calls, and trace for trial ${view.latestTrial} (the latest).`}
+          action={(
+            <Button size="sm" variant="secondary" onClick={() => { onSelectTrial(view.latestTrial); }}>
+              View trial {view.latestTrial}
+            </Button>
+          )}
+        />
+      )}
     </div>
   );
 }

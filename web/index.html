@@ -4,11 +4,24 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#0b0c0f" />
+    <meta name="theme-color" content="#eceef2" media="(prefers-color-scheme: light)" />
     <title>Sparkline</title>
+    <meta name="description" content="Real-time GPU cluster monitoring, thermal diagnostics, memory fit calculator, and LLM benchmark console." />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="Sparkline" />
+    <meta property="og:description" content="Real-time GPU cluster monitoring, thermal diagnostics, memory fit calculator, and LLM benchmark console." />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <script src="/theme-init.js"></script>
   </head>
   <body>
+    <noscript>
+      <div style="margin:2rem auto;max-width:34rem;padding:1.25rem 1.5rem;border:1px solid #3d414d;border-radius:12px;background:#141519;color:#f3f4f6;font-family:system-ui,-apple-system,sans-serif;line-height:1.5;">
+        <h1 style="margin:0 0 0.5rem;font-size:1.125rem;font-weight:600;">JavaScript is required</h1>
+        <p style="margin:0;color:#a8acb5;font-size:0.9375rem;">Sparkline requires JavaScript to stream live cluster telemetry, render charts, and manage benchmarks. Enable JavaScript in your browser and reload this page.</p>
+      </div>
+    </noscript>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
