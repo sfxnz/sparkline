@@ -18,7 +18,7 @@ COPY server/tests/fixtures/console/node_info.json server/tests/fixtures/console/
 RUN npm run build
 
 # --- 2. Python package --------------------------------------------------------------------------------
-FROM python:3.12-slim-bookworm@sha256:34386ef0cb081344d7ec1c103ba398e6e9f64e9ab3a1509accc92a4e24a07258 AS build
+FROM python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3 AS build
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_CACHE_DIR=1
 COPY server/pyproject.toml server/requirements.lock /src/server/
 COPY server/sparkline /src/server/sparkline
@@ -28,7 +28,7 @@ RUN python -m venv /opt/sparkline/venv \
  && /opt/sparkline/venv/bin/python -m compileall -q /opt/sparkline/venv/lib
 
 # --- 3. runtime ---------------------------------------------------------------------------------------
-FROM python:3.12-slim-bookworm@sha256:34386ef0cb081344d7ec1c103ba398e6e9f64e9ab3a1509accc92a4e24a07258
+FROM python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
 ARG SPARKLINE_GIT_SHA=""
 LABEL org.opencontainers.image.title="Sparkline console" \
       org.opencontainers.image.description="Live telemetry and benchmarking for NVIDIA DGX Spark clusters" \
