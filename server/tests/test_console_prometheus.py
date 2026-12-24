@@ -421,7 +421,7 @@ def test_an_old_successful_scrape_does_not_hide_current_downtime_or_republish_ol
 
 def test_the_readme_lists_exactly_the_families_the_console_exports():
     exported = {f.name for f in (NODE_UP, NODE_LAST_SAMPLE, MODEL_SERVER_INFO, *EXPORTED.values())}
-    documented = set(re.findall(r"`(sparkline_[a-z0-9_]+)`", (REPO / "README.md").read_text()))
+    documented = set(re.findall(r"`(sparkline_[a-z0-9_]+)`", (REPO / "docs" / "reference.md").read_text()))
     assert documented == exported
 
 

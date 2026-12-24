@@ -1,0 +1,172 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-label="Sparkline: Live GPU telemetry, capacity planning, and reproducible LLM benchmarks">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b0d12" />
+      <stop offset="52%" stop-color="#111521" />
+      <stop offset="100%" stop-color="#171422" />
+    </linearGradient>
+
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#e7e5e4" stroke-opacity="0.045" stroke-width="1" />
+    </pattern>
+
+    <radialGradient id="glowIndigo" cx="18%" cy="18%" r="58%">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="glowStone" cx="84%" cy="80%" r="52%">
+      <stop offset="0%" stop-color="#d6c7b2" stop-opacity="0.14" />
+      <stop offset="100%" stop-color="#d6c7b2" stop-opacity="0" />
+    </radialGradient>
+
+    <linearGradient id="wavePrimary" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#818cf8" />
+      <stop offset="100%" stop-color="#d6c7b2" />
+    </linearGradient>
+
+    <linearGradient id="waveSecondary" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#6366f1" />
+      <stop offset="100%" stop-color="#a5b4fc" />
+    </linearGradient>
+
+    <linearGradient id="chartArea" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#818cf8" stop-opacity="0.32" />
+      <stop offset="70%" stop-color="#6366f1" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0" />
+    </linearGradient>
+  </defs>
+
+  <!-- Obsidian canvas, 40x40 grid, dual radial glows -->
+  <rect width="1280" height="640" fill="url(#bg)" />
+  <rect width="1280" height="640" fill="url(#grid)" />
+  <rect width="1280" height="640" fill="url(#glowIndigo)" />
+  <rect width="1280" height="640" fill="url(#glowStone)" />
+
+  <!-- Top signature hairline -->
+  <rect x="0" y="0" width="1280" height="3" fill="url(#wavePrimary)" />
+
+  <!-- 3 sweeping Bezier telemetry waves -->
+  <g fill="none" stroke-linecap="round">
+    <path d="M -40 356 C 180 288, 360 412, 620 334 C 860 262, 1040 374, 1320 296"
+          stroke="url(#wavePrimary)" stroke-width="2" stroke-opacity="0.22" />
+    <path d="M -40 388 C 210 336, 420 434, 680 364 C 920 300, 1090 398, 1320 340"
+          stroke="url(#waveSecondary)" stroke-width="1.5" stroke-opacity="0.16" />
+    <path d="M -40 422 C 240 380, 480 456, 740 396 C 960 344, 1130 420, 1320 382"
+          stroke="url(#wavePrimary)" stroke-width="1.2" stroke-opacity="0.11" />
+  </g>
+
+  <!-- Left hero column -->
+  <g transform="translate(64, 56)">
+    <!-- Eyebrow pill -->
+    <rect x="0" y="0" width="244" height="32" rx="16" fill="#1e1b4b" stroke="#6366f1" stroke-opacity="0.55" stroke-width="1.25" />
+    <circle cx="20" cy="16" r="4" fill="#818cf8" />
+    <text x="34" y="21" fill="#c7d2fe" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, monospace" font-size="12.5" font-weight="600" letter-spacing="1.4">DGX SPARK // LINUX GPU</text>
+
+    <!-- Title -->
+    <text x="0" y="132" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif" font-size="78" font-weight="800" letter-spacing="-2.4">Sparkline</text>
+
+    <!-- Subtitle -->
+    <text x="0" y="190" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif" font-size="24" font-weight="400">Live GPU telemetry, capacity planning,</text>
+    <text x="0" y="226" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif" font-size="24" font-weight="400">and reproducible LLM benchmarks</text>
+
+    <!-- Accent rule -->
+    <rect x="0" y="264" width="96" height="4" rx="2" fill="url(#wavePrimary)" />
+  </g>
+
+  <!-- Top-right live telemetry terminal card -->
+  <g transform="translate(704, 48)">
+    <rect x="0" y="0" width="512" height="316" rx="16" fill="#0b0c0f" fill-opacity="0.88" stroke="#a5b4fc" stroke-opacity="0.22" stroke-width="1.25" />
+
+    <!-- Terminal header -->
+    <circle cx="22" cy="22" r="5" fill="#818cf8" />
+    <circle cx="38" cy="22" r="5" fill="#d6c7b2" />
+    <circle cx="54" cy="22" r="5" fill="#52525b" />
+    <text x="74" y="26" fill="#c7d2fe" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, monospace" font-size="11.5" font-weight="600" letter-spacing="0.9">CLUSTER TELEMETRY // 1 HZ</text>
+
+    <!-- ONLINE badge with 24px right padding -->
+    <rect x="406" y="11" width="82" height="22" rx="11" fill="#052e2b" fill-opacity="0.85" stroke="#34d399" stroke-opacity="0.45" stroke-width="1" />
+    <circle cx="420" cy="22" r="3.5" fill="#34d399" />
+    <text x="431" y="26" fill="#34d399" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, monospace" font-size="10.5" font-weight="700" letter-spacing="0.8">ONLINE</text>
+
+    <line x1="0" y1="44" x2="512" y2="44" stroke="#a5b4fc" stroke-opacity="0.14" stroke-width="1" />
+
+    <!-- Chart grid lines (24px side padding) -->
+    <g stroke="#e7e5e4" stroke-opacity="0.07" stroke-width="1" stroke-dasharray="3 5">
+      <line x1="24" y1="78" x2="488" y2="78" />
+      <line x1="24" y1="118" x2="488" y2="118" />
+      <line x1="24" y1="158" x2="488" y2="158" />
+      <line x1="24" y1="198" x2="488" y2="198" />
+    </g>
+
+    <!-- Secondary warm-stone telemetry wave -->
+    <path d="M 24 188 C 86 184, 134 172, 194 176 C 254 180, 304 156, 366 150 C 414 146, 452 136, 484 128"
+          fill="none" stroke="url(#waveSecondary)" stroke-width="2" stroke-opacity="0.72" stroke-linecap="round" />
+
+    <!-- Primary sweeping indigo/stone telemetry curve + fill -->
+    <path d="M 24 182 C 74 176, 112 146, 158 152 C 204 158, 238 112, 286 118 C 334 124, 372 86, 420 92 C 448 95, 468 78, 484 70 L 484 210 L 24 210 Z"
+          fill="url(#chartArea)" />
+    <path d="M 24 182 C 74 176, 112 146, 158 152 C 204 158, 238 112, 286 118 C 334 124, 372 86, 420 92 C 448 95, 468 78, 484 70"
+          fill="none" stroke="url(#wavePrimary)" stroke-width="3" stroke-linecap="round" />
+
+    <!-- Live endpoint glow -->
+    <circle cx="484" cy="70" r="10" fill="#818cf8" fill-opacity="0.26" />
+    <circle cx="484" cy="70" r="4.5" fill="#ffffff" stroke="#6366f1" stroke-width="2" />
+
+    <!-- Bottom telemetry metric boxes (24px left/right padding) -->
+    <g transform="translate(24, 230)">
+      <rect x="0" y="0" width="146" height="62" rx="10" fill="#111521" stroke="#a5b4fc" stroke-opacity="0.14" stroke-width="1" />
+      <rect x="0" y="10" width="3" height="42" rx="1.5" fill="#818cf8" />
+      <text x="14" y="24" fill="#94a3b8" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', monospace" font-size="10.5" font-weight="600" letter-spacing="0.8">GPU UTIL</text>
+      <text x="14" y="48" fill="#f8fafc" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', monospace" font-size="18" font-weight="700">94.2%</text>
+
+      <rect x="159" y="0" width="146" height="62" rx="10" fill="#111521" stroke="#a5b4fc" stroke-opacity="0.14" stroke-width="1" />
+      <rect x="159" y="10" width="3" height="42" rx="1.5" fill="#d6c7b2" />
+      <text x="173" y="24" fill="#94a3b8" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', monospace" font-size="10.5" font-weight="600" letter-spacing="0.8">CX7 ROCE</text>
+      <text x="173" y="48" fill="#d6c7b2" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', monospace" font-size="18" font-weight="700">185 Gb/s</text>
+
+      <rect x="318" y="0" width="146" height="62" rx="10" fill="#111521" stroke="#a5b4fc" stroke-opacity="0.14" stroke-width="1" />
+      <rect x="318" y="10" width="3" height="42" rx="1.5" fill="#34d399" />
+      <text x="332" y="24" fill="#94a3b8" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', monospace" font-size="10.5" font-weight="600" letter-spacing="0.8">UNIFIED MEM</text>
+      <text x="332" y="48" fill="#34d399" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', monospace" font-size="18" font-weight="700">212 GiB</text>
+    </g>
+  </g>
+
+  <!-- 3 left-accented dark obsidian feature cards -->
+  <g transform="translate(64, 404)">
+    <!-- Card 1 -->
+    <g transform="translate(0, 0)">
+      <rect x="0" y="0" width="368" height="146" rx="12" fill="#0b0c0f" fill-opacity="0.86" stroke="#a5b4fc" stroke-opacity="0.16" stroke-width="1.2" />
+      <rect x="0" y="16" width="4" height="114" rx="2" fill="#818cf8" />
+      <text x="24" y="36" fill="#818cf8" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', monospace" font-size="11" font-weight="600" letter-spacing="1.2">01 // REAL TELEMETRY</text>
+      <text x="24" y="72" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif" font-size="22" font-weight="700">Honest Hardware</text>
+      <text x="24" y="102" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif" font-size="14">Real UMA residency, GPU clocks, swap,</text>
+      <text x="24" y="122" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif" font-size="14">and RoCE fabric sampled at 1 Hz.</text>
+    </g>
+
+    <!-- Card 2 -->
+    <g transform="translate(392, 0)">
+      <rect x="0" y="0" width="368" height="146" rx="12" fill="#0b0c0f" fill-opacity="0.86" stroke="#a5b4fc" stroke-opacity="0.16" stroke-width="1.2" />
+      <rect x="0" y="16" width="4" height="114" rx="2" fill="#d6c7b2" />
+      <text x="24" y="36" fill="#d6c7b2" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', monospace" font-size="11" font-weight="600" letter-spacing="1.2">02 // CAPACITY PLANNER</text>
+      <text x="24" y="72" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif" font-size="22" font-weight="700">Will It Fit?</text>
+      <text x="24" y="102" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif" font-size="14">Exact weights, KV cache, and overhead</text>
+      <text x="24" y="122" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif" font-size="14">budgeting before you pull weights.</text>
+    </g>
+
+    <!-- Card 3 -->
+    <g transform="translate(784, 0)">
+      <rect x="0" y="0" width="368" height="146" rx="12" fill="#0b0c0f" fill-opacity="0.86" stroke="#a5b4fc" stroke-opacity="0.16" stroke-width="1.2" />
+      <rect x="0" y="16" width="4" height="114" rx="2" fill="#a5b4fc" />
+      <text x="24" y="36" fill="#a5b4fc" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', monospace" font-size="11" font-weight="600" letter-spacing="1.2">03 // VERIFIED PROVENANCE</text>
+      <text x="24" y="72" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif" font-size="22" font-weight="700">Shareable Cards</text>
+      <text x="24" y="102" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif" font-size="14">Deterministic SHA-256 bundles and</text>
+      <text x="24" y="122" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif" font-size="14">redacted SVG benchmark cards.</text>
+    </g>
+  </g>
+
+  <!-- Footer bar -->
+  <line x1="64" y1="576" x2="1216" y2="576" stroke="#e7e5e4" stroke-opacity="0.10" stroke-width="1" />
+  <text x="64" y="610" fill="#a5b4fc" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, monospace" font-size="15.5" font-weight="600">github.com/sfxnz/sparkline</text>
+  <text x="1216" y="610" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, monospace" font-size="14">MIT License · Self-Hosted · LAN-Only</text>
+</svg>

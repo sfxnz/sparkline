@@ -62,11 +62,16 @@ def main(argv: list[str] | None = None) -> None:
         from ..tune import main as tune
 
         sys.exit(tune(argv[1:]))
+    if argv[:1] == ["export"]:
+        from ..export import main as export
+
+        sys.exit(export(argv[1:]))
     p = argparse.ArgumentParser(
         prog="sparkline",
         description="Sparkline aggregator and web API",
         epilog="sparkline update: update this host to the latest release, then, on the console host, every "
-        "node in /etc/sparkline/console.toml (sparkline update --help)",
+        "node in /etc/sparkline/console.toml (sparkline update --help); "
+        "sparkline export: export a public-safe, redacted evidence bundle (sparkline export --help)",
     )
     p.add_argument(
         "--config", type=Path, help="TOML config (default $SPARKLINE_CONFIG or /etc/sparkline/console.toml)"
