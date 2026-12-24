@@ -16,11 +16,13 @@ import io
 import json
 import logging
 import secrets
+import statistics
 import time
 from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import ValidationError
@@ -39,6 +41,8 @@ from ..common.schema import (
     NodeInfo,
     Problem,
 )
+from ..common.throttle import LIMITING_MASK
+from .bench_compare import comparison_issues, prepare_inference, result_method
 from .bench_store import BenchStore
 from .cluster import Cluster
 from .nodes import AuthRejected, classify
@@ -59,6 +63,8 @@ REGISTRY = [
     "nccl-allreduce",
     "rdma-bw-lat",
     "storage-fio",
+    "llm-decode",
+    "llm-prefill",
     "llm-inference",
     "llm-showcase",
     "tool-eval",
@@ -257,14 +263,13 @@ def apply_baseline(
     instead: 0.5 % -> 1 % throttled is +0.5 points, not +100 %, and a 0 % baseline still compares."""
 
     def key(r: BenchResult) -> tuple:
-        # A CPU smoke run never compares with a GPU measurement, nor fio with the built-in storage runner.
-        return (r.metric, r.node_id, r.extras.get("smoke") is True, r.extras.get("method"))
+        return (r.metric, r.node_id, result_method(r))
 
-    base = {key(r): r.value for r in base_results if not unsupported(r)}
+    base = {key(r): r.value for r in base_results if not unsupported(r) and not r.extras.get("failed")}
     out = []
     for r in results:
         b = base.get(key(r))
-        if b is None or unsupported(r):
+        if b is None or unsupported(r) or r.extras.get("failed"):
             continue
         r.baseline = b
         points = r.unit == "%"
@@ -288,6 +293,14 @@ def merge_description(bench_id: str, by_node: dict[str, str]) -> str | None:
         if note := d[len(bench.description) :].strip():
             notes.setdefault(note, []).append(node)
     return " ".join([bench.description, *(f"{', '.join(ns)}: {n}" for n, ns in notes.items())])
+
+
+def _prompt_limit(spec: BenchSpec) -> int:
+    """Use the client's advertised input limit. Do not infer long-prompt support from its version."""
+    for p in spec.params:
+        if p.name == "prompt_tokens" and p.type == "int" and p.max and p.max > 0 and p.max.is_integer():
+            return int(p.max)
+    return 65_536  # Limit through 0.5 when a catalog supplies no usable upper bound.
 
 
 def fmt_num(v: float) -> str:
@@ -340,6 +353,73 @@ def _halve(values: list[float], bitmask: bool) -> list[float]:
     if len(values) % 2:
         out.append(values[-1])
     return out
+
+
+def telemetry_trust(run: BenchRun, sources: Mapping[str, Any]) -> dict[str, Any]:
+    """Summarize hardware identity and thermal/clock/swap stability recorded during a run."""
+    temps: list[float] = []
+    powers: list[float] = []
+    clocks: list[float] = []
+    masks: list[int] = []
+    sample_count = 0
+    for n in run.nodes:
+        pre = f"telemetry.{n}."
+        ts_list = run.series.get(pre + "ts") or []
+        sm_list = run.series.get(pre + "sm_mhz") or []
+        sample_count = max(sample_count, len(ts_list), len(sm_list))
+        temps.extend(float(v) for v in (run.series.get(pre + "temp_c") or []) if v > 0)
+        powers.extend(float(v) for v in (run.series.get(pre + "power_w") or []) if v > 0)
+        clocks.extend(float(v) for v in sm_list if v > 0)
+        masks.extend(int(v) for v in (run.series.get(pre + "throttle_mask") or []))
+
+    steady_clocks: bool | None = None
+    if len(clocks) >= 2:
+        throttled = any(m & LIMITING_MASK for m in masks)
+        mean_clk = statistics.fmean(clocks)
+        cv = (statistics.pstdev(clocks) / mean_clk * 100.0) if mean_clk > 0 else 0.0
+        steady_clocks = (not throttled) and cv <= 5.0
+
+    # Derive cluster/hardware label from online/configured cluster sources.
+    gb10_nodes = 0
+    gpu_names: list[str] = []
+    swaps: list[int] = []
+    for nid, src in sources.items():
+        info = getattr(getattr(src, "state", None), "info", None)
+        if info is not None and getattr(info, "gpus", None):
+            if any(g.name == "NVIDIA GB10" for g in info.gpus):
+                gb10_nodes += 1
+            for g in info.gpus:
+                if g.name and g.name not in gpu_names:
+                    gpu_names.append(g.name)
+        if nid in run.nodes:
+            smp = getattr(src, "latest", None)
+            mem = getattr(smp, "mem", None) if smp is not None else None
+            swap_used = getattr(mem, "swap_used", None) if mem is not None else None
+            if isinstance(swap_used, (int, float)):
+                swaps.append(int(swap_used))
+
+    if gb10_nodes >= 2:
+        cluster_label = f"{gb10_nodes}x DGX Spark · GB10"
+        hardware_label = "NVIDIA GB10"
+    elif gb10_nodes == 1:
+        cluster_label = "DGX Spark · GB10"
+        hardware_label = "NVIDIA GB10"
+    elif gpu_names:
+        cluster_label = f"{len(sources)}x {gpu_names[0]}" if len(sources) > 1 else gpu_names[0]
+        hardware_label = gpu_names[0]
+    else:
+        cluster_label = ", ".join(run.nodes) or "Sparkline"
+        hardware_label = ""
+
+    return {
+        "cluster_label": cluster_label,
+        "hardware_label": hardware_label,
+        "steady_clocks": steady_clocks,
+        "zero_swap": all(s <= 1024 * 1024 for s in swaps) if swaps else None,
+        "peak_gpu_temp_c": round(max(temps), 1) if temps else None,
+        "peak_gpu_power_w": round(max(powers), 1) if powers else None,
+        "samples": sample_count,
+    }
 
 
 def runs_csv(runs: list[BenchRun]) -> str:
@@ -626,36 +706,59 @@ class BenchManager:
         now_mono = time.monotonic()
         if cached and now_mono - cached[0] < CATALOG_TTL_S and cached[1] == src.connected_at:
             return specs, None
+        connected_at = src.connected_at
         try:
             fresh = await self.backend.catalog(node)
         except BenchError as e:
             return specs, e.problem
-        self._catalog[node] = (time.monotonic(), src.connected_at, fresh)
+        if src.connected_at == connected_at:  # never cache old capabilities under a replacement agent
+            self._catalog[node] = (time.monotonic(), connected_at, fresh)
         return fresh, None
 
     async def catalog(self) -> list[BenchSpec]:
-        nodes = list(self.cluster.sources)
-        got = await asyncio.gather(*(self._node_catalog(n) for n in nodes))
+        connections = {n: src.connected_at for n, src in self.cluster.sources.items()}
+        got = await asyncio.gather(*(self._node_catalog(n) for n in connections))
         merged: dict[str, BenchSpec] = {}
         for specs, _ in got:
             for s in specs:
                 if s.id not in merged:
                     merged[s.id] = s.model_copy(
-                        deep=True, update={"availability": {}, "gpu_options": {}, "no_estimate": []}
+                        deep=True,
+                        update={
+                            "availability": {},
+                            "gpu_options": {},
+                            "no_estimate": [],
+                            "prompt_tokens_max": {},
+                        },
                     )
                     if s.min_nodes <= 1:  # per-node benchmark: the console runs it on any number of nodes
                         merged[s.id].max_nodes = None
         for spec in merged.values():
             descriptions: dict[str, str] = {}
-            for node, (specs, problem) in zip(nodes, got, strict=True):
+            for node, (specs, problem) in zip(connections, got, strict=True):
+                # Even a cache hit can become stale while the other agents are answering.
+                if self.cluster.sources[node].connected_at != connections[node]:
+                    spec.availability[node] = Problem(
+                        message=f"The connection changed on {node}",
+                        cause="The catalog may describe a previous agent",
+                        fix="Refresh the benchmark catalog and check the selected nodes",
+                    )
+                    continue
                 mine = next((s for s in specs if s.id == spec.id), None)
                 spec.availability[node] = problem or self._availability(node, spec, mine)
                 if mine is not None:
                     descriptions[node] = mine.description
+                    if spec.id == "llm-inference" and spec.availability[node] is None:
+                        spec.prompt_tokens_max[node] = _prompt_limit(mine)
                     if opts := _own(mine.gpu_options, node):
                         spec.gpu_options[node] = opts
                     if node in mine.no_estimate or len(mine.no_estimate) == 1:
                         spec.no_estimate.append(node)
+            # The shared range permits any runnable client. create() checks the selected subset.
+            if spec.prompt_tokens_max:
+                for p in spec.params:
+                    if p.name == "prompt_tokens":
+                        p.max = max(spec.prompt_tokens_max.values())
             spec.description = merge_description(spec.id, descriptions) or spec.description
         order = {b: i for i, b in enumerate(REGISTRY)}
         return sorted(merged.values(), key=lambda s: (order.get(s.id, len(order)), s.id))
@@ -679,6 +782,37 @@ class BenchManager:
     # -- create / dispatch ------------------------------------------------------------------------
     def _busy(self, node: str) -> BenchRun | None:
         return next((a.run for a in self.active.values() if node in a.run.nodes), None)
+
+    def _serving_recipe(self, node: str, endpoint: str) -> dict[str, Any] | None:
+        """Snapshot the managed recipe only when the benchmark targets its head's local endpoint."""
+        serve = self.workload.serving_on(node)
+        if not serve or serve.head != node or serve.status != "serving":
+            return None
+        try:
+            parts = urlsplit(endpoint)
+            port = parts.port or (443 if parts.scheme == "https" else 80)
+        except ValueError:
+            return None  # The agent validates the endpoint before running the job.
+        if port != serve.port or parts.path.rstrip("/") not in ("", "/v1"):
+            return None
+        if parts.hostname not in ("localhost", "127.0.0.1", "::1"):
+            info = self._info(node)
+            sample = self.cluster.sources[node].latest_sample()
+            local = {ip for iface in info.net for ip in iface.ipv4} if info else set()
+            if sample:
+                local.update(s.connect_host for s in sample.llm or [] if s.connect_host and s.port == port)
+            if parts.hostname not in local:
+                return None
+        return {
+            "serve_id": serve.id,
+            "owner": serve.owner,
+            "repo": serve.repo,
+            "sha": serve.sha,
+            "name": serve.name,
+            "head": serve.head,
+            "port": serve.port,
+            "nodes": sorted(serve.nodes, key=lambda n: serve.nodes[n].rank),
+        }
 
     async def create(self, body: BenchCreate) -> BenchRun:
         if not body.confirm:
@@ -749,6 +883,18 @@ class BenchManager:
                 400,
                 Problem(message="Invalid benchmark parameters", cause=str(e), fix="Correct it and try again"),
             ) from None
+        if spec.prompt_tokens_max and "prompt_tokens" in params:
+            client = min(nodes, key=spec.prompt_tokens_max.__getitem__)
+            limit = spec.prompt_tokens_max[client]
+            if params["prompt_tokens"] > limit:
+                raise BenchError(
+                    400,
+                    Problem(
+                        message=f"The prompt exceeds the benchmark limit on {client}",
+                        cause=f"Its agent accepts at most {limit:,} prompt tokens per request",
+                        fix=f"Shorten the prompt, deselect {client} or upgrade sparkline-agent on {client}",
+                    ),
+                )
         gpus = validate_gpu_index(spec, nodes, body.gpu_index, params)
         now = time.time()
         run_id = new_run_id(now)
@@ -766,6 +912,12 @@ class BenchManager:
             metadata={"bench_name": spec.name},
             gpu_index={n: o.index for n, o in gpus.items()},
         )
+        if spec.id == "llm-inference":
+            recipes = {n: r for n in nodes if (r := self._serving_recipe(n, params.get("base_url", "")))}
+            if recipes and len(nodes) == 1:
+                run.metadata["recipe"] = recipes[nodes[0]]
+            elif recipes:
+                run.metadata["recipes"] = recipes
         act = _Active(
             run=run,
             name=spec.name,
@@ -1271,12 +1423,16 @@ class BenchManager:
         per_node = max(1, LOG_TAIL // max(1, len(states)))
         for n, st in states.items():
             owner = None if run.bench_id in CLUSTER_RESULTS else n
-            results += [r.model_copy(update={"node_id": owner}) for r in st.results]
+            results += [
+                r.model_copy(update={"node_id": owner, "baseline": None, "regression": False})
+                for r in st.results
+            ]
             for k, v in st.series.items():
                 run.series[f"{n}.{k}"] = v
             logs += [f"[{n}] {line}" for line in st.log_tail[-per_node:]]
         run.results = results if run.status == "succeeded" else []  # partial results are discarded
         run.metadata["nodes"] = {n: st.metadata for n, st in states.items()}
+        run.metadata["telemetry_trust"] = telemetry_trust(run, self.cluster.sources)
         run.log_tail = (logs + [f"[console] {x}" for x in act.notes])[-LOG_TAIL:]
         if run.status == "succeeded":
             run.progress = 1.0
@@ -1290,6 +1446,8 @@ class BenchManager:
         took = _dur(run.finished_ts - (run.started_ts or run.created_ts))
         if run.status == "succeeded":
             extra = f" · {len(regressions)} regression(s)" if regressions else ""
+            if issue := run.metadata.get("baseline_issue"):
+                extra += f" · {issue} Skipped the baseline check."
             self._event(
                 run, f"Benchmark finished: {act.name} on {where}", f"{len(results)} results in {took}{extra}"
             )
@@ -1324,16 +1482,33 @@ class BenchManager:
             )
 
     def _compare_baseline(self, run: BenchRun) -> list[tuple[BenchResult, float]]:
+        prepare_inference(run)
+        if run.metadata.get("baseline_issue"):
+            return []
         base_id = self.store.baseline_id(run.bench_id, run.params_key)
         if not base_id or base_id == run.id:
             return []
-        base = self.store.get(base_id)
-        if base is None or base.status != "succeeded" or base.params_key != run.params_key:
+        base = self.store.get_summary(base_id)
+        if (
+            base is None
+            or base.status != "succeeded"
+            or base.params_key != run.params_key
+            or base.metadata.get("baseline_issue")
+        ):
+            return []
+        pct = self.cluster.settings.regression_pct
+        if run.bench_id == "llm-inference" and comparison_issues([base, run]):
+            # An older payload may not identify how it counted output tokens. Its
+            # first-token timings remain valid independently of the skipped rates.
+            run.metadata["comparison_issue"] = (
+                "Skipped results with a different or unrecorded measurement method."
+            )
+        regressions = apply_baseline(run.results, base.results, pct)
+        if not any(r.baseline is not None for r in run.results):
             return []
         run.baseline_run_id = base_id
-        pct = self.cluster.settings.regression_pct
         run.metadata["regression_pct"] = pct  # the threshold the flags were set with (settings may change)
-        return apply_baseline(run.results, base.results, pct)
+        return regressions
 
     # -- recovery after a console restart ---------------------------------------------------------
     async def _recover(self, run: BenchRun) -> None:
@@ -1517,6 +1692,15 @@ class BenchManager:
                     fix="Pick a run that succeeded",
                 ),
             )
+        if issue := run.metadata.get("baseline_issue"):
+            raise BenchError(
+                400,
+                Problem(
+                    message="This inference run cannot be a baseline",
+                    cause=issue,
+                    fix="Repeat the run with a named model and check that every request succeeds.",
+                ),
+            )
         prev = self.store.baseline_id(bench_id, run.params_key)
         self.store.set_baseline(bench_id, run.params_key, run.id)
         run.baseline_for = True
@@ -1543,11 +1727,18 @@ class BenchManager:
 
     def compare(self, ids: builtins.list[str]) -> dict[str, Any]:
         runs = [self._get_summary(i) for i in ids]
-        metrics: dict[tuple[str, str | None], dict[str, Any]] = {}
+        metrics: dict[tuple[str, str | None, str, str], dict[str, Any]] = {}
+        inference_levels = {}
         for run in runs:
+            if (
+                run.bench_id == "llm-inference"
+                and run.status == "succeeded"
+                and (levels := self.store.inference_levels(run.id))
+            ):
+                inference_levels[run.id] = levels
             for r in run.results:
                 m = metrics.setdefault(
-                    (r.metric, r.node_id),
+                    (r.metric, r.node_id, r.unit, r.better),
                     {
                         "metric": r.metric,
                         "label": shown_label(r),
@@ -1558,4 +1749,9 @@ class BenchManager:
                     },
                 )
                 m["values"][run.id] = None if unsupported(r) else r.value
-        return {"runs": [r.model_dump(mode="json") for r in runs], "metrics": list(metrics.values())}
+        return {
+            "runs": [r.model_dump(mode="json") for r in runs],
+            "metrics": list(metrics.values()),
+            "comparison_issues": comparison_issues(runs),
+            "inference_levels": inference_levels,
+        }

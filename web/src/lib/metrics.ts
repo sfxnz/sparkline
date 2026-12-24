@@ -1,6 +1,29 @@
 // Port of server/sparkline/common/metrics.py flatten(): Sample -> flat scalar metric keys.
 // null/undefined values are omitted so unsupported metrics never masquerade as 0. Keys must stay identical.
-import type { GpuSample, Sample } from './types';
+import type { GpuSample, ModelServerSample, Sample } from './types';
+
+// Mirrors current_model_servers in common/metrics.py. Both clocks belong to the agent.
+// Availability can be current even when the last successful scrape was a long time ago.
+const LLM_MAX_AGE_S = 10;
+const NO_SERVERS: readonly ModelServerSample[] = [];
+
+const fresh = (ts: number, srv: ModelServerSample) =>
+  srv.state === 'down' || srv.state === 'loading' || srv.scraped_ts == null || Math.abs(ts - srv.scraped_ts) <= LLM_MAX_AGE_S;
+
+export function currentModelServers(sample: Sample | null): readonly ModelServerSample[] {
+  if (!sample?.llm?.length || 'llm' in sample.errors) return NO_SERVERS;
+  const current = (srv: ModelServerSample) => fresh(sample.ts, srv);
+  return sample.llm.every(current) ? sample.llm : sample.llm.filter(current);
+}
+
+/** A recipe without discovery (undefined) can use its known port. A failed or frozen poll (null)
+ * must not let an old model appear ready or silently substitute a loopback address. */
+export function modelServerAtPort(sample: Sample | null, port: number): ModelServerSample | undefined | null {
+  if (!sample) return undefined;
+  if ('llm' in sample.errors) return null;
+  const server = sample.llm?.find((s) => s.port === port);
+  return server && !fresh(sample.ts, server) ? null : server;
+}
 
 export type GpuReading = Exclude<keyof GpuSample, 'index'>;
 export type GpuField = GpuReading | 'power_limit_w' | 'proc_mem';
@@ -145,7 +168,11 @@ export function flatten(s: Sample): Map<string, number> {
 
   for (const t of s.temps) put(`temp.${t.id}`, t.c);
 
-  for (const srv of s.llm ?? []) {
+  for (const srv of currentModelServers(s)) {
+    if (srv.state === 'down' || srv.state === 'loading') {
+      if (srv.values.up === 0) put(`llm.${srv.port}.up`, 0);
+      continue;
+    }
     for (const [name, value] of Object.entries(srv.values)) put(`llm.${srv.port}.${name}`, value);
   }
 

@@ -1,6 +1,6 @@
 // /benchmarks/runs/:id — one run: live progress with telemetry overlaid, cancellation, then the completion moment,
 // results against the baseline, soak analysis, metadata, export, share card and delete.
-import { CircleSlash, Download, GitCompareArrows, ImageDown, RotateCw, ScrollText, Square, Star, Trash2 } from 'lucide-react';
+import { Bell, CircleSlash, Download, GitCompareArrows, ImageDown, RotateCw, ScrollText, Square, Star, Trash2 } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { Link, useLocation } from 'wouter';
 import { AnimatedNumber } from '../../design/components/AnimatedNumber';
@@ -14,11 +14,18 @@ import { Skeleton } from '../../design/components/Skeleton';
 import { Table, type Column } from '../../design/components/Table';
 import { toast } from '../../design/components/Toast';
 import { useNow } from '../../design/useNow';
+import { useHashTarget } from '../../design/useHashTarget';
 import { ApiError, benchApi, problemOf } from '../../lib/api';
+import { currentModelServers } from '../../lib/metrics';
+import { modelServerEndpoint } from '../../lib/modelEndpoint';
 import type { BenchResult, BenchRun, BenchSpec, Problem } from '../../lib/types';
 import { useBench } from '../../store/bench';
 import { useCluster } from '../../store/cluster';
+import { useLatest } from '../../store/live';
+import { inferenceAlertsHref } from '../alerts/inferenceRules';
+import { useNodeStale } from '../shared/live';
 import { PENDING_PREFIX, runPath, useCatalog, useRun, useRunList } from './hooks';
+import { InferenceEfficiency } from './InferenceEfficiency';
 import {
   aboutDuration,
   baselineCoverage,
@@ -27,6 +34,10 @@ import {
   eta,
   formatDateTime,
   headlineResults,
+  inferenceClients,
+  inferenceCoverageText,
+  inferenceModelLabel,
+  inferenceRecipeText,
   isActive,
   isSmoke,
   isUnsupported,
@@ -63,6 +74,12 @@ import { BackLink, BetterHint, DeltaBadge, ModelledNote, RunStatusPill } from '.
 import { RunTelemetry } from './RunTelemetry';
 import { ShareCardDialog } from './ShareCard';
 import { SoakPanel } from './SoakPanel';
+import { useCapacityTargets } from './streams/capacityTargets';
+import { recordedContexts } from './streams/context';
+import { SegmentedControl } from '../../design/components/SegmentedControl';
+import { useAuthInfo } from '../../store/session';
+import { BenchmarkLadderCard } from './BenchmarkLadderCard';
+import { extractLadderCard, isLadderBench, ladderNodes } from './ladderModel';
 import { StreamsSection } from './streams/StreamsSection';
 import { ToolEvalSection } from './tooleval/ToolEvalSection';
 
@@ -140,6 +157,8 @@ function RunBody({ run, spec }: { run: BenchRun; spec: BenchSpec | undefined }) 
   const [deleting, setDeleting] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [actionProblem, setActionProblem] = useState<Problem | null>(null);
+  const benchScoped = useAuthInfo((s) => s.scope === 'bench');
+  const isLadder = isLadderBench(run.bench_id);
 
   // Derived from active so finishing while cancel confirmation was open needs no render-phase or effect setState.
   const isCancelling = cancelling && active;
@@ -182,10 +201,14 @@ function RunBody({ run, spec }: { run: BenchRun; spec: BenchSpec | undefined }) 
   const modelled = useMemo(() => modelledNodes(run), [run]);
   const noEstimate = useMemo(() => unestimatedRunNodes(run, spec), [run, spec]);
   const logLines = useMemo(() => runLog(run), [run]);
+  const clients = useMemo(() => inferenceClients(run), [run]);
+  const split = clients.length > 1 && clients.some((c) => c.model);
   const sub = [
-    [nodesText(run.bench_id, run.nodes)],
+    ...(split ? clients.map((client) =>
+      [client.node, client.engine, inferenceModelLabel(client), inferenceRecipeText(run, client.node)].filter((x): x is string => !!x),
+    ) : [[nodesText(run.bench_id, run.nodes)], servedParts(run.results)]),
     ...runGpuParts(run).map((part) => [part]),
-    servedParts(run.results),
+    [inferenceRecipeText(run), inferenceCoverageText(run)].filter((x): x is string => !!x),
     [`Started ${formatDateTime(run.started_ts ?? run.created_ts)}`],
     spec?.params.length ? paramParts(spec, run.params, 4) : [],
   ].filter((item) => item.length);
@@ -223,12 +246,15 @@ function RunBody({ run, spec }: { run: BenchRun; spec: BenchSpec | undefined }) 
             </Button>
           ) : (
             <>
+              {isLadder && run.status === 'succeeded' ? (
+                <Button variant="secondary" icon={<ImageDown />} onClick={() => { setShareOpen(true); }}>Share card</Button>
+              ) : null}
               {run.status === 'succeeded' ? <Button variant="secondary" icon={<RotateCw />} onClick={runAgain}>Run again</Button> : null}
               {pending ? (
                 <Button variant="ghost" icon={<Trash2 />} onClick={remove}>Dismiss</Button>
-              ) : (
+              ) : !benchScoped ? (
                 <Button variant="ghost" icon={<Trash2 />} disabled={deleting} onClick={() => { setDeleteOpen(true); }}>Delete</Button>
-              )}
+              ) : null}
             </>
           )}
         </div>
@@ -267,10 +293,12 @@ function RunBody({ run, spec }: { run: BenchRun; spec: BenchSpec | undefined }) 
       )}
 
       {/* Per-benchmark views lead the page for these benchmarks, so they come before the telemetry. */}
+      {isLadder ? <LadderSection run={run} spec={spec} /> : null}
       {run.bench_id === 'llm-inference' || run.bench_id === 'llm-showcase' ? (
         <>
           <ModelledNote modelled={modelled} figures={MODELLED_FIGURES.streams} />
           <StreamsSection run={run} />
+          {run.bench_id === 'llm-inference' ? <InferenceEfficiency run={run} /> : null}
         </>
       ) : null}
       {run.bench_id === 'tool-eval' ? (
@@ -394,11 +422,34 @@ function Progress({ run, estimate, noEstimate, cancelling }: { run: BenchRun; es
 
 // ------------------------------------------------------------------------------------------------ completion
 
+/** The load generator may have targeted another machine. Only link a current, matching
+ * discovery on the selected agent, never a port number inferred from the URL alone. */
+function InferenceAlertLink({ endpoint, node, model }: { endpoint: unknown; node: string; model: string }) {
+  const [targets] = useCapacityTargets();
+  const stale = useNodeStale(node);
+  // The agent accepts a trailing OpenAI /v1, while history preserves the typed URL.
+  const base = typeof endpoint === 'string' ? endpoint.replace(/\/+$/, '').replace(/\/v1$/, '') : '';
+  const port = useLatest(node, (sample) => currentModelServers(sample).find((s) =>
+    s.state === 'ready' && modelServerEndpoint(s) === base &&
+    s.models.some((m) => m.id_shortened === false && m.name === model),
+  )?.port);
+  if (stale || !port) return null;
+  return (
+    <Link className="btn btn--secondary btn--sm" href={inferenceAlertsHref(node, port, targets.firstTokenMs)}>
+      <span className="btn__icon" aria-hidden="true"><Bell /></span>
+      Configure alerts for {node} port {port}
+    </Link>
+  );
+}
+
 function Completion({ run, celebrate, regressionPct }: { run: BenchRun; celebrate: boolean; regressionPct: number }) {
   const heads = headlineResults(run.results);
   const dur = run.started_ts != null && run.finished_ts != null ? run.finished_ts - run.started_ts : null;
   const regressions = run.results.filter((r) => resultDelta(r, regressionPct)?.regression).length;
   const coverage = baselineCoverage(run.results);
+  const issue = run.metadata.baseline_issue;
+  const comparisonIssue = run.metadata.comparison_issue;
+  const inference = run.bench_id === 'llm-inference';
   const marked = modelledResults(heads);
   const footnote = useId();
   return (
@@ -410,18 +461,39 @@ function Completion({ run, celebrate, regressionPct }: { run: BenchRun; celebrat
       <div className="bench-done__text">
         <p className="bench-done__title">Completed in {dur !== null ? stopwatch(dur) : '—'}</p>
         <p className="bench-done__sub">
-          {run.baseline_for
+          {typeof issue === 'string' ? issue : run.baseline_for
             ? 'This run is the baseline for these parameters.'
             : coverage.with.length
               ? `${regressions ? `${regressions} ${regressions === 1 ? 'result is' : 'results are'} worse than the baseline by more than the ${regressionPct}% threshold` : `${coverage.without.length ? `${listNodes(coverage.with)} compared with ${coverage.with.length === 1 ? 'its' : 'their'} baseline` : 'Compared with the baseline'}: no regressions`}${coverage.without.length ? `; ${listNodes(coverage.without)} ${coverage.without.length === 1 ? 'has' : 'have'} no baseline yet` : ''}.`
-              : 'No baseline yet for these parameters. Set this run as the baseline to compare future runs.'}
+              : comparisonIssue ? 'No verified baseline comparison for this run.'
+                : 'No baseline yet for these parameters. Set this run as the baseline to compare future runs.'}
         </p>
+        {typeof comparisonIssue === 'string' ? <p className="bench-done__sub">{comparisonIssue}</p> : null}
+        {inference && run.results.some((r) => r.extras.completion_tokens_source === 'estimate') ? (
+          <p className="bench-done__sub">Some token counts are estimates from streamed chunks. A chunk can contain several tokens.</p>
+        ) : null}
+        {recordedContexts(run).map(({ node, lines }) => (
+          <p key={node} className="bench-done__sub num">
+            {run.nodes.length > 1 ? <strong>{node} · </strong> : null}
+            {lines?.join(' · ') ?? 'Context unknown'}
+          </p>
+        ))}
         {isSmoke(run.results) ? <p className="bench-done__sub"><strong>Smoke run:</strong> the GPU payload ran on the CPU at tiny sizes to test the code path. These are not GPU measurements.</p> : null}
         {marked ? <p id={footnote} className="bench-done__sub">{modelledNote(marked, `figures marked ${MODELLED_MARK}`)}</p> : null}
       </div>
       <ul className="bench-done__heads">
         {heads.map((r) => <Headline key={`${r.metric}|${r.node_id ?? ''}`} result={r} showNode={run.nodes.length > 1} celebrate={celebrate} regressionPct={regressionPct} footnote={footnote} />)}
       </ul>
+      {inference && run.results.length > 0 ? (
+        <div className="bench-done__actions">
+          <a href="#benchmark-results" className="btn btn--secondary btn--sm">
+            {run.metadata.baseline_issue ? 'View results' : 'Results and baseline'}
+          </a>
+          {inferenceClients(run).map(({ node, model }) => model && (
+            <InferenceAlertLink key={node} endpoint={run.params.base_url} node={node} model={model} />
+          ))}
+        </div>
+      ) : null}
     </section>
   );
 }
@@ -447,7 +519,33 @@ function Headline({ result: r, showNode, celebrate, regressionPct, footnote }: {
 
 // ------------------------------------------------------------------------------------------------ results
 
+function LadderSection({ run, spec }: { run: BenchRun; spec: BenchSpec | undefined }) {
+  const nodes = useMemo(() => ladderNodes(run), [run]);
+  const [picked, setPicked] = useState<string | null>(null);
+  const node = picked !== null && nodes.includes(picked) ? picked : nodes[0];
+  const card = useMemo(() => extractLadderCard(run, spec, node), [run, spec, node]);
+  if (!card) return null;
+  return (
+    <section className="bench-card-section" aria-label={card.title}>
+      {nodes.length > 1 && node !== undefined ? (
+        <div className="bench-card-section__picker">
+          <SegmentedControl
+            label="Node"
+            size="sm"
+            options={nodes.map((n) => ({ value: n, label: n }))}
+            value={node}
+            onChange={setPicked}
+          />
+        </div>
+      ) : null}
+      <BenchmarkLadderCard card={card} />
+    </section>
+  );
+}
+
 function ResultsPanel({ run, regressionPct, onShare }: { run: BenchRun; regressionPct: number; onShare: () => void }) {
+  useHashTarget('benchmark-results');
+  const benchScoped = useAuthInfo((s) => s.scope === 'bench');
   // Narrow subscription: only re-render when the matching baseline run changes (never on unrelated live progress).
   const current = useBench((s) => {
     for (const r of Object.values(s.runs)) {
@@ -550,9 +648,10 @@ function ResultsPanel({ run, regressionPct, onShare }: { run: BenchRun; regressi
   const succeeded = run.status === 'succeeded';
   return (
     <Panel
+      id="benchmark-results"
       title="Results"
       subtitle={
-        run.baseline_for ? (
+        typeof run.metadata.baseline_issue === 'string' ? run.metadata.baseline_issue : run.baseline_for ? (
           <span className="bench-baseline-note"><Star aria-hidden="true" className="is-filled" /> This run is the baseline</span>
         ) : current ? (
           <span>
@@ -574,7 +673,7 @@ function ResultsPanel({ run, regressionPct, onShare }: { run: BenchRun; regressi
               Compare with baseline
             </Link>
           ) : null}
-          {succeeded && !run.baseline_for ? (
+          {succeeded && !run.baseline_for && !run.metadata.baseline_issue && !benchScoped ? (
             <Button size="sm" variant="secondary" icon={<Star />} disabled={busy} onClick={setBaseline}>
               {busy ? 'Saving…' : 'Set as baseline'}
             </Button>

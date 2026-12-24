@@ -1,6 +1,5 @@
-import { Gauge, Scale } from 'lucide-react';
+import { Bell } from 'lucide-react';
 import { Link } from 'wouter';
-import { paths } from '../../../app/routes';
 import { Panel } from '../../../design/components/Panel';
 import { Skeleton } from '../../../design/components/Skeleton';
 import { Stat } from '../../../design/components/Stat';
@@ -11,18 +10,25 @@ import { useNow } from '../../../design/useNow';
 import { notReported } from '../../../lib/capabilities';
 import { formatDuration } from '../../../lib/format';
 import { DEFAULT_PORTS, FIELD_SPECS, LLM_FIELDS, reading, SERVER_PILL, serverTitle, STATE_LABEL, type LlmField } from '../../../lib/llm';
+import { currentModelServers } from '../../../lib/metrics';
 import type { ModelServerSample, Sample } from '../../../lib/types';
 import { serverNow, useCluster } from '../../../store/cluster';
 import { useLatest } from '../../../store/live';
+import { inferenceAlertsHref } from '../../alerts/inferenceRules';
+import { ModelBenchmarkLink } from '../../shared/ModelBenchmarkLink';
 import { useFreshness } from './hooks';
 
-const selectServers = (s: Sample | null) => s?.llm ?? null;
+const selectServers = (s: Sample | null) => {
+  if (!s || (!s.llm && !('llm' in s.errors))) return null;
+  const servers = currentModelServers(s);
+  return { servers, pending: 'llm' in s.errors || servers.length !== (s.llm?.length ?? 0) };
+};
 
 const MEM_FROM: Record<string, string> = { server: 'Reported by the server', process: 'GPU memory of its process' };
 const tokens = new Intl.NumberFormat('en-GB');
 
 export function ModelServersPanel({ nodeId }: { nodeId: string }) {
-  const servers = useLatest(nodeId, selectServers);
+  const data = useLatest(nodeId, selectServers, (a, b) => a?.servers === b?.servers && a?.pending === b?.pending);
   const info = useCluster((s) => s.nodes[nodeId]?.info);
   const { stale, hasData, waiting } = useFreshness(nodeId);
   const declared = notReported(info, 'llm');
@@ -32,13 +38,14 @@ export function ModelServersPanel({ nodeId }: { nodeId: string }) {
     <Panel id="model-servers" title="Model servers" subtitle="Found on this node’s listening ports, read every 2 s" busy={waiting || undefined}>
       {waiting ? (
         <Skeleton height={56} radius={8} />
-      ) : servers?.length ? (
+      ) : data && (data.servers.length > 0 || data.pending) ? (
         <div className={`nllm${stale ? ' nllm--stale' : ''}`}>
-          {servers.map((s) => <ModelServerCard key={s.port} nodeId={nodeId} server={s} />)}
+          {data.servers.map((s) => <ModelServerCard key={s.port} nodeId={nodeId} server={s} stale={stale} />)}
+          {data.pending ? <p className="nmuted">Waiting for fresh model server readings.</p> : null}
         </div>
       ) : declared ? (
         <Unsupported gap={declared} block />
-      ) : servers ? (
+      ) : data ? (
         <p className="nmuted">
           No model server found on this node. Sparkline asks ports {DEFAULT_PORTS.join(', ')}, any port a process names with <code>--port</code>, and ports Docker publishes. List another under <code>[[model_servers]]</code> in <code>agent.toml</code>.
         </p>
@@ -49,14 +56,9 @@ export function ModelServersPanel({ nodeId }: { nodeId: string }) {
   );
 }
 
-function ModelServerCard({ nodeId, server }: { nodeId: string; server: ModelServerSample }) {
+function ModelServerCard({ nodeId, server, stale }: { nodeId: string; server: ModelServerSample; stale: boolean }) {
   const title = serverTitle(server);
   const running = server.state !== 'down';
-  const primaryModel = server.models[0]?.name;
-  const benchHref = `${paths.benchmarks}?configure=1&node=${encodeURIComponent(nodeId)}`;
-  const fitHref = primaryModel
-    ? `${paths.fit}?repo=${encodeURIComponent(primaryModel)}&node=${encodeURIComponent(nodeId)}`
-    : `${paths.fit}?node=${encodeURIComponent(nodeId)}`;
 
   return (
     <section className="nllm__server" aria-label={`Model server on port ${String(server.port)}`}>
@@ -65,16 +67,11 @@ function ModelServerCard({ nodeId, server }: { nodeId: string; server: ModelServ
         <StatusPill status={SERVER_PILL[server.state]} label={STATE_LABEL[server.state]} size="sm" />
         {running ? (
           <div className="nllm__actions">
-            <Link href={benchHref} className="btn btn--secondary btn--sm nllm__cta">
-              <Gauge className="btn__icon" aria-hidden="true" />
-              <span>Run benchmark</span>
+            <ModelBenchmarkLink node={nodeId} port={server.port} server={server} stale={stale} />
+            <Link href={inferenceAlertsHref(nodeId, server.port)} className="btn btn--ghost btn--sm">
+              <span className="btn__icon" aria-hidden="true"><Bell /></span>
+              <span>Set alerts</span>
             </Link>
-            {primaryModel ? (
-              <Link href={fitHref} className="btn btn--ghost btn--sm nllm__cta">
-                <Scale className="btn__icon" aria-hidden="true" />
-                <span>Check fit</span>
-              </Link>
-            ) : null}
           </div>
         ) : null}
       </header>

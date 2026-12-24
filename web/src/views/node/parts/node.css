@@ -287,10 +287,10 @@
 .nllm__server + .nllm__server { padding-block-start: var(--space-5); border-block-start: var(--hairline) solid var(--separator); }
 .nllm__head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); min-width: 0; }
 .nllm__title { margin: 0; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: var(--fs-headline); line-height: var(--lh-headline); font-weight: var(--fw-headline); }
-.nllm__actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-inline-start: auto; }
-.nllm__cta { text-decoration: none; }
-.nllm__cta:hover { text-decoration: none; }
-.nllm__models { margin: 0; padding: 0; list-style: none; }
+.nllm__actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-inline-start: auto; min-width: 0; max-width: 100%; }
+.nllm__actions .btn, .nllm__actions .btn:hover { text-decoration: none; }
+.nllm__actions .ds-select { max-width: min(100%, 18rem); }
+.nllm__models { margin: 0; padding: 0; list-style: none; overflow-wrap: anywhere; }
 .nllm__problem { margin: 0; font-size: var(--fs-callout); line-height: var(--lh-callout); color: var(--text-1); }
 .nllm__stats { margin-block-start: var(--space-3); }
 .nllm--stale .stat__value { color: var(--text-3); }
@@ -1136,7 +1136,7 @@
   .procs-table .table__sort,
   .ngpu-collapse__btn,
   .ngpu-jump__btn,
-  .nllm__cta {
+  .nllm__actions .btn {
     min-height: 2.75rem;
   }
   .nb-info,

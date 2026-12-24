@@ -1,7 +1,6 @@
 import { ArrowDownRight, ArrowUpRight, Bell, Check, FilterX, Search } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useSearch } from 'wouter';
-import { paths } from '../../app/routes';
 import { Badge } from '../../design/components/Badge';
 import { Banner } from '../../design/components/Banner';
 import { Button } from '../../design/components/Button';
@@ -17,7 +16,8 @@ import { formatClock, formatDuration } from '../../lib/format';
 import { updateSearchParams } from '../../lib/prefs';
 import type { Event } from '../../lib/types';
 import { useCluster } from '../../store/cluster';
-import { useEvents } from '../../store/events';
+import { MAX_EVENTS, useEvents } from '../../store/events';
+import { eventNodeHref } from './inferenceRules';
 import { RowsSkeleton } from '../placeholders';
 import {
   filterEvents,
@@ -58,6 +58,7 @@ export function Timeline({ load, onRetry }: Props) {
   const search = useSearch();
   const [pathname, navigate] = useLocation();
   const { filters, eventId: eventParam } = useMemo(() => parseTimelineParams(search), [search]);
+  const olderAlert = useEvents((s) => eventParam === null ? undefined : s.olderOpen.find((e) => e.id === eventParam));
   const [limit, setLimit] = useState(PAGE);
   const [target, setTarget] = useState<number | null>(null);
   const lastDeepLinkRef = useRef<number | null>(null);
@@ -140,8 +141,8 @@ export function Timeline({ load, onRetry }: Props) {
       lastDeepLinkRef.current = null;
       return;
     }
-    if (loading || matchedIdx < 0 || lastDeepLinkRef.current === eventParam) return;
-    const el = document.getElementById(`event-${eventParam}`);
+    if (loading || (!olderAlert && matchedIdx < 0) || lastDeepLinkRef.current === eventParam) return;
+    const el = document.getElementById(olderAlert ? `open-alert-${eventParam}` : `event-${eventParam}`);
     if (!el) return;
     lastDeepLinkRef.current = eventParam;
     el.scrollIntoView({ block: 'center', behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
@@ -152,7 +153,7 @@ export function Timeline({ load, onRetry }: Props) {
       delete el.dataset.highlight;
       deepLinkTimerRef.current = null;
     }, 1800);
-  }, [eventParam, loading, matchedIdx, groups]);
+  }, [eventParam, loading, matchedIdx, groups, olderAlert]);
 
   useEffect(() => () => {
     if (deepLinkTimerRef.current !== null) {
@@ -166,12 +167,21 @@ export function Timeline({ load, onRetry }: Props) {
 
   let deepLinkNotice: React.ReactNode = null;
   if (!loading && eventParam !== null) {
-    if (!matchedEvent) {
+    if (olderAlert) {
+      deepLinkNotice = (
+        <Banner
+          tone="stale"
+          title={`Alert #${eventParam} is still firing`}
+          text={`This alert is older than the newest ${MAX_EVENTS} events. See Open alerts above.`}
+          action={<Button size="sm" variant="ghost" onClick={clearEventParam}>Dismiss</Button>}
+        />
+      );
+    } else if (!matchedEvent) {
       deepLinkNotice = (
         <Banner
           tone="stale"
           title={`Event #${eventParam} is not in the timeline`}
-          text="It may have resolved and aged out of the loaded 30-day event history."
+          text={`The timeline shows the newest ${MAX_EVENTS} events. The console keeps 30 days of history and retains firing alerts until they resolve.`}
           action={<Button size="sm" variant="ghost" onClick={clearEventParam}>Dismiss</Button>}
         />
       );
@@ -212,7 +222,7 @@ export function Timeline({ load, onRetry }: Props) {
   }
 
   return (
-    <Panel title="Timeline" subtitle="Alerts, recoveries and node events, newest first" busy={loading}>
+    <Panel title="Timeline" subtitle={`Up to ${MAX_EVENTS} events, newest first. Older warnings and critical alerts stay visible above while firing.`} busy={loading}>
       <div className="tl">
         <div className="tl-filters" role="group" aria-label="Filter events">
           <Select size="sm" aria-label="Node" value={filters.node} onChange={(e) => { set({ node: e.target.value }); }}>
@@ -250,7 +260,7 @@ export function Timeline({ load, onRetry }: Props) {
           <RowsSkeleton rows={8} />
         ) : events.length === 0 ? (
           <EmptyState icon={Bell} title="No events yet" compact action={<Button size="sm" onClick={showRules}>Review alert rules</Button>}>
-            Alerts, recoveries and node status changes appear here as they happen. Events are kept for 30 days.
+            Alerts, recoveries and node status changes appear here as they happen. The console keeps 30 days of history and retains firing alerts until they resolve.
           </EmptyState>
         ) : matching.length === 0 ? (
           <EmptyState icon={FilterX} title="No events match these filters" compact action={<Button size="sm" onClick={() => { set(NO_FILTERS); }}>Clear filters</Button>}>
@@ -337,7 +347,7 @@ function TimelineRow({ e, links, onJump }: { e: Event; links: Links; onJump: (id
         </div>
       </div>
       <div className="tl-row__node">
-        {e.node_id ? <Link href={paths.node(e.node_id)} className="node-chip">{e.node_id}</Link> : <span className="t-footnote t-tertiary">Cluster</span>}
+        {e.node_id ? <Link href={eventNodeHref(e.node_id, e.metric)} className="node-chip">{e.node_id}</Link> : <span className="t-footnote t-tertiary">Cluster</span>}
       </div>
     </li>
   );

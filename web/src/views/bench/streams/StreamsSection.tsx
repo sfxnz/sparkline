@@ -5,12 +5,13 @@
 // nothing, and the run view's own panels explain them.
 import { Check, ChevronRight, Copy } from 'lucide-react';
 import { Fragment, useMemo, useState, type ReactNode } from 'react';
+import { paths } from '../../../app/routes';
 import { Button } from '../../../design/components/Button';
 import { Panel } from '../../../design/components/Panel';
 import { SegmentedControl } from '../../../design/components/SegmentedControl';
 import { useCopy } from '../../../design/copy';
 import type { BenchRun, RunStatus } from '../../../lib/types';
-import { isActive, llmLevels, modelledNodes, type Modelled } from '../model';
+import { inferenceClients, isActive, llmLevels, modelledNodes, type Modelled } from '../model';
 import { Grid, LivePanel, LiveSkeleton } from './LivePanel';
 import { cardState, densityFor, parseDetail, parseLive, parseShowcase, recordedLevels, slotLabel, streamNodes, textsOf, type LiveSnapshot } from './model';
 import { ShowcaseOutputs } from './ShowcaseOutputs';
@@ -37,7 +38,7 @@ export function StreamsSection({ run }: { run: BenchRun }) {
   };
   // A showcase runs `streams` requests at once, one per stream.
   const concurrency = param(showcase ? 'streams' : 'concurrency');
-  const planned = live?.levels ?? llmLevels(concurrency, run.params.sweep === true);
+  const planned = run.params.sweep === true ? llmLevels(concurrency, true) : (live?.levels ?? [concurrency]);
   const requests = showcase ? concurrency : param('requests');
   const picker =
     nodes.length > 1 && node !== undefined ? (
@@ -60,11 +61,20 @@ export function StreamsSection({ run }: { run: BenchRun }) {
 
   const levels = recordedLevels(detail, live);
   const sweep = planned.length > 1 && levels.length > 0;
+  const mixedModels = inferenceClients(run).find((c) => c.node === node)?.inconsistent === true;
   const timelines = detail?.timelines ?? [];
+  // Different clients can resolve a loopback address to different models. Validate only the one on screen.
+  const validationHref = `${paths.benchmarks}?configure=llm-inference&from=${encodeURIComponent(run.id)}&validation=1`
+    + (run.nodes.length > 1 && node !== undefined ? `&validateNode=${encodeURIComponent(node)}` : '');
   // The node picker rides on the first panel; the others follow it.
   return (
     <Fragment key={node}>
-      {sweep ? <SweepPanel levels={levels} planned={planned} status={run.status} actions={picker} /> : null}
+      {sweep ? (
+        <SweepPanel
+          validationHref={validationHref} requests={requests} levels={levels} planned={planned}
+          status={run.status} mixedModels={mixedModels} actions={picker}
+        />
+      ) : null}
       {timelines.length ? <TimelinePanel timelines={timelines} actions={sweep ? null : picker} /> : null}
       {live?.streams.length ? <FinalOutputs snap={live} status={run.status} sweep={planned.length > 1} actions={sweep || timelines.length ? null : picker} modelled={modelled} /> : null}
     </Fragment>

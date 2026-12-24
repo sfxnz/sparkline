@@ -12,9 +12,12 @@ agent_token = ""
 # Optional: opens GET /metrics for Prometheus and nothing else. Put the same value in the file that the
 # scrape job names as credentials_file. Reference: README.md, "Prometheus".
 # metrics_token = ""
+# Optional: scoped automation token for benchmark read/run/cancel + cluster/telemetry read + card
+# rendering only (never settings, alerts, notifications, or serving). Or set SPARKLINE_BENCH_TOKEN.
+# bench_token = ""
 
-# The Will it fit? page can read a public model's size from https://huggingface.co when you press Look up.
-# Set false on a site with no internet access: the model facts are then typed by hand.
+# Allow public model metadata requests to huggingface.co from Look up, Quick fill and direct repo links.
+# Set false to keep lookups offline. Local files, built-in launch profiles and manual entries still work.
 # hf_lookup = true
 
 # Recipes: the console lists the public model-serving recipes of one GitHub account and can start one on

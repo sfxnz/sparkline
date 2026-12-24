@@ -2,7 +2,8 @@
 
 A recipe repository becomes servable from the Sparkline console when it has a `sparkline.toml` at its root.
 The file declares the container that serves the model. Sparkline builds every `docker` command from it and
-runs no script from the repository.
+runs no script from the repository. For public DGX Spark serving recipes and examples, see the companion
+catalog at [github.com/sfxnz/spark-recipes](https://github.com/sfxnz/spark-recipes).
 
 The console reads the file from the head commit of the default branch. Each node then fetches the head of
 the default branch for itself. It refuses a head that is not that commit, and a `sparkline.toml` that is not
@@ -88,6 +89,56 @@ the container starts. A recipe whose image holds the weights has no `[[model]]` 
 
 The download runs `hf download` inside the serving image. Set `container.download_image` when the serving
 image has no `hf` command.
+
+## Optional `[capacity]` profile
+
+Use this table to let **Will it fit?** plan agent concurrency from the engine's actual cache allocation.
+It is particularly useful with offloaded weights, a compressed cache or fixed request slots. Upgrade the
+console and every participating agent to 0.6.0 or later first. Older versions reject this table as an
+unknown key. Existing recipes can omit it.
+
+Measure the complete recipe with the pinned models, including any draft model, the same image, flags and
+rank count. Use a conservative cache size that stays available for requests. Update these values when
+changing the serving configuration. The planner uses this profile for the whole recipe at that commit.
+The table supplies no container arguments and leaves the agent's launch commands unchanged.
+
+For example, this fictional two-node recipe needs `nodes = 2` and `min_available_gib = 100` or more at the
+top of the file. Each rank needs 96 GiB plus 4 GiB of OS headroom.
+
+```toml
+[capacity]
+ranks = 2
+bytes_per_rank = 103079215104
+context_tokens = 262144
+max_sequences = 8
+pool_tokens = 1179648
+partitions = 1
+block_tokens = 16
+```
+
+The seven numeric fields are positive integers. `partitions` and `block_tokens` default to 1.
+The optional `whole_windows` flag is a boolean.
+
+| Key | Meaning |
+|---|---|
+| `ranks` | One rank per Spark. Must equal `nodes`. |
+| `bytes_per_rank` | Peak resident bytes on the most demanding rank, including weights, runtime, scratch and the entire allocated cache. Exclude the OS reserve. |
+| `context_tokens` | Per-request limit including prompt and reply, up to 16,777,216. Use the configured serving window. |
+| `max_sequences` | Concurrent sequence limit per instance, up to 65,536. |
+| `pool_tokens` | Total usable KV tokens for one serving instance across all ranks. Count a sharded pool once. |
+| `partitions` | Number of equally sized independent cache pools. Each request must fit inside one pool. For fixed slots, set this to the slot count. |
+| `block_tokens` | Cache allocation granularity. Each partition must contain at least one complete block. |
+| `whole_windows` | Defaults to `false`. Use `true` for an equivalent token count reported at the configured window. Keep `partitions` and `block_tokens` at 1. |
+
+With `whole_windows = true`, a shared `pool_tokens = 2278965` at `context_tokens = 500000` allows four
+requests, even if each request is shorter. Some compressed caches include a fixed cost per request.
+Dividing the equivalent total by a shorter prompt can overstate capacity. See the
+[coding agent guide](coding-agents.md) for the DeepSeek 1214 reference launch and shorter-window estimates.
+
+Set `min_available_gib` to at least the per-rank bytes rounded up to GiB plus the 4 GiB reserve. Preflight
+checks this threshold on **each** node. In this example the shared pool holds six full 192K contexts or
+eight 144K contexts. Eight 256K requests would exceed it. The planner estimates capacity before loading.
+Run a benchmark on the serving endpoint to check latency and decode rate.
 
 ## `[container]`
 

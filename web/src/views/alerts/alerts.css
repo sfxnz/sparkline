@@ -111,7 +111,7 @@
   border-radius: var(--radius-sm);
   transition: background-color var(--dur-slow) var(--ease-out);
 }
-.tl-row[data-highlight] { background: var(--accent-soft); }
+.tl-row[data-highlight], .open-row[data-highlight] { background: var(--accent-soft); }
 .tl-row:focus-visible { outline-offset: -2px; }
 
 .tl-row__time { display: grid; align-content: start; gap: 1px; padding-block-start: 1px; }
@@ -225,6 +225,28 @@
 .notify-docs dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 
 /* ------------------------------------------------------------------ rules */
+.alerts-rules { container: rules / inline-size; }
+.inference-rules {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  padding-block: var(--space-2) var(--space-4);
+  padding-inline: var(--space-5);
+  scroll-margin-block-start: calc(var(--toolbar-offset, 0px) + var(--space-4));
+}
+.inference-rules__tools, .rules-scope {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  overflow-wrap: anywhere;
+}
+.inference-rules__tools label { font-size: var(--fs-callout); font-weight: 600; }
+.inference-rules__tools .ds-select { max-width: 100%; }
+.inference-rules p, .rules-scope { color: var(--text-2); }
+.rules-scope { margin-block-start: var(--space-1); }
+.rules-note { overflow-wrap: anywhere; }
+.rules-field-label { display: none; }
 .rules-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: end; gap: var(--space-2); }
 /* Sticks to the bottom of the window only while there are unsaved edits; otherwise it sits after the last rule
    instead of covering rows that have nothing to save. */
@@ -296,6 +318,7 @@
 .rules-cond__text { font-size: var(--fs-callout); line-height: 1.75rem; color: var(--text-2); }
 .rules-metric { display: inline-grid; gap: 3px; min-width: 13rem; }
 .rules-metric .ds-select { width: 100%; }
+.rules-gap { color: var(--text-2); max-width: 18rem; }
 .rules-metric__key { justify-self: start; padding: 0; background: none; font-size: var(--fs-caption); color: var(--text-3); }
 .rules-cond .ds-field .input, .rules-col-for .ds-field .input { min-height: 1.75rem; font-size: var(--fs-footnote); border-radius: var(--radius-ctl); }
 
@@ -366,6 +389,11 @@
     grid-template-columns: minmax(0, 1fr);
     gap: 2px;
   }
+}
+
+/* The desktop sidebar can leave a tablet-sized panel even on a laptop. Keep the
+   unit, duration and severity legible without horizontally scrolling the editor. */
+@container rules (max-width: 50rem) {
   .rules-table,
   .rules-table tbody {
     display: block;
@@ -416,6 +444,16 @@
   .rules-col-sev {
     grid-column: 1 / -1;
   }
+  .rules-table .rules-col-for, .rules-table .rules-col-sev {
+    display: grid;
+    grid-template-columns: 4.5rem minmax(0, 1fr);
+    align-items: center;
+  }
+  .rules-field-label {
+    display: block;
+    font-size: var(--fs-footnote);
+    color: var(--text-2);
+  }
   .rules-col-for .ds-numfield,
   .rules-col-sev .ds-select {
     width: 100%;
@@ -463,6 +501,21 @@
   }
 }
 
+@container rules (min-width: 34rem) and (max-width: 50rem) {
+  .rules-row { grid-template-columns: auto minmax(0, 1fr) 7.5rem 10.5rem; }
+  .rules-table .rules-col-for { grid-column: 3; grid-row: 1; grid-template-columns: 2rem minmax(0, 1fr); }
+  .rules-table .rules-col-sev { grid-column: 4; grid-row: 1; grid-template-columns: 3.75rem minmax(0, 1fr); }
+  .rules-col-on, .rules-table .rules-col-for, .rules-table .rules-col-sev { align-self: start; }
+  .rules-metric { width: auto; }
+}
+
+@container rules (width < 34rem) {
+  .rules-cond { display: grid; grid-template-columns: auto minmax(0, 1fr); }
+  .rules-cond > .rules-cond__word { display: none; }
+  .rules-metric { grid-column: 1 / -1; }
+  .rules-cond .ds-field { width: 100% !important; }
+}
+
 @media (forced-colors: active) {
   .node-chip {
     border-color: ButtonText;
@@ -482,7 +535,7 @@
   .rules-footer.is-dirty {
     border-block-start-color: CanvasText;
   }
-  .tl-row[data-highlight] {
+  .tl-row[data-highlight], .open-row[data-highlight] {
     outline: 2px solid Highlight;
   }
 }

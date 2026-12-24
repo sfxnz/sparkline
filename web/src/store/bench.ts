@@ -103,25 +103,39 @@ interface BenchStore {
   remove: (id: string) => void;
 }
 
-export const useBench = create<BenchStore>()((set) => ({
-  runs: {},
-  trialSnapshots: {},
-  upsert: (run) => {
-    set((s) => {
-      const existed = run.id in s.runs;
+// A detail page can be open for an id older than the history window. Forward updates
+// dropped by the cap to that page, without keeping a second history in the store.
+type DetailListener = { id: string; update: (run: BenchRun | undefined) => void };
+const details = new Set<DetailListener>();
+
+export function onRunEvicted(id: string, update: DetailListener['update']): () => void {
+  const listener = { id, update };
+  details.add(listener);
+  return () => { details.delete(listener); };
+}
+
+export const useBench = create<BenchStore>()((set, get) => {
+  function publish(runs: Record<string, BenchRun>, captured: TrialSnapshotsMap, checkLimit: boolean) {
+    const bounded = checkLimit && Object.keys(runs).length > MAX_RUNS ? boundRuns(runs) : runs;
+    set({ runs: bounded, trialSnapshots: pruneTrialSnapshots(captured, bounded) });
+    if (bounded !== runs) {
+      for (const { id, update } of details) {
+        if (runs[id] && !bounded[id]) update(runs[id]);
+      }
+    }
+  }
+
+  return {
+    runs: {},
+    trialSnapshots: {},
+    upsert: (run) => {
+      const s = get();
       const merged = mergeRun(s.runs[run.id], run);
       const next = { ...s.runs, [run.id]: merged };
-      // Skip Object.values() allocation on updates to existing runs or while under cap.
-      const bounded = existed || Object.keys(next).length <= MAX_RUNS ? next : boundRuns(next);
-      const captured = captureRunTrials(s.trialSnapshots, merged);
-      const trialSnapshots = pruneTrialSnapshots(captured, bounded);
-      return trialSnapshots === s.trialSnapshots
-        ? { runs: bounded }
-        : { runs: bounded, trialSnapshots };
-    });
-  },
-  upsertMany: (list) => {
-    set((s) => {
+      publish(next, captureRunTrials(s.trialSnapshots, merged), !(run.id in s.runs));
+    },
+    upsertMany: (list) => {
+      const s = get();
       const runs = { ...s.runs };
       let captured = s.trialSnapshots;
       for (const r of list) {
@@ -129,19 +143,16 @@ export const useBench = create<BenchStore>()((set) => ({
         runs[r.id] = merged;
         captured = captureRunTrials(captured, merged);
       }
-      const bounded = Object.keys(runs).length <= MAX_RUNS ? runs : boundRuns(runs);
-      const trialSnapshots = pruneTrialSnapshots(captured, bounded);
-      return trialSnapshots === s.trialSnapshots
-        ? { runs: bounded }
-        : { runs: bounded, trialSnapshots };
-    });
-  },
-  remove: (id) => {
-    set((s) => {
-      if (!(id in s.runs) && !(id in s.trialSnapshots)) return s;
-      const runs = Object.fromEntries(Object.entries(s.runs).filter(([k]) => k !== id));
-      const trialSnapshots = pruneTrialSnapshots(s.trialSnapshots, runs);
-      return { runs, trialSnapshots };
-    });
-  },
-}));
+      publish(runs, captured, true);
+    },
+    remove: (id) => {
+      const s = get();
+      if (id in s.runs || id in s.trialSnapshots) {
+        const runs = Object.fromEntries(Object.entries(s.runs).filter(([k]) => k !== id));
+        publish(runs, s.trialSnapshots, false);
+      }
+      // Explicit deletion is authoritative even for an already evicted run.
+      for (const listener of details) if (listener.id === id) listener.update(undefined);
+    },
+  };
+});

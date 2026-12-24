@@ -14,9 +14,18 @@ import tomllib
 from collections.abc import Callable
 from typing import Annotated, Literal, NamedTuple, Self
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
-from sparkline.common.schema import NodeFacts, Problem
+from sparkline.common.schema import UNIFIED_HEADROOM_BYTES, NodeFacts, Problem, ServingProfile
 
 MAX_MANIFEST_BYTES = 64 * 1024
 
@@ -184,6 +193,23 @@ class Manifest(_Strict):
     image: Image
     models: list[Model] = Field(default_factory=list, alias="model")
     container: Container = Field(default_factory=Container)
+    capacity: ServingProfile | None = None
+
+    @field_validator("capacity")
+    @classmethod
+    def _fits_deployment(cls, p: ServingProfile | None, info: ValidationInfo) -> ServingProfile | None:
+        if p is None:
+            return None
+        if p.ranks != info.data.get("nodes"):
+            raise ValueError("must set `capacity.ranks` to the recipe's `nodes` count")
+        needed = (p.bytes_per_rank + UNIFIED_HEADROOM_BYTES + 2**30 - 1) // 2**30
+        if info.data.get("min_available_gib", 0) < needed:
+            raise ValueError(
+                f"needs `min_available_gib` of at least {needed} for each rank and the OS reserve"
+            )
+        if p.pool_tokens < p.partitions * p.block_tokens:
+            raise ValueError("must allow at least one complete cache block in each partition")
+        return p
 
 
 _TABLES: dict[tuple[str, ...], type[BaseModel]] = {
@@ -191,6 +217,7 @@ _TABLES: dict[tuple[str, ...], type[BaseModel]] = {
     ("image",): Image,
     ("image", "build"): Build,
     ("model",): Model,
+    ("capacity",): ServingProfile,
     ("container",): Container,
     ("container", "files"): FileMount,
 }

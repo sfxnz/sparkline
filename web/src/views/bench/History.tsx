@@ -1,4 +1,4 @@
-// Run history: filter by benchmark / node / status, sort any column, tick 2–4 runs to compare them.
+// Run history: filter by benchmark / model / node / status, sort any column, tick 2–4 runs to compare them.
 import { FilterX, Gauge, GitCompareArrows } from 'lucide-react';
 import { memo, useCallback, useMemo, useState } from 'react';
 import { Link, useLocation, useSearch } from 'wouter';
@@ -15,6 +15,8 @@ import type { BenchRun, BenchSpec, Problem, RunStatus } from '../../lib/types';
 import { useCluster } from '../../store/cluster';
 import { RowsSkeleton } from '../placeholders';
 import { PENDING_PREFIX, runPath } from './hooks';
+import { InferenceIdentity } from './InferenceIdentity';
+import { runModeFor, workloadFor } from './llmWorkload';
 import {
   baselineSummary,
   filterRuns,
@@ -22,6 +24,9 @@ import {
   headlineCaption,
   headlineDetail,
   headlineText,
+  inferenceCoverageText,
+  inferenceClients,
+  inferenceModelLabel,
   MAX_COMPARE,
   NO_HISTORY_FILTERS,
   nodesText,
@@ -50,7 +55,23 @@ function parseHistoryFilters(search: string): HistoryFilters {
   const node = params.get('node') ?? '';
   const rawStatus = params.get('status') ?? '';
   const status: RunStatus | '' = STATUSES.includes(rawStatus as RunStatus) ? (rawStatus as RunStatus) : '';
-  return { bench, node, status };
+  return { bench, node, status, servedModel: params.get('servedModel') ?? '' };
+}
+
+function HistoryDetails({ run, spec }: { run: BenchRun; spec: BenchSpec | undefined }) {
+  if (run.bench_id !== 'llm-inference' || run.status !== 'succeeded') {
+    return <span className="bench-hist__params">{paramsSummary(spec, run.params, 2)}</span>;
+  }
+  const concurrency = run.params.concurrency;
+  const workload = workloadFor(run.params)?.label ?? (run.params.sweep === true ? 'Sweep' : null);
+  const config = [workload, runModeFor(run.params.requests)].filter(Boolean).join(' · ');
+  return (
+    <span className="bench-hist__inference">
+      <InferenceIdentity run={run} />
+      {config ? <span className="bench-hist__params">{config}</span> : null}
+      {typeof concurrency === 'number' ? <span className="bench-hist__params num">Concurrency {concurrency}</span> : null}
+    </span>
+  );
 }
 
 export const History = memo(function History({ runs, specs, load, onFirstBaseline }: Props) {
@@ -64,7 +85,7 @@ export const History = memo(function History({ runs, specs, load, onFirstBaselin
   const order = useCluster((s) => s.order);
   const byId = useMemo(() => new Map(specs.map((s) => [s.id, s])), [specs]);
   const shown = useMemo(() => filterRuns(runs, filters), [runs, filters]);
-  const filtered = filters.bench !== '' || filters.node !== '' || filters.status !== '';
+  const filtered = !!(filters.bench || filters.node || filters.status || filters.servedModel);
   const totalPages = Math.max(1, Math.ceil(shown.length / pageSize));
   const safePage = Math.min(page, totalPages);
   const startIndex = (safePage - 1) * pageSize;
@@ -79,6 +100,12 @@ export const History = memo(function History({ runs, specs, load, onFirstBaselin
     if (filters.bench && !base.includes(filters.bench)) base.push(filters.bench);
     return [...new Set(base)];
   }, [specs, runs, filters.bench]);
+  const models = useMemo(() => {
+    const names = new Set(runs.flatMap(inferenceClients)
+      .flatMap((client) => [client.model, client.responseModel]).filter((name): name is string => !!name));
+    if (filters.servedModel) names.add(filters.servedModel);
+    return [...names].sort();
+  }, [runs, filters.servedModel]);
   const nameOf = useCallback((id: string) => byId.get(id)?.name ?? id, [byId]);
 
   const applyFilters = useCallback(
@@ -89,6 +116,7 @@ export const History = memo(function History({ runs, specs, load, onFirstBaselin
           bench: next.bench || null,
           node: next.node || null,
           status: next.status || null,
+          servedModel: next.servedModel || null,
         },
         search,
       );
@@ -123,6 +151,7 @@ export const History = memo(function History({ runs, specs, load, onFirstBaselin
         width: '4.5rem',
         render: (r) => {
           const checked = selSet.has(r.id);
+          const model = inferenceClients(r).filter((c) => c.model).map(inferenceModelLabel).join(', ');
           const wrongBench = !!selBench && r.bench_id !== selBench;
           const maxedOut = !checked && atLimit;
           return (
@@ -130,7 +159,7 @@ export const History = memo(function History({ runs, specs, load, onFirstBaselin
               <input
                 type="checkbox"
                 className="bench-select"
-                aria-label={`Select ${nameOf(r.bench_id)} run from ${formatDateTime(r.created_ts)} to compare`}
+                aria-label={`Select ${nameOf(r.bench_id)} run${model ? ` of ${model}` : ''} from ${formatDateTime(r.created_ts)} to compare`}
                 title={
                   wrongBench
                     ? `Only ${nameOf(selBench)} runs can be compared with the ones ticked`
@@ -153,7 +182,7 @@ export const History = memo(function History({ runs, specs, load, onFirstBaselin
         render: (r) => (
           <span className="bench-hist__bench">
             <Link href={runPath(r.id)} className="bench-hist__link">{nameOf(r.bench_id)}</Link>
-            <span className="bench-hist__params">{paramsSummary(byId.get(r.bench_id), r.params, 2)}</span>
+            <HistoryDetails run={r} spec={byId.get(r.bench_id)} />
           </span>
         ),
       },
@@ -169,6 +198,7 @@ export const History = memo(function History({ runs, specs, load, onFirstBaselin
             <span className="bench-hist__result" title={headlineDetail(r.results)}>
               <span className="num">{headlineText(r.results)}</span>
               <span className="bench-hist__params">{headlineCaption(r.results)}</span>
+              {r.bench_id === 'llm-inference' ? <span className="bench-hist__params num">{inferenceCoverageText(r)}</span> : null}
             </span>
           ) : (
             <span className="t-tertiary">—</span>
@@ -179,7 +209,18 @@ export const History = memo(function History({ runs, specs, load, onFirstBaselin
         header: 'vs baseline',
         align: 'end',
         sortValue: (r) => baselineSummary(r.results, regressionPct)?.pct ?? null,
-        render: (r) => (r.baseline_for ? <Badge tone="accent" size="sm" className="bench-hist__is-baseline">Baseline</Badge> : <DeltaBadge delta={baselineSummary(r.results, regressionPct)} />),
+        render: (r) => {
+          if (r.baseline_for) return <Badge tone="accent" size="sm" className="bench-hist__is-baseline">Baseline</Badge>;
+          const issue = r.metadata.baseline_issue ?? r.metadata.comparison_issue;
+          const delta = baselineSummary(r.results, regressionPct);
+          if (typeof issue !== 'string' || !issue) return <DeltaBadge delta={delta} />;
+          return (
+            <>
+              {delta ? <DeltaBadge delta={delta} /> : null}
+              <span className="bench-hist__params bench-hist__issue">{issue}</span>
+            </>
+          );
+        },
       },
       {
         id: 'started',
@@ -283,10 +324,19 @@ export const History = memo(function History({ runs, specs, load, onFirstBaselin
       actions={
         runs.length ? (
           <div className="bench-hist__tools">
-            <Select size="sm" aria-label="Filter by benchmark" value={filters.bench} onChange={(e) => { applyFilters({ ...filters, bench: e.target.value }); }}>
+            <Select size="sm" aria-label="Filter by benchmark" value={filters.bench} onChange={(e) => {
+              const bench = e.target.value;
+              applyFilters({ ...filters, bench, servedModel: bench && bench !== 'llm-inference' ? '' : filters.servedModel });
+            }}>
               <option value="">All benchmarks</option>
               {benches.map((b) => <option key={b} value={b}>{nameOf(b)}</option>)}
             </Select>
+            {filters.servedModel || (models.length > 1 && (!filters.bench || filters.bench === 'llm-inference')) ? (
+              <Select size="sm" className="bench-hist__model" aria-label="Filter by served model" value={filters.servedModel ?? ''} onChange={(e) => { applyFilters({ ...filters, servedModel: e.target.value }); }}>
+                <option value="">All models</option>
+                {models.map((model) => <option key={model} value={model}>{model}</option>)}
+              </Select>
+            ) : null}
             <Select size="sm" aria-label="Filter by node" value={filters.node} onChange={(e) => { applyFilters({ ...filters, node: e.target.value }); }}>
               <option value="">All nodes</option>
               {nodes.map((n) => <option key={n} value={n}>{n}</option>)}

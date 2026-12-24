@@ -1,4 +1,4 @@
-import { act, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import type { ModelServerSample, NodeInfo, NodeState, Sample } from '../../../lib/types';
 import { useCluster } from '../../../store/cluster';
 import { useConnection } from '../../../store/connection';
@@ -8,9 +8,11 @@ import gb10Info from '../../../test/fixtures/platforms/gb10/info.json';
 import { ModelServersPanel } from './ModelServers';
 
 const NODE = 'mtest';
-const TS = 1_800_000_000;
+const TS = sampleJson.ts;
 const base = sampleJson as unknown as Sample;
 const [vllm] = base.llm as [ModelServerSample, ModelServerSample];
+const legacyModel = { name: 'model.gguf', context_len: null, size_bytes: null, vram_bytes: null, expires_ts: null };
+const pathModel = { ...legacyModel, name: 'weights.gguf', id_shortened: true };
 const info = (p: Partial<NodeInfo> = {}): NodeInfo => ({ ...(gb10Info as unknown as NodeInfo), node_id: NODE, ...p });
 
 const open = (sample: Partial<Sample> | null, p: Partial<NodeState> = {}) => {
@@ -74,7 +76,7 @@ describe('ModelServersPanel', () => {
     expect(stat(card, 'Requests waiting')).toHaveTextContent('0');
     expect(stat(card, 'Generation')).toHaveTextContent('212');
     expect(stat(card, 'First token, median')).toHaveTextContent('—');
-    expect(stat(card, 'First token, median')).toHaveTextContent('No request finished in the last minute');
+    expect(stat(card, 'First token, median')).toHaveTextContent('Waiting for first-token timing samples');
     expect(stat(card, 'KV cache used')).toHaveTextContent('Not reported by this server');
     expect(stat(card, 'KV cache used')).not.toHaveTextContent(/\d/);
     expect(stat(card, 'Memory held')).toHaveTextContent('20.0GiB');
@@ -120,16 +122,103 @@ describe('ModelServersPanel', () => {
     expect(open(null, { status: 'offline' })).toBeNull();
   });
 
-  it('links running model servers to /benchmarks?configure=1&node=<nodeId> and /fit, omitting stopped servers', () => {
+  it('links the exact ready model to inference, fit and scoped alerts, omitting stopped servers', () => {
     open({});
     const readyCard = screen.getByRole('region', { name: 'Model server on port 8000' });
-    const benchLink = within(readyCard).getByRole('link', { name: 'Run benchmark' });
-    expect(benchLink).toHaveAttribute('href', `/benchmarks?configure=1&node=${NODE}`);
+    const benchLink = within(readyCard).getByRole('link', { name: 'Benchmark this model' });
+    expect(benchLink).toHaveAttribute('href', `/benchmarks?configure=llm-inference&node=${NODE}&port=8000&model=Qwen3-32B`);
+    expect(within(readyCard).getByRole('link', { name: 'Set alerts' })).toHaveAttribute('href', `/alerts?alertNode=${NODE}&alertPort=8000`);
     const fitLink = within(readyCard).getByRole('link', { name: 'Check fit' });
     expect(fitLink).toHaveAttribute('href', `/fit?repo=Qwen3-32B&node=${NODE}`);
 
     const downCard = screen.getByRole('region', { name: 'Model server on port 9931' });
-    expect(within(downCard).queryByRole('link', { name: 'Run benchmark' })).not.toBeInTheDocument();
+    expect(within(downCard).queryByRole('link', { name: /Benchmark/ })).not.toBeInTheDocument();
     expect(within(downCard).queryByRole('link', { name: 'Check fit' })).not.toBeInTheDocument();
+  });
+
+  it('requires an explicit model on a shared port and updates fit and inference links together', () => {
+    const models = ['lab/first', 'lab/second:Q4'].map((name) => ({ ...legacyModel, name, id_shortened: false }));
+    open({ llm: [vllm, { ...vllm, models, port: 8123, connect_host: '::1', values: { failures_per_s: 0.25 } }] });
+    const card = screen.getByRole('region', { name: 'Model server on port 8123' });
+    expect(stat(card, 'Failed requests')).toHaveTextContent('0.25/s');
+    expect(within(card).queryByRole('link', { name: /Benchmark/ })).toBeNull();
+    fireEvent.change(within(card).getByRole('combobox', { name: /Model to benchmark/ }), { target: { value: 'lab/second:Q4' } });
+    expect(within(card).getByRole('link', { name: 'Benchmark this model' })).toHaveAttribute('href',
+      `/benchmarks?configure=llm-inference&node=${NODE}&port=8123&model=lab%2Fsecond%3AQ4&host=%3A%3A1`);
+    expect(within(card).getByRole('link', { name: 'Check fit' })).toHaveAttribute('href', `/fit?repo=lab%2Fsecond%3AQ4&node=${NODE}`);
+  });
+
+  it.each([legacyModel, { ...legacyModel, id_shortened: null }, pathModel])('asks the server for the full ID when a single label is unverified (%j)', (model) => {
+    open({ llm: [{ ...vllm, models: [model] }] });
+    expect(screen.getByRole('link', { name: 'Benchmark this server' })).toHaveAttribute('href',
+      `/benchmarks?configure=llm-inference&node=${NODE}&port=8000`);
+    expect(screen.getByText(/read the full model ID/)).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Check fit' })).toBeNull();
+  });
+
+  it('passes an explicitly verified Unicode ID unchanged to the benchmark form', () => {
+    const name = 'org/千问-3';
+    open({ llm: [{ ...vllm, models: [{ ...legacyModel, name, id_shortened: false }] }] });
+    const href = screen.getByRole('link', { name: 'Benchmark this model' }).getAttribute('href');
+    expect(new URL(href ?? '', 'http://localhost').searchParams.get('model')).toBe(name);
+  });
+
+  it('never collapses duplicate legacy labels into one selectable model on a shared port', () => {
+    open({ llm: [{ ...vllm, models: [legacyModel, legacyModel] }] });
+    expect(screen.getByText(/multiple models without usable IDs/)).toBeVisible();
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(screen.queryByRole('link', { name: /Benchmark|Check fit/ })).toBeNull();
+    expect(screen.getByRole('link', { name: 'Set alerts' })).toBeVisible();
+  });
+
+  it('requires an explicit selection even when only one of several IDs can be prefilled', () => {
+    open({ llm: [{ ...vllm, models: [legacyModel, pathModel, ...vllm.models] }] });
+    expect(screen.queryByRole('link', { name: /Benchmark/ })).toBeNull();
+    expect(screen.getByText(/Some IDs cannot be prefilled/)).toBeVisible();
+    expect(screen.queryByRole('option', { name: 'model.gguf' })).toBeNull();
+    expect(screen.queryByRole('option', { name: 'weights.gguf' })).toBeNull();
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'Qwen3-32B' } });
+    expect(screen.getByRole('link', { name: 'Benchmark this model' })).toHaveAttribute('href',
+      `/benchmarks?configure=llm-inference&node=${NODE}&port=8000&model=Qwen3-32B`);
+  });
+
+  it('keeps non-ready and unsupported endpoints out of the benchmark workflow', () => {
+    open({ llm: [
+      { ...vllm, state: 'loading' },
+      { ...vllm, port: 8190, state: 'sleeping' },
+      { ...vllm, port: 8111, connect_host: null },
+    ] });
+    expect(screen.queryByRole('link', { name: /Benchmark/ })).toBeNull();
+    expect(screen.getByText('No supported benchmark address for this port.')).toBeInTheDocument();
+  });
+
+  it('does not offer a benchmark using stale server data', () => {
+    open({}, { status: 'stale' });
+    expect(screen.queryByRole('link', { name: /Benchmark/ })).toBeNull();
+    expect(screen.getByRole('link', { name: 'Check fit' })).toBeInTheDocument();
+  });
+
+  it('hides a frozen poll and its benchmark, keeps other ports visible and recovers on a fresh poll', () => {
+    const frozen = { ...vllm, scraped_ts: TS - 11 };
+    const panel = open({ llm: [frozen, { ...frozen, state: 'loading', port: 9912 }] });
+    expect(panel).toHaveTextContent('Waiting for fresh model server readings.');
+    expect(panel).toHaveTextContent('Loading');
+    expect(panel).not.toHaveTextContent('Ready');
+    expect(panel).not.toHaveTextContent('212');
+    expect(screen.queryByRole('link', { name: /Benchmark/ })).toBeNull();
+    act(() => {
+      liveStore.pushSample({ ...base, node_id: NODE, ts: TS + 1 });
+      liveStore.flush();
+    });
+    expect(panel).not.toHaveTextContent('Waiting for fresh model server readings.');
+    expect(panel).toHaveTextContent('Ready');
+    expect(screen.getByRole('link', { name: /Benchmark/ })).toBeVisible();
+  });
+
+  it('does not describe a failed collector as an empty or ready server list', () => {
+    const panel = open({ errors: { llm: 'Timeout' } });
+    expect(panel).toHaveTextContent('Waiting for fresh model server readings.');
+    expect(panel).not.toHaveTextContent(/Ready|No model server found/);
+    expect(screen.queryByRole('link', { name: /Benchmark/ })).toBeNull();
   });
 });

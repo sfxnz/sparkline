@@ -43,6 +43,8 @@ class ServeSlot:
     repo: str
     serve_id: str
     phase: str
+    port: int | None = None
+    nodes: int | None = None  # topology is unknown for a container rediscovered after an agent restart
 
 
 class WorkloadCoordinator:
@@ -140,6 +142,8 @@ class WorkloadCoordinator:
         repo: str = "",
         serve_id: str = "",
         step_phase: str = "",
+        port: int | None = None,
+        nodes: int | None = None,
     ) -> None:
         """Update tracked serve phase (sync: called on the event loop on every serve transition)."""
         self.serve_phase = phase
@@ -147,7 +151,12 @@ class WorkloadCoordinator:
             self.serve_slot = None
         else:
             self.serve_slot = ServeSlot(
-                owner=owner, repo=repo, serve_id=serve_id, phase=step_phase or phase.capitalize()
+                owner=owner,
+                repo=repo,
+                serve_id=serve_id,
+                phase=step_phase or phase.capitalize(),
+                port=port,
+                nodes=nodes,
             )
 
     def release_serve_reservation(self, serve_id: str) -> None:

@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from ..common.schema import Problem
+from ..common.schema import Problem, Serve
 
 
 @dataclass(frozen=True)
@@ -28,6 +28,7 @@ class ServeReservation:
     serve_id: str
     name: str
     status: str
+    serve: Serve | None = None
 
 
 class ClusterWorkload:
@@ -71,10 +72,16 @@ class ClusterWorkload:
         return self._bench_active.get(node)
 
     # -- serve reservations ------------------------------------------------------------------------
-    def set_serve(self, serve_id: str, name: str, status: str, nodes: Iterable[str]) -> None:
-        res = ServeReservation(serve_id=serve_id, name=name, status=status)
+    def set_serve(
+        self, serve_id: str, name: str, status: str, nodes: Iterable[str], *, serve: Serve | None = None
+    ) -> None:
+        res = ServeReservation(serve_id=serve_id, name=name, status=status, serve=serve)
         for n in nodes:
             self._serve_active[n] = res
+
+    def serving_on(self, node: str) -> Serve | None:
+        reservation = self._serve_active.get(node)
+        return reservation.serve if reservation and reservation.status == "serving" else None
 
     def release_serve_node(self, serve_id: str, node: str) -> None:
         """Release a single node from a serve reservation (e.g. once that node has stopped)."""

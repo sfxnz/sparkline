@@ -22,8 +22,9 @@ def _safe(s: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", s)[:80]
 
 
-def bench_router(mgr: BenchManager, dependencies: list) -> APIRouter:
+def bench_router(mgr: BenchManager, dependencies: list, full_dependencies: list | None = None) -> APIRouter:
     r = APIRouter(prefix="/api/v1/bench", dependencies=dependencies)
+    admin = full_dependencies if full_dependencies is not None else dependencies
 
     @r.get("/catalog")
     async def catalog() -> list[BenchSpec]:
@@ -50,9 +51,10 @@ def bench_router(mgr: BenchManager, dependencies: list) -> APIRouter:
     async def cancel(run_id: RunId) -> BenchRun:
         return await mgr.cancel(run_id)
 
-    @r.delete("/runs/{run_id}")
+    @r.delete("/runs/{run_id}", dependencies=admin)
     async def delete(run_id: RunId) -> dict:
         mgr.delete(run_id)
+        mgr.cluster.hub.broadcast({"type": "guide_changed"})
         return {"ok": True}
 
     @r.get("/runs/{run_id}/export")
@@ -64,7 +66,7 @@ def bench_router(mgr: BenchManager, dependencies: list) -> APIRouter:
             return Response(runs_csv([run]), media_type="text/csv; charset=utf-8", headers=headers)
         return Response(run.model_dump_json(indent=2), media_type="application/json", headers=headers)
 
-    @r.put("/baselines/{bench_id}")
+    @r.put("/baselines/{bench_id}", dependencies=admin)
     async def set_baseline(
         bench_id: Annotated[str, Path(pattern=r"^[a-z0-9-]{1,64}$")], body: BaselineBody
     ) -> BenchRun:

@@ -21,6 +21,7 @@ export const state = (v) => ({
   "Agent n2": agent(v, "n2"),
 });
 const words = {
+  CatalogRejected: "a client reconnected or the prompt exceeds its limit",
   YouStartARun: "you start a run",
   StartReplyArrives: "a start reply arrives",
   StartRequestFails: "a start request fails or times out",

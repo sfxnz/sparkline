@@ -11,8 +11,11 @@ import math
 import re
 from collections import deque
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from itertools import pairwise
 from typing import Literal, NamedTuple
+
+from ...common.metrics import LLM_MAX_AGE_S
 
 LabelSet = tuple[tuple[str, str], ...]
 
@@ -101,6 +104,9 @@ FIELD_RULES: tuple[Rule, ...] = (
     ),
     Rule("prompt_tps", "rate", _named("prompt_tokens_total")),
     Rule("preempt_per_s", "rate", _named("num_preemptions_total", "preemptions_total")),
+    # vLLM counts all finish reasons here. Only the explicit error series distinguishes server
+    # failures from client aborts, truncated generations or a version that never counts errors.
+    Rule("failures_per_s", "rate", (Source("request_success_total", (("finished_reason", "error"),)),)),
     Rule("ttft_p50_s", "quantile", _named("time_to_first_token_seconds"), q=0.5),
     Rule("ttft_p95_s", "quantile", _named("time_to_first_token_seconds"), q=0.95),
     Rule("mem_bytes", "gauge", _named("gpu_memory_usage_bytes", "device_memory_bytes")),
@@ -157,13 +163,24 @@ Buckets = tuple[tuple[float, float], ...]
 
 def _buckets(found: list[Series]) -> Buckets | None:
     by_le: dict[float, float] = {}
+    layouts: dict[LabelSet, set[float]] = {}
     for s in found:
         try:
-            le = float(dict(s.labels)["le"])
+            labels = dict(s.labels)
+            le = float(labels.pop("le"))
         except (KeyError, ValueError):
-            continue
+            return None
+        if math.isnan(le) or le < 0:
+            return None
+        layout = layouts.setdefault(tuple(sorted(labels.items())), set())
+        if le in layout:
+            return None
+        layout.add(le)
         by_le[le] = by_le.get(le, 0.0) + s.value
-    return tuple(sorted(by_le.items())) if math.inf in by_le else None
+    # Summing buckets with mismatched boundaries across engines fabricates a distribution.
+    if math.inf not in by_le or any(layout != by_le.keys() for layout in layouts.values()):
+        return None
+    return tuple(sorted(by_le.items()))
 
 
 @dataclass(frozen=True)
@@ -172,6 +189,7 @@ class Scrape:
     epoch: tuple[object, ...]
     gauges: Mapping[str, float]
     counters: Mapping[str, float]
+    counter_series: Mapping[str, Mapping[tuple[str, LabelSet], float]]
     histograms: Mapping[str, Buckets]
     present: frozenset[str]
     info: Mapping[str, str]
@@ -182,6 +200,7 @@ class Scrape:
 def reduce_scrape(series: Mapping[str, list[Series]], ns: str, t: float) -> Scrape:
     gauges: dict[str, float] = {}
     counters: dict[str, float] = {}
+    counter_series: dict[str, dict[tuple[str, LabelSet], float]] = {}
     histograms: dict[str, Buckets] = {}
     present = set()
     for rule in FIELD_RULES:
@@ -192,10 +211,20 @@ def reduce_scrape(series: Mapping[str, list[Series]], ns: str, t: float) -> Scra
         values = [s.value for s in found]
         if rule.kind == "gauge":
             gauges[rule.field] = (max(values) if rule.agg == "max" else sum(values)) * rule.scale
-        elif rule.kind == "rate":
-            counters[rule.field] = sum(values)
+            continue
+        # Retain counter and bucket identities locally. Engine restarts can be hidden by
+        # summing labels, and a new engine can already have many errors when first seen.
+        parts = {(s.name, tuple(sorted(s.labels))): s.value for s in found}
+        total = sum(values)
+        if len(parts) != len(found) or min(values) < 0 or not math.isfinite(total):
+            continue
+        if rule.kind == "rate":
+            counters[rule.field] = total
         elif buckets := _buckets(found):
             histograms[rule.field] = buckets
+        else:
+            continue
+        counter_series[rule.field] = parts
 
     def first(name: str) -> Series | None:
         return next(iter(series.get(ns + name) or series.get(name) or ()), None)
@@ -208,6 +237,7 @@ def reduce_scrape(series: Mapping[str, list[Series]], ns: str, t: float) -> Scra
         epoch=(started_ts, info.get("instance")),
         gauges=gauges,
         counters=counters,
+        counter_series=counter_series,
         histograms=histograms,
         present=frozenset(present),
         info=info,
@@ -221,11 +251,12 @@ QUANTILE_WINDOW_S = 60.0
 
 
 def _was_reset(new: Scrape, old: Scrape) -> bool:
-    if any(new.counters[f] < old.counters[f] for f in new.counters.keys() & old.counters.keys()):
-        return True
+    for name, parts in new.counter_series.items():
+        previous = old.counter_series.get(name, {})
+        if any(value < previous.get(key, 0.0) for key, value in parts.items()):
+            return True
     for f in new.histograms.keys() & old.histograms.keys():
-        a, b = new.histograms[f], old.histograms[f]
-        if [le for le, _ in a] != [le for le, _ in b] or any(x[1] < y[1] for x, y in zip(a, b, strict=True)):
+        if [le for le, _ in new.histograms[f]] != [le for le, _ in old.histograms[f]]:
             return True
     return False
 
@@ -233,31 +264,50 @@ def _was_reset(new: Scrape, old: Scrape) -> bool:
 @dataclass
 class Window:
     scrapes: deque[Scrape] = field(default_factory=deque)
+    _since: dict[str, float] = field(default_factory=dict)
+
+    def clear(self) -> None:
+        """After an outage or model change, derive rates and quantiles from fresh observations."""
+        self.scrapes.clear()
+        self._since.clear()
 
     def push(self, s: Scrape) -> None:
         if self.scrapes:
             last = self.scrapes[-1]
             if s.t <= last.t:
                 return
-            if s.epoch != last.epoch or _was_reset(s, last):
-                self.scrapes.clear()
+            # A stalled poller may miss an outage entirely. Once the previous poll
+            # has expired, a 60-second histogram must not revive its latency readings.
+            if s.t - last.t > LLM_MAX_AGE_S or s.epoch != last.epoch or _was_reset(s, last):
+                self.clear()
+            else:
+                for name, parts in s.counter_series.items():
+                    if parts.keys() != last.counter_series.get(name, {}).keys():
+                        self._since[name] = s.t
+                # Only adjacent scrapes need the per-engine labels. Keep just the totals and
+                # bucket counts from older observations, even on servers with many engines.
+                self.scrapes[-1] = replace(last, counter_series={})
         self.scrapes.append(s)
         while self.scrapes[0].t < s.t - QUANTILE_WINDOW_S:
             self.scrapes.popleft()
+
+    def _base_for(self, name: str, seconds: float) -> Scrape:
+        """Earliest continuous sample with the same model, engines and histogram boundaries."""
+        cutoff = max(self.scrapes[-1].t - seconds, self._since.get(name, -math.inf))
+        return next(s for s in self.scrapes if s.t >= cutoff)
 
     def derive(self) -> dict[str, float]:
         if not self.scrapes:
             return {}
         new = self.scrapes[-1]
         out = dict(new.gauges)
-        rate_base = next(s for s in self.scrapes if s.t >= new.t - RATE_WINDOW_S)
-        if rate_base.t < new.t:
-            for f, count in new.counters.items():
-                if f in rate_base.counters:
-                    out[f] = round((count - rate_base.counters[f]) / (new.t - rate_base.t), 3)
-        old = self.scrapes[0]
+        for f, count in new.counters.items():
+            base = self._base_for(f, RATE_WINDOW_S)
+            if base.t < new.t:
+                out[f] = round((count - base.counters[f]) / (new.t - base.t), 3)
         for rule in FIELD_RULES:
-            if rule.kind == "quantile" and rule.field in new.histograms and rule.field in old.histograms:
+            if rule.kind == "quantile" and rule.field in new.histograms:
+                old = self._base_for(rule.field, QUANTILE_WINDOW_S)
                 delta = tuple(
                     (le, n - m)
                     for (le, n), (_, m) in zip(
@@ -275,6 +325,8 @@ def histogram_quantile(q: float, buckets: Buckets) -> float | None:
     total = buckets[-1][1] if buckets else 0.0
     if total <= 0 or len(buckets) < 2:
         return None
+    if any(n > m for (_, n), (_, m) in pairwise(buckets)):
+        return None  # inconsistent cumulative observations
     rank = q * total
     lower, below = 0.0, 0.0
     for le, count in buckets[:-1]:

@@ -10,8 +10,8 @@ weight files, and names the sign it found when it will not. The signs are: a str
 names another repo, a key in it that measures a model the repo does not hold, an ``adapter_config.json``, a
 ``.safetensors`` file the sizing leaves out, a weight file in another format whose name does not mark it as
 a copy or as training state, and a ``config.json`` it could not read at all. The model's shape is worked
-out from the top-level keys of that same ``config.json``, and a size is never filled in without it. The
-lookup vouches for that shape only when the config names a model in ``KNOWN_MODELS``. A config that names
+out from that same ``config.json``. A size is never filled in without it. Known Qwen3.5 stacks read
+the nested text config. Other models require a top-level shape in ``KNOWN_MODELS``. A config that names
 any other, or gives its layers one by one and not all alike, has no such shape. A refusal fills in the shape
 alone, and not even that after a sign of a second model (the first three above): the shape in the config
 may then be an adapter's, a draft's or one part's, not that of the model a server answers with.
@@ -26,7 +26,7 @@ still served beside a target, and ``subfolder=``, ``variant=`` and a LoRA flag a
 page fills in is the size of this repo's safetensors files, and the form and the result say that beside
 the number. A copy of the weights in another format is not in it.
 
-The KV cache counts every layer as an attention layer of one width, run once per token. For a shape the
+Except for the hybrid case, the KV cache counts every layer at one width per token. For a shape the
 lookup fills in that is what vLLM keeps at its defaults or more: vLLM can keep less for a model that windows
 its attention in some layers (Gemma 2), and a config with no num_key_value_heads gets num_attention_heads
 where the model's config class may take a lower default. For a typed shape it is as right as the numbers
@@ -44,17 +44,19 @@ import re
 from collections import Counter
 from collections.abc import Iterator
 from enum import Enum
-from typing import Annotated, Literal, NamedTuple, NewType
+from typing import TYPE_CHECKING, Annotated, Literal, NamedTuple, NewType, Self
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from ..common.schema import NodeInfo, NodeState, Problem, Sample
+from ..common.schema import UNIFIED_HEADROOM_BYTES, NodeInfo, Problem, Sample
+
+if TYPE_CHECKING:
+    from .nodes import NodeSource
 
 KV_DTYPE_BYTES = {"fp16": 2, "bf16": 2, "fp8": 1}
 KEY_AND_VALUE = 2
 OVERHEAD_PCT = (10, 20)
-UNIFIED_HEADROOM_BYTES = 4 * 2**30
 
 HF_ORIGIN = "https://huggingface.co"
 MAX_RESPONSE_BYTES = 1 << 20
@@ -71,12 +73,14 @@ REPO_ID_FORM = (
 )
 
 
-class ModelShape(BaseModel):
-    """What sizes the KV cache: every layer counted as an attention layer of one width.
+class HybridCache(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    attention_layers: int = Field(gt=0)
+    state_bytes_per_stream: int = Field(gt=0, lt=2**53)
 
-    A lookup reads it from the top-level keys of ``config.json``. It is an upper estimate for a model
-    whose layers are not all attention layers of that width.
-    """
+
+class ModelShape(BaseModel):
+    """Uniform attention, or an explicitly verified mix of attention and fixed recurrent state."""
 
     # Strict, so that JSON true is not read as 1 byte or 1 layer.
     model_config = ConfigDict(strict=True)
@@ -88,6 +92,13 @@ class ModelShape(BaseModel):
     # Set by a lookup whose config holds no head_dim: head_dim is then hidden_size // num_attention_heads,
     # a number no file of the repo holds, and the page says so beside it.
     head_dim_worked_out: bool = False
+    hybrid: HybridCache | None = None
+
+    @model_validator(mode="after")
+    def distinct_layers(self) -> Self:
+        if self.hybrid and self.hybrid.attention_layers >= self.num_layers:
+            raise ValueError("A hybrid needs both attention and linear layers")
+        return self
 
 
 class ModelFacts(ModelShape):
@@ -117,6 +128,7 @@ class Estimate(BaseModel):
     weights_bytes: int
     kv_bytes_per_token: int
     kv_bytes: int
+    state_bytes: int = 0
     total_low: int
     total_high: int
 
@@ -157,7 +169,8 @@ class FitRequest(BaseModel):
     model_config = ConfigDict(strict=True)
 
     facts: ModelFacts
-    context_tokens: int = Field(gt=0)
+    context_tokens: int = Field(gt=0, description="Tokens per stream, including the prompt and reply.")
+    streams: int = Field(default=1, ge=1, le=32)
     kv_dtype: str
 
     @field_validator("kv_dtype")
@@ -173,32 +186,84 @@ class FitResponse(BaseModel):
     nodes: list[NodeFit]
 
 
-def estimate(facts: ModelFacts, context_tokens: int, kv_dtype: str) -> Estimate:
+def estimate(facts: ModelFacts, context_tokens: int, kv_dtype: str, *, streams: int = 1) -> Estimate:
+    """Size a fresh load with one copy of the weights and a full context for every stream."""
     weights = facts.weights_bytes
     per_head = KEY_AND_VALUE * facts.head_dim * KV_DTYPE_BYTES[kv_dtype]
-    per_token = facts.num_layers * facts.num_kv_heads * per_head
-    kv = per_token * context_tokens
-    low, high = ((weights + kv) * (100 + pct) // 100 for pct in OVERHEAD_PCT)
+    attention = facts.hybrid.attention_layers if facts.hybrid else facts.num_layers
+    state = streams * facts.hybrid.state_bytes_per_stream if facts.hybrid else 0
+    per_token = attention * facts.num_kv_heads * per_head
+    kv = per_token * context_tokens * streams
+    low, high = ((weights + kv + state) * (100 + pct) // 100 for pct in OVERHEAD_PCT)
     return Estimate(
-        weights_bytes=weights, kv_bytes_per_token=per_token, kv_bytes=kv, total_low=low, total_high=high
+        weights_bytes=weights,
+        kv_bytes_per_token=per_token,
+        kv_bytes=kv,
+        state_bytes=state,
+        total_low=low,
+        total_high=high,
     )
+
+
+def current_sample(src: NodeSource, now: float, stale_after_s: float) -> Sample | UnknownBudget:
+    """Use receipt time on the console, including the gap before its watchdog ticks."""
+    info, sample, seen = src.state.info, src.latest_sample(), src.last_sample_mono
+    if src.state.status != "online":
+        return UnknownBudget(reason=f"The node is {src.state.status}, so its free memory is not known")
+    if not info or not sample or seen is None or (src.connected_mono or 0) > seen:
+        return UnknownBudget(reason="Waiting for this connection's first memory sample")
+    if now - seen > max(stale_after_s, 2 * info.sample_interval_ms / 1000 + 1):
+        return UnknownBudget(reason="Memory sample is stale")
+    return sample
+
+
+def host_available(sample: Sample | UnknownBudget) -> int | None:
+    # A failed collection can carry forward the previous reading in an otherwise new sample.
+    if isinstance(sample, UnknownBudget) or "mem" in sample.errors:
+        return None
+    mem = sample.mem
+    return mem.available if mem.total > 0 and 0 <= mem.available <= mem.total else None
+
+
+def current_budget(src: NodeSource, now: float, stale_after_s: float) -> NodeBudget:
+    sample = current_sample(src, now, stale_after_s)
+    if isinstance(sample, UnknownBudget):
+        return sample
+    return node_budget(src.state.info, sample)
 
 
 def node_budget(info: NodeInfo | None, sample: Sample | None) -> NodeBudget:
     if info is None or sample is None:
         return UnknownBudget(reason="No sample from this node yet")
+    if "gpu" in sample.errors:
+        return UnknownBudget(reason="GPU collector failed on the latest sample")
+    # A failed device handle can leave both a placeholder GpuInfo (unified by default)
+    # and an empty sample with a matching index. Individual unsupported fields are normal.
+    missing = {u.metric for u in info.unsupported}
+    working = {
+        g.index
+        for g in sample.gpu
+        if f"gpu{g.index}" not in missing and g.model_dump(exclude={"index"}, exclude_none=True)
+    }
     dedicated = [g for g in info.gpus if g.memory != "unified"]
     if not dedicated:
-        if not sample.mem.total:
-            return UnknownBudget(reason="This node's agent has no memory reading")
-        available = sample.mem.available
+        if info.gpus and ("gpu*" in missing or not any(g.index in working for g in info.gpus)):
+            return UnknownBudget(reason="No current reading from a usable GPU")
+        available = host_available(sample)
+        if available is None:
+            return UnknownBudget(reason="No valid unified memory reading")
         return UnifiedBudget(
             bytes=max(0, available - UNIFIED_HEADROOM_BYTES),
             available=available,
             headroom=UNIFIED_HEADROOM_BYTES,
             gpu_vendor=info.gpus[0].vendor if info.gpus else None,
         )
-    used = {g.index: g.vram_used for g in sample.gpu}
+    used = {g.index: g.vram_used for g in sample.gpu if g.index in working}
+    if any(
+        g.vram_total is not None and (v := used.get(g.index)) is not None and not 0 <= v <= g.vram_total
+        for g in dedicated
+    ):
+        return UnknownBudget(reason="Invalid dedicated memory reading")
     free = [
         (g.vram_total - u, g)
         for g in dedicated
@@ -218,13 +283,9 @@ def verdict(est: Estimate, budget: NodeBudget) -> Verdict:
     return "tight" if est.total_low <= budget.bytes else "no"
 
 
-def node_fit(state: NodeState, sample: Sample | None, est: Estimate) -> NodeFit:
-    budget: NodeBudget = (
-        node_budget(state.info, sample)
-        if state.status == "online"
-        else UnknownBudget(reason=f"The node is {state.status}, so its free memory is not known")
-    )
-    return NodeFit(node_id=state.node_id, budget=budget, verdict=verdict(est, budget))
+def node_fit(src: NodeSource, now: float, stale_after_s: float, est: Estimate) -> NodeFit:
+    budget = current_budget(src, now, stale_after_s)
+    return NodeFit(node_id=src.node_id, budget=budget, verdict=verdict(est, budget))
 
 
 # -- Hugging Face lookup ------------------------------------------------------------------------------
@@ -733,11 +794,105 @@ def not_vouched_for(repo: RepoId, config: dict[str, object]) -> Refusal | None:
     return None
 
 
+def _qwen_hybrid(config: dict[str, object]) -> ModelShape | None:
+    """Only the documented dense/MoE text stacks, regular decode without speculative heads.
+
+    Count only attention layers in the KV cache. Each linear layer also needs one convolution
+    history and one delta-rule matrix per sequence. Use the float32 layout of llama.cpp's
+    llama_hparams::n_embd_r() and n_embd_s(). Engines that retain extra prefix checkpoints
+    or pad state across cache pages need a profile from that launch configuration.
+    """
+    model = config.get("model_type")
+    names = {
+        "qwen3_5": "Qwen3_5ForConditionalGeneration",
+        "qwen3_5_moe": "Qwen3_5MoeForConditionalGeneration",
+        "qwen3_next": "Qwen3NextForCausalLM",
+    }
+    if not isinstance(model, str) or model not in names or config.get("architectures") != [names[model]]:
+        return None
+    if model == "qwen3_next":
+        if "text_config" in config or "vision_config" in config:
+            return None
+        cfg = config
+    else:
+        text = config.get("text_config")
+        if not isinstance(text, dict) or text.get("model_type") != model + "_text":
+            return None
+        vision = config.get("vision_config")
+        if "vision_config" in config and (not isinstance(vision, dict) or vision.get("model_type") != model):
+            return None
+        shape_keys = (
+            "num_hidden_layers",
+            "num_key_value_heads",
+            "head_dim",
+            "max_position_embeddings",
+            "layer_types",
+        )
+        if any(k in config for k in shape_keys):
+            return None
+        cfg = text
+    if any(
+        k in cfg or k in config for k in ("auto_map", "peft_type", "base_model_name_or_path", *TARGET_KEYS)
+    ):
+        return None
+    mtp = cfg.get("mtp_num_hidden_layers", 0)
+    if (
+        type(mtp) is not int
+        or mtp not in (0, 1)
+        or cfg.get("mtp_use_dedicated_embeddings", False) is not False
+        or (mtp == 1 and (model == "qwen3_next" or "mtp_use_dedicated_embeddings" not in cfg))
+        or cfg.get("mamba_ssm_dtype", "float32") != "float32"
+        or not _whole(cfg.get("hidden_size"))
+    ):
+        return None
+    layers = _whole(cfg.get("num_hidden_layers"))
+    interval = _whole(cfg.get("full_attention_interval"))
+    if not layers or layers > 1024 or not interval or interval < 2 or layers % interval:
+        return None
+    if layers_one_by_one(cfg, layers):
+        return None
+    # Coder-Next declares only the interval. For an explicit layout, verify every position.
+    if model != "qwen3_next" or "layer_types" in cfg:
+        types = cfg.get("layer_types")
+        if not isinstance(types, list) or len(types) != layers:
+            return None
+        for i, kind in enumerate(types, 1):
+            if kind != ("full_attention" if i % interval == 0 else "linear_attention"):
+                return None
+    full = layers // interval
+    heads = _whole(cfg.get("num_attention_heads"))
+    kv = _whole(cfg.get("num_key_value_heads"))
+    dim = _whole(cfg.get("head_dim"))
+    kernel = _whole(cfg.get("linear_conv_kernel_dim"))
+    keys = _whole(cfg.get("linear_num_key_heads"))
+    values = _whole(cfg.get("linear_num_value_heads"))
+    k_dim = _whole(cfg.get("linear_key_head_dim"))
+    v_dim = _whole(cfg.get("linear_value_head_dim"))
+    cap = _whole(cfg.get("max_position_embeddings"))
+    if not (heads and kv and dim and kernel and keys and values and k_dim and v_dim and cap):
+        return None
+    if heads % kv or values % keys or k_dim != v_dim or max(heads, dim, kernel, values, k_dim) > 65536:
+        return None
+    inner = v_dim * values
+    conv = (kernel - 1) * (inner + 2 * keys * k_dim)
+    matrix = k_dim * inner
+    if max(conv, matrix) > 0xFFFFFFFF:
+        return None
+    state = 4 * (layers - full) * (conv + matrix)
+    return ModelShape(
+        num_layers=layers,
+        num_kv_heads=kv,
+        head_dim=dim,
+        max_context=cap,
+        hybrid=HybridCache(attention_layers=full, state_bytes_per_stream=state),
+    )
+
+
 def parse_shape(repo: RepoId, config: dict[str, object]) -> ModelShape | Refusal:
     """The model's shape, from the repo's ``config.json`` as decoded JSON.
 
-    A shape is returned for a model in ``KNOWN_MODELS`` and for no other: every return below that is not a
-    refusal passes ``not_vouched_for``.
+    An explicit Qwen3.5 or Qwen3-Next match uses its own layer checks. Other shapes must pass
+    the uniform-layer checks in ``not_vouched_for``.
 
     A null ``num_key_value_heads`` beside a config class the config names for itself gets no shape. Only
     the config classes of transformers are known to read that null as the attention heads. One family's
@@ -747,6 +902,8 @@ def parse_shape(repo: RepoId, config: dict[str, object]) -> ModelShape | Refusal
     layer. One family holds a head size per layer, 256 in a third of its layers and 64 in the rest, and
     the top-level keys gave it 80, a KV cache below what its weights hold.
     """
+    if hybrid := _qwen_hybrid(config):
+        return hybrid
     auto_map = config.get("auto_map")
     config_class = auto_map.get("AutoConfig") if isinstance(auto_map, dict) else None
     if config.get("num_key_value_heads", 0) is None and isinstance(config_class, str) and config_class:

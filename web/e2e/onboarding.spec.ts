@@ -8,6 +8,7 @@ import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
 
 const PORT = Number(process.env.E2E_FIRSTRUN_PORT ?? 9704);
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -21,17 +22,36 @@ test.describe.configure({ mode: 'default' });
 test.setTimeout(90_000);
 
 let server: ChildProcess | undefined;
+let sink: Server | undefined;
 
 test.beforeEach(async ({ request }, testInfo) => {
   const dir = testInfo.outputPath('console');
   mkdirSync(`${dir}/data`, { recursive: true });
-  writeFileSync(`${dir}/console.toml`, `token = "${TOKEN}"\ndata_dir = "${dir}/data"\n`);
+  let config = `token = "${TOKEN}"\ndata_dir = "${dir}/data"\n`;
+  if (testInfo.annotations.some((a) => a.type === 'verified-guide')) {
+    // Exercise the real notification worker against a disposable loopback receiver.
+    const receiver = createServer((req, res) => {
+      req.resume();
+      res.writeHead(req.method === 'POST' ? 204 : 405).end();
+    });
+    sink = receiver;
+    await new Promise<void>((resolve, reject) => {
+      receiver.once('error', reject);
+      receiver.listen(0, '127.0.0.1', resolve);
+    });
+    const address = receiver.address();
+    if (!address || typeof address === 'string') throw new Error('Missing local receiver address');
+    config += `[[notify]]\nname = "phone"\nkind = "webhook"\nurl = "http://127.0.0.1:${address.port}/test"\n`;
+  }
+  writeFileSync(`${dir}/console.toml`, config);
   const speed = testInfo.annotations.find((a) => a.type === 'demo-speed')?.description ?? '0.5';
   server = spawn('../server/.venv/bin/sparkline', ['--demo-first-run', '--demo-speed', speed, '--config', `${dir}/console.toml`, '--bind', '127.0.0.1', '--port', String(PORT), '--web-dist', 'dist'], { stdio: 'ignore' });
   await expect.poll(() => request.get(`${BASE}/healthz`).then((r) => r.ok(), () => false), { timeout: 20_000, intervals: [100] }).toBe(true);
 });
 
 test.afterEach(async () => {
+  sink?.close();
+  sink = undefined;
   const child = server;
   server = undefined;
   if (!child || child.exitCode !== null) return;
@@ -192,7 +212,7 @@ test('a first run on a desktop: welcome, sign-in link, nodes arriving, the fix, 
   const total = await guideTotal(page);
   expect(total).toBeGreaterThan(0);
   await expect(panel.getByRole('listitem')).toHaveCount(total);
-  await expect(panel.getByRole('heading', { level: 3 })).toHaveText(['Set up', 'Already on', 'Try it']);
+  await expect(panel.getByRole('heading', { level: 3 })).toHaveText(['Set up', 'Measure', 'Try it']);
   const entry = page.getByRole('link', { name: /^Get started/ });
   await expect(entry).toContainText(new RegExp(`\\d+ of ${total}`));
 
@@ -235,21 +255,40 @@ test('a first run on a desktop: welcome, sign-in link, nodes arriving, the fix, 
   await expect(guidePanel(page).getByRole('listitem')).toHaveCount(total);
 });
 
-test('a guide that finished itself comes back from Settings and from Search, and stays until it is dismissed', { annotation: { type: 'demo-speed', description: '4' } }, async ({ page, browser }) => {
+test('a guide that finished itself comes back from Settings and from Search, and stays until it is dismissed', { annotation: [{ type: 'demo-speed', description: '4' }, { type: 'verified-guide' }] }, async ({ page, browser }) => {
   await signInByLink(page);
   const panel = guidePanel(page);
-  // Every node has answered (spark3 about 10 s in at this speed), so what is left is rows to open.
+  // Every node has answered (spark3 about 10 s in at this speed).
   await expect(panel.getByText('All 3 nodes are live.')).toBeVisible({ timeout: 40_000 });
   const total = await guideTotal(page);
+  const overview = page.getByRole('navigation', { name: 'Main' }).getByRole('link', { name: 'Overview' });
+  await panel.getByRole('link', { name: /^Alerts on your phone/ }).click();
+  await page.getByRole('button', { name: 'Send test to phone' }).click();
+  await expect(page.getByText('Test sent to phone')).toBeVisible();
+  await overview.click();
+  await guideStrip(page).getByRole('button', { name: 'Show all' }).click();
+  await expect(panel.getByRole('link', { name: /^Alerts on your phone/ })).toContainText('(done)');
+  const created = await page.request.post(`${BASE}/api/v1/bench/runs`, {
+    data: { bench_id: 'llm-inference', nodes: ['spark1'], params: { requests: 128, concurrency: 8, max_tokens: 16 }, confirm: true },
+  });
+  expect(created.status(), await created.text()).toBe(201);
+  const { id } = await created.json() as { id: string };
+  await expect(panel.getByRole('link', { name: /^Benchmarks/ })).toContainText('(done)', { timeout: 30_000 });
+  const baseline = panel.getByRole('link', { name: /^Save a baseline/ });
+  await expect(baseline).not.toContainText('(done)');
+  await expect(baseline).toHaveAttribute('href', `/benchmarks/runs/${id}#benchmark-results`);
+  await baseline.click();
+  await page.getByRole('button', { name: 'Set as baseline' }).click();
+  await expect(page.getByText('This run is the baseline', { exact: true })).toBeVisible();
+  await overview.click();
+  await expect(baseline).toContainText('(done)');
   const todo = panel.getByRole('link').filter({ hasNotText: '(done)' });
   const opens = await todo.count();
   expect(opens).toBeGreaterThan(0);
   for (let i = 0; i < opens; i++) {
-    // Back from the first row the guide is one line.
-    if (i === 1) await guideStrip(page).getByRole('button', { name: 'Show all' }).click();
     await todo.first().click();
     await expect(page).not.toHaveURL(`${BASE}/`);
-    await page.getByRole('navigation', { name: 'Main' }).getByRole('link', { name: 'Overview' }).click();
+    await overview.click();
   }
   await expect(page.getByText('That is all of it. Getting started is put away.')).toBeVisible();
 
@@ -339,12 +378,14 @@ test('a first run on a phone: the chip under the welcome goes to the guide, and 
   await expectJustUnderToolbar(page, '#notifications');
   await page.goto(`${BASE}/`);
   await expect(guideStrip(page)).toBeVisible();
-  // Having been to Alerts ticks it, with no channel configured: "Next" has moved on.
+  // "Next" moves past a visited step, but opening Alerts alone cannot verify it.
   await expect(guideStrip(page).getByRole('link', { name: /^Next / })).toBeVisible();
   await expect(guideStrip(page).getByRole('link', { name: /^Next / })).not.toContainText('Alerts on your phone');
   await expect(guideStrip(page).getByRole('button', { name: 'Show all' })).toBeVisible();
   expect(await noSidewaysScroll(page)).toBe(true);
   await guideStrip(page).getByRole('button', { name: 'Show all' }).click();
+  await expect(guidePanel(page).getByRole('link', { name: /^Alerts on your phone/ })).not.toContainText('(done)');
+  await expect(guidePanel(page).getByRole('link', { name: /^Alerts on your phone/ })).toContainText('Opened');
   await expect(guidePanel(page).getByRole('listitem')).toHaveCount(await guideTotal(page));
   await guidePanel(page).getByRole('link', { name: /^Prometheus export/ }).click();
   await expect(page).toHaveURL(`${BASE}/settings#prometheus`);

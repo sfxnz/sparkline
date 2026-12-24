@@ -166,6 +166,15 @@ describe('params form', () => {
     expect(validateParams(LLM, { ...toForm(LLM), model: 'deepseek-ai/DeepSeek-V4.1:flash' }).errors).toEqual({});
     expect(validateParams(LLM, { ...toForm(LLM), model: '' }).errors).toEqual({}); // the agent picks the first served model
   });
+
+  it('uses the agent’s 200-character limit and Unicode letters and numbers for model IDs', () => {
+    const check = (model: string) => validateParams(LLM, { ...toForm(LLM), model });
+    const full = '𠮷'.repeat(200);
+    expect(check(full).values?.model).toBe(full);
+    for (const invalid of [full + 'a', 'org/chat+tools', 'org/weights file', 'org/🤖']) {
+      expect(check(invalid).errors.model).toBeDefined();
+    }
+  });
 });
 
 describe('duration estimate', () => {
@@ -200,6 +209,15 @@ describe('duration estimate', () => {
     expect(estimateDuration(spec, { ...d, max_tokens: 16, concurrency: 32, requests: 32 })).toBeCloseTo(6.556, 6);
     expect(estimateDuration(spec, { ...d, concurrency: 32, sweep: true })).toBeCloseTo(126.652, 6);
     expect(estimateDuration(spec, { ...d, concurrency: 24, requests: 16, sweep: true, max_tokens: 256 })).toBeCloseTo(438.792, 6);
+  });
+  it.each([
+    [65536, 1, 8, false, 1, 1],
+    [65537, 1, 8, false, 8, 1],
+    [131072, 1, 8, true, 15, 4],
+    [262144, 5, 6, true, 21, 11],
+  ] as const)('matches the agent’s prefill and decode budgets at %i input tokens', (prompt_tokens, requests, concurrency, sweep, prompts, waves) => {
+    const seconds = estimateDuration(LLM, { prompt_tokens, requests, concurrency, sweep, max_tokens: 128 });
+    expect(seconds).toBeCloseTo(5 + prompts * prompt_tokens / 2000 + waves * (0.5 + 128 / 20), 6);
   });
   it('is the agent’s own llm-showcase estimate: the output at 20 tokens/s per wave of 4 streams', () => {
     const spec: BenchSpec = { ...LLM, id: 'llm-showcase', est_duration_s: 30.6, params: [param('streams', 'int', 4), param('max_tokens', 'int', 512), param('temperature', 'float', 0.7), param('fill_to_max', 'bool', true)] };
@@ -267,6 +285,22 @@ describe('values and deltas', () => {
     expect(resultDelta(result({ metric: 'a', value: 97, baseline: 100, regression: true }), 5)?.regression).toBe(true);
     expect(resultDelta(result({ metric: 'a', value: 80, baseline: 100, regression: false }), 5)?.regression).toBe(false);
     expect(resultDelta(result({ metric: 'a', value: 80 }), 5)).toBeNull();
+  });
+
+  it('honours small regression thresholds in comparisons and saved deltas', () => {
+    const metric = { metric: 'ttft_p95_ms_c4', label: 'p95', unit: 'ms', better: 'lower' as const, node_id: 'spark1' };
+    const cmp: BenchCompare = {
+      runs: ['a', 'b'].map((id) => run({ id, bench_id: 'llm-inference' })),
+      metrics: [{ ...metric, values: { a: 100, b: 100.3 } }], comparison_issues: [],
+    };
+    const saved = resultDelta(result({ ...metric, value: 100.3, baseline: 100, regression: true }), 0.2);
+    expect(saved).toMatchObject({ tone: 'worse', regression: true });
+    expect(compareMatrix(cmp, 0.2)[0]?.cells[1]?.delta).toEqual(saved);
+    expect(deltaLook(99.75, 100, 'higher', 0.2)).toMatchObject({ tone: 'worse', regression: true });
+    expect(deltaLook(99.75, 100, 'lower', 0.2)?.regression).toBe(false);
+    expect(deltaLook(99.75, 100, 'higher', 0.25)?.regression).toBe(false);
+    expect(deltaLook(0.25, 0, 'lower', 0.2, undefined, '%')?.regression).toBe(true);
+    expect(deltaLook(100.3, 100, 'lower', 0.2, false)?.regression).toBe(false);
   });
 
   it('summarises the worst delta for the history table', () => {

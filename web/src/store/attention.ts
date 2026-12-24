@@ -8,7 +8,7 @@ import { isNewNode } from '../lib/onboarding';
 import type { NodeInfo, NodeStatus, Sample } from '../lib/types';
 import { useCluster } from './cluster';
 import { useConnection } from './connection';
-import { openAlertLevel, useEvents } from './events';
+import { eventsWithOpen, openAlertLevel, useEvents } from './events';
 import { liveStore, useLatest } from './live';
 
 type Level = 'warning' | 'critical' | null;
@@ -41,7 +41,7 @@ export function useLiveCondition(id: string): LiveCondition | null {
 export function useNodeDisplayStatus(id: string): Status {
   const status = useCluster((s) => s.nodes[id]?.status);
   const isNew = useCluster((s) => isNewNode(s.nodes[id]));
-  const alert = useEvents((s) => openAlertLevel(s.events, id));
+  const alert = useEvents((s) => openAlertLevel(eventsWithOpen(s), id));
   const consoleLive = useConnection((s) => s.status === 'live');
   const condition = useLiveCondition(id);
   return nodeDisplayStatus(status, worstLevel(alert, condition?.level ?? null), consoleLive, isNew);

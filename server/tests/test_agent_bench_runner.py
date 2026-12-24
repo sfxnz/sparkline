@@ -1343,6 +1343,51 @@ def test_thermal_soak_payload_tflops_use_the_timed_batch(tmp_path):
     assert res["tflops_first"] <= true_tf and abs(res["tflops_change_pct"]) < 15
 
 
+def test_mem_bw_broken_barrier_does_not_swallow_worker_exit(monkeypatch):
+    """Run the worker inline to observe an interrupt while the end barrier is broken."""
+
+    class StopWorker(BaseException):
+        pass
+
+    class Tensor:
+        def copy_(self, source):
+            raise StopWorker()
+
+    monkeypatch.syspath_prepend(PAYLOAD_DIR)
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        types.SimpleNamespace(
+            set_num_threads=lambda n: None, ones=lambda n: Tensor(), full=lambda s, v: Tensor()
+        ),
+    )
+    spec = importlib.util.spec_from_file_location(
+        "mem_bw_interrupted", os.path.join(PAYLOAD_DIR, "mem_bw.py")
+    )
+    assert spec and spec.loader
+    mem_bw = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mem_bw)
+    monkeypatch.setattr(mem_bw, "os", types.SimpleNamespace(sched_setaffinity=lambda *_: None))
+    end = threading.Barrier(1)
+    end.abort()
+    workers = []
+
+    def run_worker():
+        target, args = workers[0]
+        target(*args)
+
+    def thread(*, target, args, daemon):
+        workers.append((target, args))
+        return types.SimpleNamespace(start=lambda: None)
+
+    starts = iter([run_worker, lambda: None])
+    start = types.SimpleNamespace(wait=lambda: next(starts)())
+    barriers = iter([start, end])
+    mem_bw.threading = types.SimpleNamespace(Barrier=lambda _: next(barriers), Thread=thread)
+    with pytest.raises(StopWorker):
+        mem_bw.cpu_side([0], 1, 1)
+
+
 def test_mem_bw_cpu_clock_starts_before_workers_are_released(monkeypatch):
     """Released workers race the timing thread for the GIL; a pass already under way must still be timed.
 
@@ -1867,6 +1912,144 @@ def test_llm_decode_span_ends_at_the_stop_token():
     assert res["decode_tok_s"]["extras"]["prompt_tokens"] == 34
 
 
+def _timed_llm_stream(monkeypatch, packets, slot=None):
+    from unittest.mock import Mock
+
+    monkeypatch.syspath_prepend(PAYLOAD_DIR)
+    import llm_inference
+
+    now = 0.0
+
+    def readline(_limit):
+        nonlocal now
+        if not packets:
+            return b"data: [DONE]\n"
+        now, packet = packets.pop(0)
+        return f"data: {json.dumps(packet)}\n".encode()
+
+    conn = Mock(sock=None)
+    conn.getresponse.return_value = types.SimpleNamespace(status=200, readline=readline)
+    monkeypatch.setattr(llm_inference, "connect", lambda *_: (conn, ""))
+    monkeypatch.setattr(llm_inference, "time", types.SimpleNamespace(perf_counter=lambda: now))
+    if slot is not None:
+        slot.begin(1)
+    record = llm_inference.one_request(
+        "http://127.0.0.1", "chat", "m", "prompt", 16, slot is not None and slot.level.live_usage, slot
+    )
+    assert record["error"] is None
+    record["ok"] = record["ttft"] is not None
+    return llm_inference.level_stats([record], 512)
+
+
+@pytest.mark.parametrize(
+    "counts, reason, total, rate",
+    [
+        ([16], "length", 16, None),
+        ([15], "stop", 16, None),
+        ([1, 2], "length", 2, 100),
+        ([1, 2], "length", 3, 200),
+        ([1, 2], "stop", 2, 100),
+        ([1, 2], "stop", 4, 300),
+        ([1, 2], "stop", 3, 2 / 0.3),
+        ([4, 8], "stop", 9, 5 / 0.3),  # four tokens had already arrived when the interval began
+    ],
+)
+def test_llm_decode_requires_separate_text_chunks_and_evidence_for_eos(
+    monkeypatch, counts, reason, total, rate
+):
+    # The second text arrives 10 ms after the first. A delayed empty finish arrives at 300 ms.
+    packets = [
+        (1 + i * 0.01, {"choices": [{"delta": {"content": "text"}}], "usage": {"completion_tokens": n}})
+        for i, n in enumerate(counts)
+    ]
+    packets.append((1.3, {"choices": [{"finish_reason": reason}], "usage": {"completion_tokens": total}}))
+    stats = _timed_llm_stream(monkeypatch, packets)
+    assert stats.completion_tokens == total
+    assert stats.decode == pytest.approx([] if rate is None else [rate])
+
+
+@pytest.mark.parametrize("live_usage", [True, False])
+def test_llm_first_batch_is_excluded_from_live_and_saved_decode(monkeypatch, live_usage):
+    monkeypatch.syspath_prepend(PAYLOAD_DIR)
+    import llm_inference
+
+    args = types.SimpleNamespace(concurrency=1, requests=1, sweep=False, prompt_tokens=32, max_tokens=16)
+    level = llm_inference.Level(args, "m", live_usage, 0, [])
+    # Eight tokens at the first text event, four more over 500 ms. An earlier role
+    # event and a later usage update supply no timing for either text arrival.
+    packets = [
+        (0.05, {"choices": [{"delta": {"role": "assistant"}}], "usage": {"completion_tokens": 8}}),
+        (0.1, {"choices": [{"delta": {"reasoning": "thinking"}}], "usage": {"completion_tokens": 8}}),
+        (0.2, {"choices": [], "usage": {"completion_tokens": 9}}),
+        (0.6, {"choices": [{"delta": {"content": "answer"}}], "usage": {"completion_tokens": 12}}),
+    ]
+    stats = _timed_llm_stream(monkeypatch, packets, level.slots[0])
+    assert stats.ttft == [0.1] and stats.completion_tokens == 12
+    assert stats.decode == [8]
+    assert level.snapshot(0.6)["streams"][0]["tok_s"] == 8
+    row = llm_inference.summary(1, 1, stats, 0.6)
+    assert row["decode_tok_s_p10"] == row["decode_tok_s_p50"] == 8
+    assert row["out_tok_s"] == 20 and row["completion_tokens_source"] == "usage"
+
+
+@pytest.mark.parametrize(
+    "first, last, total, rate",
+    [
+        (None, 12, 12, 22),  # a later usage-only packet cannot identify the first batch
+        (0, 12, 12, 22),
+        (17, 12, 12, 22),  # the first count exceeded max_tokens
+        (8, 7, 2, 2),  # a decreasing total forces chunk estimates for both ends
+        (8, None, 2, 2),  # the final text lacks a covering count
+    ],
+)
+def test_llm_first_batch_requires_matching_count_units(monkeypatch, first, last, total, rate):
+    packets = [
+        (0.1, {"choices": [{"text": "first"}], "usage": {"completion_tokens": first}}),
+        (0.2, {"choices": [], "usage": {"completion_tokens": 8}}),
+        (0.6, {"choices": [{"text": "last"}], "usage": {"completion_tokens": last}}),
+    ]
+    stats = _timed_llm_stream(monkeypatch, packets)
+    assert stats.completion_tokens == total and stats.decode == [rate]
+
+
+def test_llm_non_string_fields_cannot_count_as_output(monkeypatch):
+    packets = [
+        (0.1, {"choices": [{"delta": {"content": ["hi"]}}]}),
+        (0.2, {"choices": [{"text": {"text": "hi"}}]}),
+        (0.3, {"choices": [{"delta": {"reasoning_content": True, "reasoning": 1}}]}),
+    ]
+    stats = _timed_llm_stream(monkeypatch, packets)
+    assert stats.errors == ["no tokens streamed"] and not stats.ttft
+
+
+def test_llm_multiple_choices_in_one_event_give_only_one_timestamp(monkeypatch):
+    messages = [
+        (0.1, {"choices": [{"delta": {"content": {"text": "unexpected"}}}]}),
+        (0.2, {"choices": [{"delta": {"reasoning": "thinking"}}, {"delta": {"content": "hi"}}]}),
+        (0.3, {"choices": [{"finish_reason": "stop"}], "usage": {"completion_tokens": 3}}),
+    ]
+    stats = _timed_llm_stream(monkeypatch, messages)
+    assert stats.ttft == [0.2] and stats.ok[0]["chunks"] == 1 and not stats.decode
+
+
+def test_llm_live_decode_waits_for_a_second_text_chunk(monkeypatch):
+    monkeypatch.syspath_prepend(PAYLOAD_DIR)
+    import llm_inference
+
+    args = types.SimpleNamespace(concurrency=1, requests=1, sweep=False, prompt_tokens=32, max_tokens=16)
+    level = llm_inference.Level(args, "m", True, 0, [])
+    slot = level.slots[0]
+    slot.begin(1)
+    first = slot.sent + 0.1
+    record = {"first": first, "last": first, "ttft": 0.1, "chunks": 1}
+    slot.chunk(record, "hello", "", 8)
+    slot.chunk(record, "", "", 9)  # a usage update supplies no new text
+    stream = level.snapshot(first + 0.75)["streams"][0]
+    assert stream["tok_s"] is None and stream["peak_tok_s"] is None
+    slot.chunk({**record, "last": first + 1, "chunks": 2}, " world", "", 12)
+    assert level.snapshot(first + 1)["streams"][0]["tok_s"] == 4
+
+
 async def test_llm_unreachable_endpoint_problem(tmp_path):
     r = make_runner(tmp_path)
     await r.start(req(bench_id="llm-inference", params={"base_url": f"http://127.0.0.1:{NOTHING_PORT}"}))
@@ -1882,6 +2065,8 @@ STREAM_KEYS |= {"text", "chars", "think", "think_chars", "error"}
 LEVEL_KEYS = {"level", "requests", "ok", "failed", "wall_s", "out_tok_s", "decode_tok_s_p50"}
 LEVEL_KEYS |= {"decode_tok_s_p10", "itl_p50_ms", "ttft_p50_ms", "ttft_p95_ms", "prefill_tok_s_p50"}
 LEVEL_KEYS |= {"prompt_tokens", "completion_tokens"}
+LEVEL_KEYS |= {"decode_samples", "overlap_streams", "completion_tokens_source"}
+LEVEL_KEYS |= {"prompt_tokens_min", "prompt_tokens_max", "prompt_tokens_source"}
 
 
 class FakeStreams(FakeOpenAI):
@@ -1892,6 +2077,10 @@ class FakeStreams(FakeOpenAI):
     `metrics`, /metrics counts the tokens streamed, as vLLM's does."""
 
     owner, delay, think, per_chunk, fail_after, reject_fill, metrics = "vllm", 0.01, 0, 1, None, False, False
+    model_info: dict = {}
+    prompt_tokens = 130
+    stream_error: dict | None = None
+    truncate = False
     bodies: list[dict] = []  # replaced per server
     sent = [0]  # tokens streamed by the server (replaced per server)
     lock = threading.Lock()
@@ -1910,7 +2099,8 @@ class FakeStreams(FakeOpenAI):
             self.end_headers()
             self.wfile.write(text.encode())
             return
-        body = json.dumps({"data": [{"id": "fake/Model-8B", "owned_by": self.owner}]}).encode()
+        model = {"id": "fake/Model-8B", "owned_by": self.owner, **self.model_info}
+        body = json.dumps({"data": [model]}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -1955,11 +2145,16 @@ class FakeStreams(FakeOpenAI):
                 with self.lock:
                     self.sent[0] += k
                 if every:
-                    chunk["usage"] = {"prompt_tokens": 130, "completion_tokens": sent}
+                    chunk["usage"] = {"prompt_tokens": self.prompt_tokens, "completion_tokens": sent}
                 self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
                 self.wfile.flush()
+                if self.truncate:
+                    return
+                if self.stream_error is not None:
+                    self.wfile.write(f"data: {json.dumps(self.stream_error)}\n\ndata: [DONE]\n\n".encode())
+                    return
                 time.sleep(self.delay)
-            usage = {"choices": [], "usage": {"prompt_tokens": 130, "completion_tokens": n}}
+            usage = {"choices": [], "usage": {"prompt_tokens": self.prompt_tokens, "completion_tokens": n}}
             self.wfile.write(f"data: {json.dumps(usage)}\n\ndata: [DONE]\n\n".encode())
         except OSError:  # the payload went away (cancelled)
             pass
@@ -2030,11 +2225,16 @@ def test_llm_streams_report_live_snapshots_and_detail_and_keep_todays_results(fa
     assert set(level) == LEVEL_KEYS and last["completed_levels"] == [level]
     assert (level["level"], level["requests"], level["ok"], level["failed"]) == (3, 5, 5, 0)
     assert (level["prompt_tokens"], level["completion_tokens"]) == (650, 150)
+    assert level["prompt_tokens_min"] == level["prompt_tokens_max"] == 130
+    assert level["prompt_tokens_source"] == "usage"
+    assert level["decode_samples"] == 5 and level["completion_tokens_source"] == "usage"
+    assert 1 <= level["overlap_streams"] <= 3
     timeline = llm["timeline"]["3"]
-    assert timeline["cols"] == ["slot", "req", "sent", "first", "end", "tokens", "ok"]
+    assert timeline["cols"] == ["slot", "req", "sent", "first", "end", "tokens", "ok", "decode_tok_s"]
     assert not timeline["truncated"]
     assert [r[1] for r in timeline["rows"]] == [1, 2, 3, 4, 5]
-    assert all(r[2] <= r[3] <= r[4] and r[5:] == [30, 1] for r in timeline["rows"])
+    assert all(r[2] <= r[3] <= r[4] and r[5:7] == [30, 1] and r[7] > 0 for r in timeline["rows"])
+    assert sorted(r[7] for r in timeline["rows"])[2] == level["decode_tok_s_p50"]
     for slot in range(3):  # a slot sends its next request once its last one has ended
         rows = [r for r in timeline["rows"] if r[0] == slot]
         assert all(b[2] >= a[4] for a, b in zip(rows, rows[1:], strict=False))
@@ -2045,6 +2245,7 @@ def test_llm_streams_report_live_snapshots_and_detail_and_keep_todays_results(fa
         ("prefill_tok_s", "Prefill tokens/s", "tok/s", "higher", True),
         ("ttft_p95_ms", "Time to first token p95", "ms", "lower", False),
         ("decode_tok_s_total", "Output tokens/s, all requests", "tok/s", "higher", False),
+        ("decode_tok_s_p10", "Decode tokens/s p10", "tok/s", "higher", False),
     ]
     assert res[3]["extras"] == {
         "engine": "vllm",
@@ -2054,6 +2255,9 @@ def test_llm_streams_report_live_snapshots_and_detail_and_keep_todays_results(fa
         "concurrency": 3,
         "prompt_tokens": 130,
         "prompt_tokens_source": "usage",
+        "completion_tokens_source": "usage",
+        "decode_samples": 5,
+        "overlap_streams": level["overlap_streams"],
         "max_tokens": 30,
         "api": "chat",
     }
@@ -2062,13 +2266,263 @@ def test_llm_streams_report_live_snapshots_and_detail_and_keep_todays_results(fa
     assert (val["decode_tok_s_total"], val["decode_tok_s"]) == (level["out_tok_s"], level["decode_tok_s_p50"])
     assert (val["ttft_p50_ms"], val["ttft_p95_ms"]) == (level["ttft_p50_ms"], level["ttft_p95_ms"])
     assert val["prefill_tok_s"] == level["prefill_tok_s_p50"]
+    assert val["decode_tok_s_p10"] == level["decode_tok_s_p10"]
     phases = [m["phase"] for m in msgs if "phase" in m]
     assert phases[:2] == ["Querying /v1/models", "3 streams · 0 of 5 done"]
     assert phases[-2:] == ["3 streams · 5 of 5 done", "Done"]
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"error": {"message": "private server detail"}},
+        {"object": "error", "message": "private server detail"},
+        {"choices": [{"finish_reason": "error"}]},
+    ],
+)
+def test_llm_stream_errors_after_a_token_are_failures(fake_streams, error):
+    url, _ = fake_streams(stream_error=error)
+    rc, msgs = llm_payload(url, "--requests", "1")
+    assert rc == 1 and msgs[-1]["error"]["message"] == "Every request failed"
+    assert "private server detail" not in str(msgs)
+    [level] = [m["detail"]["llm"]["levels"][0] for m in msgs if "detail" in m]
+    assert (level["failed"], level["ok"], level["decode_samples"]) == (1, 0, 0)
+    assert level["overlap_streams"] == 0
+    assert level["out_tok_s"] is None
+
+
+def test_llm_truncated_stream_never_looks_like_a_fast_success(fake_streams):
+    url, _ = fake_streams(truncate=True)
+    rc, msgs = llm_payload(url, "--requests", "1")
+    assert rc == 1
+    assert "stream closed" in msgs[-1]["error"]["cause"]
+    assert not any("result" in msg for msg in msgs)
+
+
+@pytest.mark.parametrize(
+    "last, final, expected, source",
+    [
+        (None, None, 3, "estimate"),  # only the first chunk had a count
+        ({"prompt_tokens": 34}, None, 3, "estimate"),
+        ({"completion_tokens": 8}, None, 8, "usage"),
+        (None, {"completion_tokens": 8}, 8, "usage"),
+        ({"completion_tokens": 8}, {"completion_tokens": 9}, 9, "usage"),
+        (None, {"completion_tokens": 2}, 3, "estimate"),  # fewer tokens than chunks
+        ({"completion_tokens": 8}, {"completion_tokens": 7}, 3, "estimate"),
+        (None, {"completion_tokens": 17}, 3, "estimate"),  # exceeds max_tokens
+    ],
+)
+def test_llm_completion_usage_must_cover_the_last_text(fake_streams, last, final, expected, source):
+    def stream(handler):
+        handler.rfile.read(int(handler.headers["Content-Length"]))
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.end_headers()
+        # Multiple tokens per chunk. Even a partial count can exceed the final chunk count.
+        messages = [
+            {
+                "choices": [{"delta": {"content": "Hello there"}}],
+                "usage": {"prompt_tokens": 34, "completion_tokens": 4},
+            },
+            {"choices": [{"delta": {"content": " world"}}]},
+            {"choices": [{"delta": {"content": "!"}}], "usage": last},
+            {"choices": [{"finish_reason": "stop"}]},
+            {"choices": [], "usage": final},
+        ]
+        for msg in messages:
+            handler.wfile.write(f"data: {json.dumps(msg)}\n\n".encode())
+        handler.wfile.write(b"data: [DONE]\n\n")
+
+    url, _ = fake_streams(do_POST=stream)
+    rc, msgs = llm_payload(url, "--requests", "1", "--max-tokens", "16")
+    assert rc == 0
+    [detail] = [m["detail"]["llm"] for m in msgs if "detail" in m]
+    [level] = detail["levels"]
+    assert (level["completion_tokens"], level["completion_tokens_source"]) == (expected, source)
+    assert (level["prompt_tokens"], level["decode_samples"]) == (34, 1)
+    assert detail["timeline"]["1"]["rows"][0][5:] == [expected, 1, level["decode_tok_s_p50"]]
+    extras = [m["result"]["extras"] for m in msgs if "result" in m]
+    assert extras and all(e["completion_tokens_source"] == source for e in extras)
+    assert all(e["prompt_tokens"] == 34 and e["prompt_tokens_source"] == "usage" for e in extras)
+
+
+@pytest.mark.parametrize(
+    "field, bad",
+    [
+        ("completion_tokens", True),
+        ("completion_tokens", -1),
+        ("prompt_tokens", "34"),
+        ("prompt_tokens", 2**53),
+    ],
+)
+def test_llm_malformed_stream_usage_fails_the_request(fake_streams, field, bad):
+    url, _ = fake_streams(stream_error={"usage": {field: bad}})
+    rc, msgs = llm_payload(url, "--requests", "1")
+    assert rc == 1 and f"Invalid {field} in token usage" in msgs[-1]["error"]["cause"]
+    assert not any("result" in msg for msg in msgs)
+
+
+def test_llm_capacity_reports_sample_count_and_mixed_usage_as_estimated(monkeypatch):
+    monkeypatch.syspath_prepend(PAYLOAD_DIR)
+    from llm_inference import level_stats, summary
+
+    normal = dict(ok=True, usage={"completion_tokens": 4}, chunks=2, first=1, last=2, eos=None, ttft=0.3)
+    short = {**normal, "usage": None, "chunks": 1}
+    with pytest.raises(ValueError, match="Invalid completion_tokens"):
+        level_stats([{**normal, "usage": {"completion_tokens": True}}], 512)
+    stats = level_stats([normal, short, {**normal, "usage": {}}], 512)
+    level = summary(1, 3, stats, 4.0)
+    assert level["ok"] == 3 and level["decode_samples"] == 2
+    assert level["completion_tokens_source"] == "estimate"
+    assert level["completion_tokens"] == 4 + 1 + 2
+
+
+@pytest.mark.parametrize(
+    "spans, expected",
+    [
+        ([], 0),
+        ([(1, 2, 0), (2, 3, 1), (3, 4, 2)], 1),  # touching, fully serialized replies
+        ([(1, 3, 0), (2, 4, 1), (3, 5, 2)], 2),  # pairwise overlap never reaches three
+        ([(1, 4, 0), (2, 5, 0), (3, 6, 1)], 2),  # count each slot once
+        ([(3, 5, 0), (1, 7, 0), (4, 6, 1), (5, 8, 2)], 3),  # slot 0 remains active past 5
+        ([(1, 2.000002, 1), (2.000001, 3, 2)], 2),  # overlap lost by timeline rounding
+        ([(1, 2.000001, 1), (2.000002, 3, 2)], 1),
+        ([(i, i + 1, 0) for i in range(256)] + [(257, 259, 0), (258, 260, 1)], 2),
+    ],
+)
+def test_llm_overlap_counts_distinct_slots_across_the_whole_level(monkeypatch, spans, expected):
+    monkeypatch.syspath_prepend(PAYLOAD_DIR)
+    from llm_inference import level_stats, summary
+
+    rows = [
+        dict(ok=True, chunks=2, ttft=0.1, first=first, last=last, slot=slot, usage=None, eos=None)
+        for first, last, slot in spans
+    ]
+    level = summary(3, len(rows), level_stats(rows, 512), 270.0)
+    assert level["decode_samples"] == len(spans)
+    assert level["overlap_streams"] == expected
+
+
+def test_llm_overlap_ignores_failures_single_chunks_and_delayed_stop_events(monkeypatch):
+    monkeypatch.syspath_prepend(PAYLOAD_DIR)
+    from llm_inference import level_stats, summary
+
+    row = dict(ok=True, chunks=2, ttft=0.1, usage={"completion_tokens": 3}, sent=0, end=10, eos=8)
+    rows = [
+        dict(row, slot=0, first=1, last=2),
+        dict(row, slot=1, first=2, last=3),
+        dict(row, slot=2, first=1.2, last=2.3, ok=False, error="interrupted"),
+        dict(row, slot=3, first=1.5, last=1.5, chunks=1),
+        dict(row, slot=4, first=1.9, last=1.9),
+    ]
+    level = summary(5, len(rows), level_stats(rows, 512), 10.0)
+    assert level["failed"] == 1 and level["decode_samples"] == 2
+    assert level["overlap_streams"] == 1
+
+
+@pytest.mark.parametrize(
+    "counts, source, low, high, total",
+    [
+        ([527, 519, 531], "usage", 519, 531, 1577),
+        ([0, 519, None], "mixed", None, None, 1543),
+        ([None, 0], "estimate", None, None, 1024),
+        ([], "estimate", None, None, 0),
+        # Even requests beyond the saved timeline count towards the per-stream budget.
+        ([520] * 256 + [548, 504], "usage", 504, 548, 256 * 520 + 548 + 504),
+    ],
+)
+def test_llm_prompt_bounds_need_usage_for_every_successful_request(
+    monkeypatch, counts, source, low, high, total
+):
+    monkeypatch.syspath_prepend(PAYLOAD_DIR)
+    from llm_inference import level_stats, summary
+
+    records = [
+        dict(ok=True, usage={"prompt_tokens": n} if n is not None else None, chunks=1, ttft=0.3)
+        for n in counts
+    ]
+    records.append(dict(ok=False, error="cancelled", usage={"prompt_tokens": 9999}))
+    level = summary(1, len(records), level_stats(records, 512), 5.0)
+    assert (level["ok"], level["failed"]) == (len(counts), 1)
+    assert level["prompt_tokens"] == total
+    assert level["prompt_tokens_source"] == source
+    assert (level["prompt_tokens_min"], level["prompt_tokens_max"]) == (low, high)
+    assert level["completion_tokens_source"] == "estimate"
+
+
+@pytest.mark.parametrize("api", ["chat", "completions"])
+def test_llm_long_inputs_have_unique_prefixes_and_report_actual_context_use(fake_streams, api):
+    model = 'fake/"{request}"-λ'
+    cap, target, reply = 262144, 262144 - 128, 128
+    observed = target - 17  # Server tokenization can differ from the prompt builder's estimate.
+    url, bodies = fake_streams(
+        model_info={"id": model, "max_model_len": cap}, prompt_tokens=observed, per_chunk=64
+    )
+    args = ("--api", api, "--prompt-tokens", str(target), "--max-tokens", str(reply))
+    msgs = run_payload("llm_inference.py", "--base-url", url, *args, "--requests", "2", "--concurrency", "2")
+    assert len(bodies) == 2
+    assert all(b["model"] == model and b["max_tokens"] == reply for b in bodies)
+    prompts = [b["messages"][0]["content"] if api == "chat" else b["prompt"] for b in bodies]
+    parts = [prompt.split(". Summarise this text: ") for prompt in prompts]
+    assert {prefix.split()[1] for prefix, _ in parts} == {"0", "1"}
+    assert all(len(prefix.split()[2]) == 8 for prefix, _ in parts)
+    assert parts[0][1] == parts[1][1] and parts[0][1].count(" ") + 1 == target - 12
+    assert "the river carries light" not in json.dumps(msgs)
+    [level] = [m["detail"]["llm"]["levels"][0] for m in msgs if "detail" in m]
+    assert level["served_context_tokens"] == cap
+    assert level["prompt_tokens_min"] == level["prompt_tokens_max"] == observed
+    assert level["prompt_tokens"] == 2 * observed and level["prompt_tokens_source"] == "usage"
+    extras = [m["result"]["extras"] for m in msgs if "result" in m]
+    assert extras and all(e["served_context_tokens"] == cap and e["max_tokens"] == reply for e in extras)
+
+
+def test_llm_shares_the_long_input_and_extends_only_the_prefill_timeout(monkeypatch):
+    from unittest.mock import Mock, call
+
+    monkeypatch.syspath_prepend(PAYLOAD_DIR)
+    import llm_inference
+
+    connections = []
+
+    def response():
+        yield b'data: {"choices":[{"text":"first"}]}\n'
+        # Every stream has timed its first text before any can time its last.
+        wave.wait()
+        yield b'data: {"choices":[{"text":"last"}]}\n'
+        yield b"data: [DONE]\n"
+
+    def connect(base, timeout):
+        assert timeout == 300  # Connecting stays bounded, even for a long input.
+        conn = Mock()
+        conn.getresponse.return_value.status = 200
+        conn.getresponse.return_value.readline.side_effect = response()
+        connections.append(conn)
+        return conn, ""
+
+    monkeypatch.setattr(llm_inference, "connect", connect)
+    a = types.SimpleNamespace(
+        base_url="http://127.0.0.1",
+        api="chat",
+        prompt_tokens=262144,
+        max_tokens=8,
+        concurrency=8,
+        requests=16,
+        sweep=False,
+    )
+    wave = threading.Barrier(a.concurrency, timeout=5)
+    level = llm_inference.Level(a, "model", False, 0, [])
+    level.run()
+    assert len(connections) == a.requests and all(r["ok"] for r in level.records)
+    assert llm_inference.level_stats(level.records, a.prompt_tokens).overlap_streams == a.concurrency
+    tails = [conn.request.call_args.args[2][-1] for conn in connections]
+    assert len(tails[0]) > 1_000_000 and all(tail is tails[0] for tail in tails)
+    for conn in connections:
+        wait, reset = conn.sock.settimeout.call_args_list
+        assert wait.args[0] > 300 and reset == call(300)
+
+
 def test_llm_sweep_runs_each_level_in_turn_and_reports_it(fake_streams):
-    url, bodies = fake_streams(delay=0.005)
+    url, bodies = fake_streams(delay=0.005, model_info={"meta": {"n_ctx": 131072}})
     args = ("--concurrency", "4", "--requests", "2", "--max-tokens", "8", "--sweep")
     msgs = run_payload("llm_inference.py", "--base-url", url, *args)
     assert finite(msgs) and len(bodies) == 2 + 2 + 4  # at least one request per stream
@@ -2077,6 +2531,7 @@ def test_llm_sweep_runs_each_level_in_turn_and_reports_it(fake_streams):
     assert levels == [(0, 1, 2), (1, 2, 2), (2, 4, 4)]
     assert all(x["levels"] == [1, 2, 4] and len(x["streams"]) == x["level"] for x in lives)
     assert len(next(x for x in lives if x["level"] == 4)["completed_levels"]) == 2
+    assert all(level["served_context_tokens"] == 131072 for level in lives[-1]["completed_levels"])
     llm = [m["detail"]["llm"] for m in msgs if "detail" in m]
     assert [len(d["levels"]) for d in llm] == [1, 2, 3]  # each level's detail as it ends
     done = [(lv["level"], lv["requests"], lv["ok"]) for lv in llm[-1]["levels"]]
@@ -2084,7 +2539,7 @@ def test_llm_sweep_runs_each_level_in_turn_and_reports_it(fake_streams):
     for size, timeline in llm[-1]["timeline"].items():  # never more streams than the level's
         assert {r[0] for r in timeline["rows"]} == set(range(int(size)))
     res = [m["result"] for m in msgs if "result" in m]
-    per = ("decode_tok_s_total", "decode_tok_s", "ttft_p50_ms", "ttft_p95_ms")
+    per = ("decode_tok_s_total", "decode_tok_s", "decode_tok_s_p10", "ttft_p50_ms", "ttft_p95_ms")
     assert [r["metric"] for r in res] == ["peak_output_tok_s"] + [f"{m}_c{n}" for n in (1, 2, 4) for m in per]
     heads = [r["metric"] for r in res if r["extras"].get("headline")]
     assert heads == ["peak_output_tok_s", "decode_tok_s_c1", "ttft_p50_ms_c4"]
@@ -2094,6 +2549,7 @@ def test_llm_sweep_runs_each_level_in_turn_and_reports_it(fake_streams):
     p95 = by["ttft_p95_ms_c4"]
     assert (p95["label"], p95["better"]) == ("Time to first token p95 · 4 streams", "lower")
     assert all(r["extras"]["sweep"] is True and r["extras"]["engine"] == "vllm" for r in res)
+    assert all(r["extras"]["served_context_tokens"] == 131072 for r in res)
     for n, requests in ((1, 2), (2, 2), (4, 4)):
         ex = by[f"ttft_p50_ms_c{n}"]["extras"]
         assert (ex["level"], ex["concurrency"], ex["requests"], ex["failed"]) == (n, n, requests, 0)
@@ -2102,8 +2558,12 @@ def test_llm_sweep_runs_each_level_in_turn_and_reports_it(fake_streams):
     assert by[f"decode_tok_s_total_c{peak['extras']['level']}"]["value"] == peak["value"]
     for lv in llm[-1]["levels"]:  # the sweep table shows exactly the results' numbers
         n = lv["level"]
+        assert lv["served_context_tokens"] == 131072
+        assert 1 <= lv["overlap_streams"] <= n
+        assert by[f"decode_tok_s_total_c{n}"]["extras"]["overlap_streams"] == lv["overlap_streams"]
         assert by[f"decode_tok_s_total_c{n}"]["value"] == lv["out_tok_s"]
         assert by[f"decode_tok_s_c{n}"]["value"] == lv["decode_tok_s_p50"]
+        assert by[f"decode_tok_s_p10_c{n}"]["value"] == lv["decode_tok_s_p10"]
         assert (by[f"ttft_p50_ms_c{n}"]["value"], by[f"ttft_p95_ms_c{n}"]["value"]) == (
             lv["ttft_p50_ms"],
             lv["ttft_p95_ms"],
@@ -2147,7 +2607,7 @@ def test_llm_failed_requests_show_on_their_streams_and_a_failed_level_reports_no
     llm = [m["detail"]["llm"] for m in msgs if "detail" in m][-1]
     failed = llm["levels"][2]
     assert (failed["ok"], failed["failed"], failed["out_tok_s"], failed["ttft_p50_ms"]) == (0, 4, None, None)
-    assert all(r[3] is None and r[6] == 0 for r in llm["timeline"]["4"]["rows"])
+    assert all(r[3] is None and r[6] == 0 and r[7] is None for r in llm["timeline"]["4"]["rows"])
     res = [m["result"] for m in msgs if "result" in m]
     assert not any(r["metric"].endswith("_c4") for r in res)
     heads = [r["metric"] for r in res if r["extras"].get("headline")]

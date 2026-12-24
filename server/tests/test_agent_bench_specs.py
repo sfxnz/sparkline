@@ -34,6 +34,8 @@ IDS = [
     "nccl-allreduce",
     "rdma-bw-lat",
     "storage-fio",
+    "llm-decode",
+    "llm-prefill",
     "llm-inference",
     "llm-showcase",
     "tool-eval",
@@ -59,7 +61,7 @@ def test_registry_ids_and_specs():
 
 
 ON_GB10_RATES = {"gpu-matmul", "mem-bandwidth", "nccl-allreduce", "storage-fio"}
-ON_GB10_RATES |= {"llm-inference", "llm-showcase", "tool-eval"}
+ON_GB10_RATES |= {"llm-decode", "llm-prefill", "llm-inference", "llm-showcase", "tool-eval"}
 
 
 def at_max(b: Bench) -> Params:
@@ -109,6 +111,7 @@ def test_bench_params_derivation():
     assert gm["fp8_scaling"].type == "enum" and gm["fp8_scaling"].choices == ["tensor", "row"]
     llm = {p.name: p for p in bench_params(LlmInferenceParams)}
     assert llm["base_url"].type == "string" and llm["concurrency"].max == 32
+    assert (llm["prompt_tokens"].min, llm["prompt_tokens"].max) == (16, 262_144)
 
 
 @pytest.mark.parametrize(
@@ -124,6 +127,8 @@ def test_bench_params_derivation():
         ("storage-fio", {"size_mib": 65537}),
         ("storage-fio", {"profiles": ["seq_read", "trim"]}),
         ("llm-inference", {"concurrency": 33}),
+        ("llm-inference", {"prompt_tokens": 15}),
+        ("llm-inference", {"prompt_tokens": 262_145}),
         ("llm-inference", {"model": "a b"}),
         ("llm-inference", {"model": "$(whoami)"}),
         ("llm-inference", {"model": "x" * 201}),
@@ -220,6 +225,26 @@ def test_llm_sweep_levels_and_their_estimate():
     assert (sweep.type, sweep.default, sweep.label) == ("bool", False, "Sweep concurrency")
     with pytest.raises(ValidationError):
         b.validate({"sweep": "sometimes"})
+
+
+@pytest.mark.parametrize(
+    "tokens,requests,concurrency,sweep,prompts,waves",
+    [
+        (65_536, 1, 8, False, 1, 1),  # legacy batched prefill
+        (65_537, 1, 8, False, 8, 1),
+        (131_072, 1, 8, True, 15, 4),  # one full wave per level
+        (262_144, 5, 6, True, 21, 11),  # 5, 5, 5 and 6 prompts across 1, 2, 4 and 6 streams
+    ],
+)
+def test_llm_long_prompt_prefill_estimate(tokens, requests, concurrency, sweep, prompts, waves):
+    b = REGISTRY["llm-inference"]
+    params = b.validate(
+        {"prompt_tokens": tokens, "requests": requests, "concurrency": concurrency, "sweep": sweep}
+    )
+    estimate = b.estimate_on(params, node_info())
+    seconds = 5 + prompts * tokens / 2000 + waves * (0.5 + 128 / 20)
+    assert estimate.seconds == pytest.approx(seconds)
+    assert estimate.timeout_s == pytest.approx(3 * seconds + 120)
 
 
 def test_llm_showcase_params_and_estimate():

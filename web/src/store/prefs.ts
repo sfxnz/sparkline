@@ -13,6 +13,7 @@ const pick = (s: PrefsStore): Prefs => ({
   timeRange: s.timeRange,
   singleKeyShortcuts: s.singleKeyShortcuts,
   guideOpen: s.guideOpen,
+  ...(s.capacityTargets ? { capacityTargets: s.capacityTargets } : {}),
   ...(s.dir ? { dir: s.dir } : {}),
 });
 
@@ -37,7 +38,7 @@ export const usePrefs = create<PrefsStore>()((set, get) => ({
 export function syncPrefsFromStorage(): void {
   const prevDir = usePrefs.getState().dir;
   const next = loadPrefs();
-  usePrefs.setState({ ...next, dir: next.dir });
+  usePrefs.setState({ ...next, dir: next.dir, capacityTargets: next.capacityTargets });
   if (typeof document !== 'undefined') {
     if (prevDir && !next.dir) document.documentElement.removeAttribute('dir');
     applyPrefsToDocument(next);

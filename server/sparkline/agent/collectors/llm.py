@@ -11,6 +11,7 @@ on a model server.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
@@ -18,16 +19,20 @@ import re
 import threading
 import time
 import traceback
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any, Protocol
 
+from ...bench.payloads.llm_common import served_context_tokens
+from ...common.metrics import LLM_MAX_AGE_S
 from ...common.schema import LoadedModel, ModelServerSample, ProcSample, ServerState, Unsupported
+from ..bench.specs import check_base_url
 from ..config import Target
 from ..docker_client import DOCKER_TTL_S
-from ..sources import HTTP_TIMEOUT_S, Http, HttpReply, NotHttp, Sources
+from ..sources import HTTP_MAX_BYTES, HTTP_TIMEOUT_S, Http, HttpReply, NotHttp, Sources
 from . import Caps
 from .llm_find import (
     NO_HINTS,
@@ -79,6 +84,7 @@ class Identity:
     models: tuple[LoadedModel, ...]
     metrics_path: str | None
     problem: str | None
+    verified_vllm_limit: bool = False  # last model listing had one exact ID with an explicit max_model_len
 
 
 @dataclass(frozen=True)
@@ -92,7 +98,7 @@ class Unread:
 
     def shown(self, port: int) -> dict[str, Any]:
         problem = f"Port {port} {self.why}" if self.why else None
-        return {"state": self.state, "values": {"up": 0.0}, "problem": problem}
+        return {"state": self.state, "values": {"up": 0.0}, "connect_host": None, "problem": problem}
 
 
 NOT_A_MODEL_SERVER = Unread()
@@ -122,31 +128,112 @@ def _url(at: Listener, path: str) -> str:
     return f"http://{host}:{at.port}{path}"
 
 
+def _benchmark_host(at: Listener) -> str | None:
+    # Listeners carry numeric IPs from /proc. Keep IPv6 and LAN-only binds intact and use the
+    # same address and port policy as the subsequent benchmark.
+    try:
+        ipaddress.ip_address(at.connect_host)
+        check_base_url(_url(at, ""))
+    except ValueError:
+        return None
+    return at.connect_host
+
+
 def _clean(text: object, drop: str = r"[^\x20-\x7e]") -> str:
     return re.sub(drop, "", str(text))[:TEXT_MAX]
 
 
-def _listed(reply: HttpReply) -> tuple[str, tuple[LoadedModel, ...]] | None:
+def _listed(reply: HttpReply) -> tuple[str, tuple[LoadedModel, ...], bool] | None:
     try:
         data = json.loads(reply.body)["data"]
-        entries = [m for m in data if isinstance(m["id"], str)][:MODELS_MAX]
+        entries = [m for m in data if isinstance(m["id"], str)]
     except (ValueError, TypeError, KeyError):
         return None
     models = []
-    for m in entries:
+    ids = Counter(m["id"] for m in entries)
+    for m in entries[:MODELS_MAX]:
         meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
-        # llama.cpp: n_ctx is what one request can use, n_ctx_train what the model was trained with.
-        sizes = (m.get("max_model_len"), m.get("context_length"), meta.get("n_ctx"), meta.get("n_ctx_train"))
-        context = next((v for v in sizes if isinstance(v, int) and not isinstance(v, bool) and v > 0), None)
+        served = served_context_tokens(m) if ids[m["id"]] == 1 else None
+        # A llama.cpp router can report the training length in context_length alongside
+        # a much smaller running slot. Keep generic lengths as display hints only.
+        sizes = (m.get("context_length"), meta.get("n_ctx_train"))
+        context = served or next((v for v in sizes if type(v) is int and 0 < v < 2**53), None)
         name = m["id"].rstrip("/")
         name = os.path.basename(name) if name.startswith(("/", ".", "~")) else name
-        models.append(LoadedModel(name=_clean(name), context_len=context))
-    owner = _clean(entries[0].get("owned_by") or "", r"[^A-Za-z0-9_.-]")[:32] if entries else ""
-    return owner, tuple(models)
+        display = _clean(name)
+        models.append(
+            LoadedModel(
+                name=display,
+                id_shortened=display != m["id"],
+                context_len=context,
+                served_context_tokens=served,
+            )
+        )
+    raw_owner = entries[0].get("owned_by") if entries else None
+    owner = _clean(raw_owner or "", r"[^A-Za-z0-9_.-]")[:32]
+    verified = (
+        isinstance(raw_owner, str)
+        and raw_owner.lower() == "vllm"
+        and len(reply.body) < HTTP_MAX_BYTES
+        and len(data) == 1
+        and bool(models[0].name.strip())
+        and models[0].id_shortened is False
+        and type(entries[0].get("max_model_len")) is int
+        and entries[0]["max_model_len"] == models[0].served_context_tokens
+    )
+    return owner, tuple(models), verified
 
 
 def _series(reply: HttpReply) -> dict[str, list[Series]]:
     return parse_exposition(reply.body.decode(errors="replace")) if reply.status == 200 else {}
+
+
+def _vllm_cache_tokens(series: dict[str, list[Series]], model: LoadedModel) -> int | None:
+    """vLLM reports group-aware capacity at max_model_len. Never multiply raw blocks or sum engines.
+
+    The info gauge is labelled by engine alone. Match it to the model's ordinary metrics in this
+    scrape and check the same full-window calculation vLLM uses when publishing the token count.
+    """
+    limit = model.served_context_tokens
+    info = series.get("vllm:cache_config_info", ())
+    if not limit or len(info) != 1 or info[0].value != 1:
+        return None
+    labels = dict(info[0].labels)
+    if len(labels) != len(info[0].labels) or labels.get("engine") != "0":
+        return None
+    tokens = labels.get("kv_cache_size_tokens", "")
+    concurrency = labels.get("kv_cache_max_concurrency", "")
+    if not re.fullmatch(r"[1-9][0-9]{0,15}", tokens) or not re.fullmatch(
+        r"[1-9][0-9]{0,15}(?:\.[0-9]{1,16})?", concurrency
+    ):
+        return None
+    count = int(tokens)
+    if count >= 2**53 or int(float(concurrency) * limit) != count:
+        return None
+    expected = {
+        "engine": "0",
+        "model_name": model.name,
+        "max_model_len": str(limit),
+        "dp_rank": "0",
+        "data_parallel_rank": "0",
+        "data_parallel_size": "1",
+    }
+    matched = False
+    for name, rows in series.items():
+        if not name.startswith("vllm:"):
+            if any(name.startswith(ns) for ns in KNOWN_NAMESPACES):
+                return None  # mixed server exposition
+            continue
+        for row in rows:
+            if any(key in expected and value != expected[key] for key, value in row.labels):
+                return None
+            if (
+                name != "vllm:cache_config_info"
+                and ("model_name", model.name) in row.labels
+                and ("engine", "0") in row.labels
+            ):
+                matched = True
+    return count if matched else None
 
 
 class PrometheusAdapter:
@@ -164,7 +251,7 @@ class PrometheusAdapter:
         listed = None if locked else _listed(reply)
         if not locked and (reply.status != 200 or listed is None):
             return NOT_A_MODEL_SERVER
-        owner, models = listed or ("", ())
+        owner, models, verified = listed or ("", (), False)
         if (hint is not None and hint.trt) or any(t in owner.lower() for t in TRT_OWNERS):
             # TensorRT-LLM's default metrics path answers JSON that a read drains, so this branch is the
             # only one a TensorRT-LLM server takes and it asks for the Prometheus path alone.
@@ -180,7 +267,8 @@ class PrometheusAdapter:
             ns = pick_namespace(_series(got), need_proof=locked)
             if ns is not None:
                 named = software or KNOWN_NAMESPACES.get(ns) or owner or ns.rstrip(":_") or None
-                return Identity(named, models, path, f"Its model list {key_fix}" if locked else None)
+                problem = f"Its model list {key_fix}" if locked else None
+                return Identity(named, models, path, problem, verified)
         if software is None:
             # No metrics and no known owner. Ollama, LM Studio and mlx_lm answer /v1/models with the models
             # on disk, not the loaded ones, so they wait for adapters of their own.
@@ -195,26 +283,47 @@ class PrometheusAdapter:
     ) -> ModelServerSample:
         path = ident.metrics_path or HEALTH_PATH
         reply = http(_url(at, path), auth)
-        state: ServerState = "loading" if reply.status == 503 else "ready"
+        state: ServerState = "ready"
+        problem = ident.problem
+        # A failed health check means the server is unavailable. A missing health route
+        # (404) or a failing metrics endpoint alone does not establish that.
+        if reply.status == 503:
+            state = "loading"
+        elif ident.metrics_path is None and 500 <= reply.status < 600:
+            state = "down"
+            problem = f"{path} answered HTTP {reply.status}"
         sample = ModelServerSample(
             port=at.port,
+            connect_host=None if state == "down" else _benchmark_host(at),
             adapter=self.name,
             software=ident.software,
             models=list(ident.models),
             state=state,
             values={"up": float(state in UP_STATES)},
             scraped_ts=time.time(),
-            problem=ident.problem,
+            problem=problem,
         )
         if ident.metrics_path is None or state == "loading":
+            window.clear()
             return sample
         series = _series(reply)
         ns = pick_namespace(series)
         if ns is None:
+            window.clear()
             problem = f"{path} answered HTTP {reply.status} with no metrics"
             return sample.model_copy(update={"problem": problem})
         scrape = reduce_scrape(series, ns, now)
         window.push(scrape)
+        if (
+            ident.verified_vllm_limit
+            and ident.software == "vLLM"
+            and ns == "vllm:"
+            and not scrape.sleeping
+            and len(reply.body) < HTTP_MAX_BYTES
+        ):
+            model = ident.models[0]
+            if tokens := _vllm_cache_tokens(series, model):
+                sample.models = [model.model_copy(update={"cache_tokens_at_limit": tokens})]
         version = scrape.info.get("version")
         return sample.model_copy(
             update={
@@ -234,18 +343,16 @@ class PrometheusAdapter:
         """Re-read /v1/models on a tracked server so dynamically loaded/unloaded models stay fresh."""
         try:
             reply = http(_url(at, "/v1/models"), auth)
+            listed = _listed(reply) if reply.status == 200 else None
         except (OSError, TimeoutError):
-            return None
-        if reply.status != 200:
-            return None
-        listed = _listed(reply)
+            listed = None
         if listed is None:
-            return None
-        _, models = listed
+            # Keep display names during a transient failure, but stop binding the cache to a stale list.
+            return replace(ident, verified_vllm_limit=False) if ident.verified_vllm_limit else None
+        _, models, verified = listed
         problem = None if ident.problem and ident.problem.startswith("Its model list") else ident.problem
-        if models == ident.models and problem == ident.problem:
-            return None
-        return Identity(ident.software, models, ident.metrics_path, problem)
+        updated = replace(ident, models=models, problem=problem, verified_vllm_limit=verified)
+        return updated if updated != ident else None
 
 
 ADAPTERS: tuple[Adapter, ...] = (PrometheusAdapter(),)
@@ -280,7 +387,16 @@ class Tracked:
     models_at: float = 0.0
 
 
-def join(s: ModelServerSample, hints: Hints) -> ModelServerSample:
+def join(s: ModelServerSample, hints: Hints, *, poll_failed: bool = False) -> ModelServerSample:
+    # Failed polls retain the previous display names. Capacity belongs to a fresh, ready scrape only.
+    if (
+        poll_failed
+        or s.state != "ready"
+        or s.scraped_ts is None
+        or abs(time.time() - s.scraped_ts) > LLM_MAX_AGE_S
+    ) and any(m.cache_tokens_at_limit is not None for m in s.models):
+        models = [m.model_copy(update={"cache_tokens_at_limit": None}) for m in s.models]
+        s = s.model_copy(update={"models": models})
     hint = hints.by_port.get(s.port) or (hints.by_container.get(s.container) if s.container else None)
     if hint is None:
         return s
@@ -341,7 +457,7 @@ class ModelServerCollector:
             self._rows = rows
             self._hints = hints_from_procs(rows, self._procs.cmdlines if self._procs else {})
         hints = self._hints
-        out: dict[str, Any] = {"llm": [join(s, hints) for s in self._snapshot]}
+        out: dict[str, Any] = {"llm": [join(s, hints, poll_failed=bool(self._error)) for s in self._snapshot]}
         if self._error:
             out["errors"] = {"llm": self._error}
         return out
@@ -384,6 +500,8 @@ class ModelServerCollector:
             if refresh is not None:
                 refreshed = refresh(self._http, tr.at, tr.ident, auth)
                 if refreshed is not None:
+                    if refreshed.models != tr.ident.models:
+                        tr.window.clear()
                     tr.ident = refreshed
         try:
             return tr.adapter.poll(self._http, tr.at, tr.ident, tr.window, auth, now), None
@@ -413,6 +531,7 @@ class ModelServerCollector:
         for port, tr in sorted(self._tracked.items()):
             if port not in polled:
                 if unread := self._unread_at(port):
+                    tr.window.clear()
                     tr.last = tr.last.model_copy(update=unread.shown(port))
                 else:
                     self._down(tr, f"The server on port {port} stopped listening")
@@ -435,6 +554,10 @@ class ModelServerCollector:
                 and port not in self._target_ports
             ):
                 del self._tracked[port]
+                # A long outage can leave the same socket listening. Allow a fresh probe
+                # without discarding the state of any newer socket that replaced it.
+                if (ps := self._ports.get(port)) and ps.at == tr.at:
+                    del self._ports[port]
             else:
                 results.append(tr.last)
         for port in self._target_ports - self._tracked.keys():
@@ -450,7 +573,10 @@ class ModelServerCollector:
 
     @staticmethod
     def _down(tr: Tracked, problem: str) -> None:
-        tr.last = tr.last.model_copy(update={"state": "down", "values": {"up": 0.0}, "problem": problem})
+        tr.window.clear()
+        tr.last = tr.last.model_copy(
+            update={"state": "down", "values": {"up": 0.0}, "connect_host": None, "problem": problem}
+        )
 
     def _listeners(self) -> list[Listener] | None:
         tables = [self._fs.read_once(p) for p in ("/proc/net/tcp", "/proc/net/tcp6")]
@@ -537,7 +663,9 @@ class ModelServerCollector:
         kind, adapter, payload = outcome
         if kind == "tracked":
             assert adapter is not None and isinstance(payload, Identity)
-            first = ModelServerSample(port=ps.at.port, adapter=adapter.name, values={"up": 0.0}, state="down")
+            first = ModelServerSample(
+                port=ps.at.port, connect_host=None, adapter=adapter.name, values={"up": 0.0}, state="down"
+            )
             self._tracked[ps.at.port] = Tracked(ps.at, adapter, payload, Window(), first, models_at=now)
             ps.phase = PortPhase.TRACKED
             ps.timeouts = 0

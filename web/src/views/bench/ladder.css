@@ -1,0 +1,631 @@
+/* Original Sparkline benchmark poster card (Option A: Oscilloscope Meter Rows).
+   Designed around a tight poster silhouette, asymmetric editorial header with micro-sparkline
+   peak readout, full-height proportional luminance meter tracks with razor-sharp 2px vertical
+   cursor ticks, and a quiet single-line monospace telemetry rail. */
+
+.bench-card-section {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.bench-card-section__picker {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* Standalone /benchmarks/runs/:id/card page: zero shell chrome, clean framing for Playwright PNGs. */
+.card-page {
+  min-height: 100vh;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 28px 20px;
+  background: var(--bg-canvas);
+}
+
+.card-page__frame {
+  width: 100%;
+  max-width: 780px;
+}
+
+.card-page__skeleton {
+  height: 520px;
+  border-radius: 16px;
+  border: 1px solid var(--separator-strong);
+  background: var(--surface-2);
+}
+
+/* Theme tokens tuned for high-contrast WCAG AA+ legibility in both dark & light themes. */
+.spark-card {
+  --meter-bg: #0c0f16;
+  --meter-border: rgba(255, 255, 255, 0.09);
+  --meter-hairline: rgba(255, 255, 255, 0.08);
+  --meter-ink: #f4f7fc;
+  --meter-ink-2: #adb6c8;
+  --meter-ink-3: #8c96ab;
+  --meter-accent-a: #6366f1;
+  --meter-accent-b: #22d3ee;
+  --meter-peak-ink: #67e8f9;
+  --meter-track-bg: rgba(255, 255, 255, 0.026);
+  --meter-track-border: rgba(255, 255, 255, 0.075);
+  --meter-wash-start: rgba(99, 102, 241, 0.11);
+  --meter-wash-end: rgba(34, 211, 238, 0.23);
+  --meter-peak-wash-start: rgba(99, 102, 241, 0.17);
+  --meter-peak-wash-end: rgba(34, 211, 238, 0.30);
+  --meter-peak-border: rgba(56, 189, 248, 0.42);
+  --meter-cursor: #38bdf8;
+  --meter-cursor-mid: rgba(56, 189, 248, 0.34);
+  --meter-cursor-glow: rgba(34, 211, 238, 0.45);
+  --meter-digit-halo: rgba(12, 15, 22, 0.72);
+  --meter-micro-top: rgba(56, 189, 248, 0.24);
+  --meter-micro-bottom: rgba(56, 189, 248, 0.0);
+  --meter-ok: #4ade80;
+  --meter-warn: #fbbf24;
+  --meter-warn-bg: rgba(245, 158, 11, 0.085);
+  --meter-warn-border: rgba(251, 191, 36, 0.45);
+  --meter-crit: #f87171;
+  --meter-crit-bg: rgba(248, 113, 113, 0.08);
+  --meter-crit-border: rgba(248, 113, 113, 0.4);
+  --meter-kicker: #93c5fd;
+
+  position: relative;
+  overflow: hidden;
+  max-width: 780px;
+  border-radius: 16px;
+  border: 1px solid var(--meter-border);
+  background: var(--meter-bg);
+  color: var(--meter-ink);
+  padding: 24px 28px 20px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.42);
+}
+
+:root[data-theme='light'] .spark-card {
+  --meter-bg: #ffffff;
+  --meter-border: rgba(15, 23, 42, 0.11);
+  --meter-hairline: rgba(15, 23, 42, 0.09);
+  --meter-ink: #0f172a;
+  --meter-ink-2: #475569;
+  --meter-ink-3: #526075;
+  --meter-accent-a: #4f46e5;
+  --meter-accent-b: #0891b2;
+  --meter-peak-ink: #0c5e75;
+  --meter-track-bg: #f8fafd;
+  --meter-track-border: rgba(15, 23, 42, 0.085);
+  --meter-wash-start: rgba(79, 70, 229, 0.06);
+  --meter-wash-end: rgba(8, 145, 178, 0.14);
+  --meter-peak-wash-start: rgba(79, 70, 229, 0.10);
+  --meter-peak-wash-end: rgba(8, 145, 178, 0.21);
+  --meter-peak-border: rgba(8, 145, 178, 0.46);
+  --meter-cursor: #0891b2;
+  --meter-cursor-mid: rgba(8, 145, 178, 0.28);
+  --meter-cursor-glow: rgba(8, 145, 178, 0.22);
+  --meter-digit-halo: rgba(255, 255, 255, 0.85);
+  --meter-micro-top: rgba(8, 145, 178, 0.18);
+  --meter-micro-bottom: rgba(8, 145, 178, 0.0);
+  --meter-ok: #157347;
+  --meter-warn: #92400e;
+  --meter-warn-bg: rgba(217, 119, 6, 0.075);
+  --meter-warn-border: rgba(180, 83, 9, 0.45);
+  --meter-crit: #b91c1c;
+  --meter-crit-bg: rgba(185, 28, 28, 0.06);
+  --meter-crit-border: rgba(185, 28, 28, 0.36);
+  --meter-kicker: #3730a3;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.07);
+}
+
+.spark-card--standalone {
+  width: 100%;
+  margin: 0 auto;
+}
+
+.spark-card__ambient {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(640px 210px at 8% -24%, rgba(99, 102, 241, 0.13), transparent 70%),
+    radial-gradient(460px 180px at 96% -20%, rgba(34, 211, 238, 0.10), transparent 70%);
+}
+
+:root[data-theme='light'] .spark-card__ambient {
+  background:
+    radial-gradient(640px 210px at 8% -24%, rgba(79, 70, 229, 0.06), transparent 70%),
+    radial-gradient(460px 180px at 96% -20%, rgba(8, 145, 178, 0.055), transparent 70%);
+}
+
+.spark-card__accent-edge {
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 2.5px;
+  pointer-events: none;
+  background: linear-gradient(90deg, var(--meter-accent-a) 0%, #38bdf8 55%, var(--meter-accent-b) 100%);
+}
+
+/* 1. Asymmetric Editorial Header */
+.spark-card__header {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 18px;
+  align-items: start;
+}
+
+.spark-card__identity {
+  min-width: 0;
+}
+
+.spark-card__eyebrow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.spark-card__emblem {
+  display: inline-flex;
+  color: var(--meter-accent-a);
+  flex-shrink: 0;
+}
+
+.spark-card__wordmark {
+  font-size: 13.5px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--meter-ink);
+}
+
+.spark-card__divider {
+  width: 1px;
+  height: 12px;
+  background: var(--meter-hairline);
+}
+
+.spark-card__category {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--meter-kicker);
+}
+
+.spark-card__sim {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  color: var(--meter-warn);
+  margin-left: 2px;
+}
+
+.spark-card__model {
+  margin: 10px 0 0;
+  font-size: clamp(22px, 3.2vw, 29px);
+  font-weight: 780;
+  line-height: 1.12;
+  letter-spacing: -0.03em;
+  color: var(--meter-ink);
+  word-break: break-word;
+}
+
+.spark-card__meta {
+  grid-column: 1 / -1;
+  margin: 4px 0 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--meter-ink-3);
+}
+
+/* Header Right: hardware signature + micro-sparkline + Peak readout */
+.spark-card__aside {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 10px;
+  text-align: right;
+  padding-top: 2px;
+}
+
+.spark-card__origin {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--meter-ink-2);
+  white-space: nowrap;
+}
+
+.spark-card__cluster {
+  font-weight: 550;
+  color: var(--meter-ink-2);
+}
+
+.spark-card__sep {
+  color: var(--meter-ink-3);
+}
+
+.spark-card__status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  font-size: 10.5px;
+}
+
+.spark-card__status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.spark-card__status--ok { color: var(--meter-ok); }
+.spark-card__status--crit { color: var(--meter-crit); }
+.spark-card__status--stale { color: var(--meter-ink-3); }
+.spark-card__status--accent { color: var(--meter-kicker); }
+
+.spark-card__peak-block {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.spark-card__micro {
+  display: block;
+  overflow: visible;
+  flex-shrink: 0;
+}
+
+.spark-card__micro-halo {
+  fill: var(--meter-accent-b);
+  opacity: 0.22;
+}
+
+.spark-card__micro-dot {
+  fill: var(--meter-accent-b);
+  stroke: var(--meter-bg);
+  stroke-width: 1.5;
+}
+
+.spark-card__peak-readout {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  line-height: 1;
+}
+
+.spark-card__peak-num {
+  font-size: 29px;
+  font-weight: 780;
+  letter-spacing: -0.03em;
+  color: var(--meter-peak-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.spark-card__peak-cap {
+  margin-top: 4px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 650;
+  letter-spacing: 0.1em;
+  color: var(--meter-ink-3);
+}
+
+/* 2. Oscilloscope Meter Rows */
+.spark-meters {
+  position: relative;
+  margin-top: 20px;
+}
+
+.spark-meters__head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 182px 118px;
+  gap: 12px;
+  padding: 0 18px 8px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--meter-ink-3);
+}
+
+.spark-meters__head-num {
+  text-align: right;
+}
+
+.spark-meters__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.spark-meter {
+  position: relative;
+  overflow: hidden;
+  min-height: 60px;
+  border-radius: 10px;
+  border: 1px solid var(--meter-track-border);
+  background: var(--meter-track-bg);
+  display: flex;
+  align-items: center;
+}
+
+.spark-meter.is-peak {
+  border: 1.5px solid var(--meter-peak-border);
+}
+
+.spark-meter--excluded {
+  border: 1px dashed var(--meter-warn-border);
+  background: var(--meter-warn-bg);
+}
+
+.spark-meter--failed {
+  border: 1px dashed var(--meter-crit-border);
+  background: var(--meter-crit-bg);
+}
+
+.spark-meter__peak-bar {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3.5px;
+  background: linear-gradient(180deg, var(--meter-accent-b), var(--meter-accent-a));
+  z-index: 2;
+  pointer-events: none;
+}
+
+.spark-meter__fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: calc(var(--pct) * 1%);
+  background: linear-gradient(90deg, var(--meter-wash-start) 0%, var(--meter-wash-end) 100%);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.spark-meter.is-peak .spark-meter__fill {
+  background: linear-gradient(90deg, var(--meter-peak-wash-start) 0%, var(--meter-peak-wash-end) 100%);
+}
+
+.spark-meter__cursor {
+  position: absolute;
+  left: calc(var(--pct) * 1% - 1px);
+  top: 7px;
+  bottom: 7px;
+  width: 2px;
+  border-radius: 2px;
+  background: linear-gradient(
+    180deg,
+    var(--meter-cursor) 0%,
+    var(--meter-cursor) 18%,
+    var(--meter-cursor-mid) 36%,
+    var(--meter-cursor-mid) 64%,
+    var(--meter-cursor) 82%,
+    var(--meter-cursor) 100%
+  );
+  box-shadow: 0 0 8px var(--meter-cursor-glow);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.spark-meter__content {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 182px 118px;
+  gap: 12px;
+  align-items: center;
+  padding: 10px 18px;
+}
+
+.spark-meter__left {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.spark-meter__step {
+  font-size: 17px;
+  font-weight: 760;
+  line-height: 1.15;
+  letter-spacing: -0.015em;
+  color: var(--meter-ink);
+}
+
+.spark-meter.is-peak .spark-meter__step {
+  color: var(--meter-peak-ink);
+}
+
+.spark-meter__sub {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: var(--meter-ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.spark-meter__primary {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 5px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.spark-meter__primary-val {
+  font-size: 25px;
+  font-weight: 780;
+  line-height: 1;
+  letter-spacing: -0.025em;
+  color: var(--meter-ink);
+  text-shadow: 0 0 8px var(--meter-digit-halo);
+}
+
+.spark-meter.is-peak .spark-meter__primary-val {
+  color: var(--meter-peak-ink);
+}
+
+.spark-meter__primary--excluded .spark-meter__primary-val {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--meter-warn);
+}
+
+.spark-meter__primary--failed .spark-meter__primary-val {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--meter-crit);
+}
+
+.spark-meter__secondary {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 4px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.spark-meter__secondary-val {
+  font-size: 16.5px;
+  font-weight: 640;
+  line-height: 1;
+  color: var(--meter-ink);
+  text-shadow: 0 0 8px var(--meter-digit-halo);
+}
+
+.spark-meter__unit {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--meter-ink-2);
+}
+
+.spark-meters__empty {
+  border-radius: 10px;
+  border: 1px dashed var(--meter-hairline);
+  padding: 26px 18px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--meter-ink-2);
+}
+
+/* 3. Single-Line Telemetry Rail & Quiet Footer */
+.spark-card__footer {
+  position: relative;
+  margin-top: 18px;
+  padding-top: 13px;
+  border-top: 1px solid var(--meter-hairline);
+  display: grid;
+  gap: 8px;
+}
+
+.spark-rail {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--meter-ink-2);
+}
+
+.spark-rail__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.spark-rail__item + .spark-rail__item::before {
+  content: '·';
+  margin: 0 9px;
+  color: var(--meter-ink-3);
+}
+
+.spark-rail__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.spark-rail__item--ok { color: var(--meter-ink); }
+.spark-rail__item--ok .spark-rail__dot { background: var(--meter-ok); }
+.spark-rail__item--warn { color: var(--meter-warn); }
+.spark-rail__item--warn .spark-rail__dot { background: var(--meter-warn); }
+.spark-rail__item--neutral { color: var(--meter-ink-2); }
+
+.spark-card__footnote {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--meter-ink-3);
+}
+
+.spark-card__colophon {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--meter-ink-3);
+}
+
+.spark-card__repo {
+  font-weight: 550;
+}
+
+@media (max-width: 640px) {
+  .spark-card {
+    padding: 18px 16px 16px;
+  }
+
+  .spark-card__header {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+
+  .spark-card__aside {
+    align-items: flex-start;
+    text-align: left;
+  }
+
+  .spark-card__peak-readout {
+    align-items: flex-start;
+  }
+
+  .spark-meters__head,
+  .spark-meter__content {
+    grid-template-columns: minmax(0, 1fr) 128px 86px;
+    padding-left: 12px;
+    padding-right: 12px;
+    gap: 8px;
+  }
+
+  .spark-meter__primary-val {
+    font-size: 20px;
+  }
+
+  .spark-meter__secondary-val {
+    font-size: 14px;
+  }
+}

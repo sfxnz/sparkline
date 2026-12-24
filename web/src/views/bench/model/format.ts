@@ -122,7 +122,7 @@ export interface DeltaLook {
 }
 
 /**
- * Delta of `value` vs `ref`, read in the metric's better direction. |Δ| under 0.5 reads as "same". A result that is
+ * Delta of `value` vs `ref`, read in the metric's better direction. Non-regressions under 0.5 read as "same". A result that is
  * itself a percentage (unit "%") changes in percentage points, like the console's regression check: 0.5 % -> 1 %
  * throttled is +0.5 pts, not +100 %, and a 0 % reference still compares.
  */
@@ -130,9 +130,9 @@ export function deltaLook(value: number | null | undefined, ref: number | null |
   const points = unit === '%';
   const pct = points ? (value == null || ref == null || !Number.isFinite(value) || !Number.isFinite(ref) ? null : value - ref) : deltaPct(value, ref);
   if (pct === null) return null;
-  const improved = better === 'higher' ? pct > 0 : pct < 0;
-  const tone: DeltaTone = Math.abs(pct) < 0.5 ? 'same' : improved ? 'better' : 'worse';
-  const regression = flagged ?? (tone === 'worse' && Math.abs(pct) > regressionPct);
+  const worse = better === 'higher' ? -pct : pct;
+  const regression = flagged ?? (worse > regressionPct);
+  const tone: DeltaTone = !regression && Math.abs(pct) < 0.5 ? 'same' : worse < 0 ? 'better' : 'worse';
   const sign = pct > 0 ? '+' : pct < 0 ? '−' : '±';
   return { pct, text: `${sign}${Math.abs(pct).toFixed(1)}${points ? ' pts' : '%'}`, tone, regression };
 }
@@ -265,14 +265,65 @@ export function baselineCoverage(results: readonly BenchResult[]): { with: strin
 
 /** "OpenAI-compatible · Qwen3-8B": the engine and model an LLM run measured, from its results' extras. */
 export function servedModel(results: readonly BenchResult[]): string | null {
+  // Two loopback clients can intentionally run different models. Each identity is
+  // checked within its client before the share card combines their labels.
+  const nodes = [...new Set(results.flatMap((r) => r.node_id && r.extras.model ? [r.node_id] : []))];
+  if (nodes.length > 1) {
+    const names = nodes.map((node) => servedParts(results.filter((r) => r.node_id === node)).join(' · '));
+    if (new Set(names).size > 1) return names.map((name, i) => `${nodes[i]} · ${name}`).join(' / ');
+    return names[0] || null;
+  }
   const parts = servedParts(results);
   return parts.length ? parts.join(' · ') : null;
 }
 
 export function servedParts(results: readonly BenchResult[]): string[] {
-  const ex = results.find((r) => typeof r.extras.model === 'string' && r.extras.model)?.extras;
-  if (!ex) return [];
-  return [ex.engine, ex.model].filter((x): x is string => typeof x === 'string' && !!x);
+  const client = measuredIdentity(results);
+  if (!client.model) return [];
+  return [client.engine, inferenceModelLabel(client)].filter((x): x is string => !!x);
+}
+
+interface InferenceModel {
+  /** The actual request ID, retained for reruns and matching discovery even if the reply names another model. */
+  model: string | null;
+  engine: string | null;
+  responseModel?: string;
+  inconsistent?: boolean;
+}
+
+function measuredIdentity(results: readonly BenchResult[]): InferenceModel {
+  const ex = results.find((r) => r.extras.requests !== undefined && typeof r.extras.model === 'string')?.extras
+    ?? results.find((r) => typeof r.extras.model === 'string' && r.extras.model)?.extras;
+  const model = typeof ex?.model === 'string' && ex.model.trim() ? ex.model : null;
+  const engine = typeof ex?.engine === 'string' && ex.engine.trim() ? ex.engine : null;
+  const response = ex?.response_model;
+  // Current agents flag a change within a stream or sweep. Also check the identities on
+  // separate level results so one good row cannot hide a different model on a later level.
+  const inconsistent = results.some(({ extras: row }) => {
+    if (row.response_model_inconsistent === true) return true;
+    if (row.requests === undefined || typeof row.model !== 'string' || !row.model.trim()) return false;
+    return row.model !== model || (row.response_model ?? row.model) !== (response ?? model);
+  });
+  if (inconsistent) return { model, engine, inconsistent: true };
+  if (typeof response === 'string' && response.trim() && response !== model) return { model, engine, responseModel: response };
+  return { model, engine };
+}
+
+/** Display only. The response name may be a model behind a request alias. */
+export function inferenceModelLabel({ model, responseModel, inconsistent }: InferenceModel): string {
+  if (!model) return 'Served model unavailable';
+  if (inconsistent) return `${model} (inconsistent response models)`;
+  return responseModel ? `${responseModel} (requested ${model})` : model;
+}
+
+/** A loopback URL can resolve to a different server and model on each benchmark client.
+ * Preserve missing identities rather than assigning the first response to all the clients. */
+export function inferenceClients(run: Pick<BenchRun, 'bench_id' | 'nodes' | 'results'>) {
+  if (run.bench_id !== 'llm-inference') return [];
+  return run.nodes.map((node) => {
+    const results = run.results.filter((r) => r.node_id === node || (r.node_id === null && run.nodes.length === 1));
+    return { node, ...measuredIdentity(results) };
+  });
 }
 
 /** Benchmarks where one node acts on the other (source → target); the rest are symmetric. */
@@ -299,12 +350,16 @@ export interface HistoryFilters {
   bench: string;
   node: string;
   status: RunStatus | '';
+  servedModel?: string;
 }
 export const NO_HISTORY_FILTERS: HistoryFilters = { bench: '', node: '', status: '' };
 
 export function filterRuns(runs: readonly BenchRun[], f: HistoryFilters): BenchRun[] {
   return runs
-    .filter((r) => (!f.bench || r.bench_id === f.bench) && (!f.node || r.nodes.includes(f.node)) && (!f.status || r.status === f.status))
+    .filter((r) => (!f.bench || r.bench_id === f.bench) && (!f.node || r.nodes.includes(f.node))
+      && (!f.status || r.status === f.status)
+      && (!f.servedModel || inferenceClients(r).some((client) =>
+        (client.model === f.servedModel || client.responseModel === f.servedModel) && (!f.node || client.node === f.node))))
     .sort((a, b) => b.created_ts - a.created_ts);
 }
 

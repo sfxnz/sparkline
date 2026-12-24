@@ -4,7 +4,7 @@ import type { ModelServerSample, ServerState } from './types';
 
 export const DEFAULT_PORTS = [8000, 8080, 9931, 30000] as const;
 
-export const LLM_FIELDS = ['running', 'waiting', 'gen_tps', 'prompt_tps', 'ttft_p50_s', 'ttft_p95_s', 'kv_cache_pct', 'preempt_per_s', 'mem_bytes'] as const;
+export const LLM_FIELDS = ['running', 'waiting', 'gen_tps', 'prompt_tps', 'ttft_p50_s', 'ttft_p95_s', 'kv_cache_pct', 'preempt_per_s', 'failures_per_s', 'mem_bytes'] as const;
 export type LlmField = (typeof LLM_FIELDS)[number];
 
 const countParts: Formatter = (n) => ({ value: n.toFixed(0), unit: '' });
@@ -18,7 +18,7 @@ interface FieldSpec {
   needs: string;
 }
 
-const NO_REQUESTS = 'No request finished in the last minute';
+const NO_TIMINGS = 'Waiting for first-token timing samples';
 const NO_RATE = 'A rate needs two readings: the next one arrives within seconds';
 const NO_VALUE = 'Not in the last reading from the server';
 
@@ -27,10 +27,11 @@ export const FIELD_SPECS: Record<LlmField, FieldSpec> = {
   waiting: { label: 'Requests waiting', format: countParts, empty: NO_VALUE, needs: 'count of queued requests' },
   gen_tps: { label: 'Generation', format: rateParts('tok/s', 1), empty: NO_RATE, needs: 'counter of generated tokens' },
   prompt_tps: { label: 'Prompt', format: rateParts('tok/s', 1), empty: NO_RATE, needs: 'counter of prompt tokens' },
-  ttft_p50_s: { label: 'First token, median', format: secondsParts, empty: NO_REQUESTS, needs: 'time-to-first-token histogram' },
-  ttft_p95_s: { label: 'First token, p95', format: secondsParts, empty: NO_REQUESTS, needs: 'time-to-first-token histogram' },
+  ttft_p50_s: { label: 'First token, median', format: secondsParts, empty: NO_TIMINGS, needs: 'time-to-first-token histogram' },
+  ttft_p95_s: { label: 'First token, p95', format: secondsParts, empty: NO_TIMINGS, needs: 'time-to-first-token histogram' },
   kv_cache_pct: { label: 'KV cache used', format: percentParts, empty: NO_VALUE, needs: 'KV cache usage gauge' },
   preempt_per_s: { label: 'Preemptions', format: rateParts('/s', 2), empty: NO_RATE, needs: 'counter of preempted requests' },
+  failures_per_s: { label: 'Failed requests', format: rateParts('/s', 2), empty: NO_RATE, needs: 'counter of failed requests' },
   mem_bytes: { label: 'Memory held', format: bytesParts, empty: NO_VALUE, needs: 'memory gauge, and no GPU process was matched to its port' },
 };
 

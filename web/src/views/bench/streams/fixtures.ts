@@ -211,6 +211,8 @@ function levelStats(level: number, plan: Planned[], promptTokens: number): Recor
     out_tok_s: r1(completion / wall),
     decode_tok_s_p50: r1(median(decode)),
     decode_tok_s_p10: r1(pctile(decode, 0.1)),
+    decode_samples: decode.length,
+    completion_tokens_source: 'simulated',
     itl_p50_ms: r1(1000 / median(decode)),
     ttft_p50_ms: r1(median(ttft)),
     ttft_p95_ms: r1(pctile(ttft, 0.95)),
@@ -320,7 +322,7 @@ export const LLM_SPEC: BenchSpec = {
   params: [
     { name: 'base_url', label: 'Endpoint', type: 'string', default: 'http://127.0.0.1:8000', min: null, max: null, choices: null, unit: null, help: null },
     { name: 'model', label: 'Model', type: 'string', default: '', min: null, max: null, choices: null, unit: null, help: null },
-    { name: 'prompt_tokens', label: 'Prompt length', type: 'int', default: 512, min: 16, max: 65536, choices: null, unit: 'tokens', help: null },
+    { name: 'prompt_tokens', label: 'Prompt length', type: 'int', default: 512, min: 16, max: 262144, choices: null, unit: 'tokens', help: null },
     { name: 'max_tokens', label: 'Output length', type: 'int', default: 128, min: 1, max: 4096, choices: null, unit: 'tokens', help: null },
     { name: 'concurrency', label: 'Concurrency', type: 'int', default: 1, min: 1, max: 32, choices: null, unit: null, help: null },
     { name: 'requests', label: 'Requests', type: 'int', default: 8, min: 1, max: 512, choices: null, unit: null, help: null },

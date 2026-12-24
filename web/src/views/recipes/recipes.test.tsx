@@ -1,11 +1,15 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Sample } from '../../lib/types';
 import { useCluster } from '../../store/cluster';
 import { useConnection } from '../../store/connection';
+import { liveStore } from '../../store/live';
 import { dispatch } from '../../store/session';
 import { useServes } from '../../store/serve';
+import sampleJson from '../../test/fixtures/sample.json';
 import Recipes from '../Recipes';
+import { ServePanel } from './ServePanel';
 import { BASALT, BLOCKED, LUMEN, NEW_SHA, nodeState, preflight, QUARTZ, RATE_LIMITED, serve, SHA, VIEW, WARNING } from './fixtures';
 import { commandText, recentEndedServes, serveAddress, shownServes, swapAssignmentRank } from './model';
 
@@ -380,14 +384,67 @@ describe('serveAddress', () => {
 });
 
 describe('workflow deep links, URL filters, recent serves and rank swaps', () => {
-  it('links RecipeCard to /fit?repo= and active ServePanel to /benchmarks?configure=1&node=', async () => {
+  it('distinguishes absent discovery from a stale recipe poll, and recovers with the current model ID', () => {
+    useConnection.setState({ status: 'live', everLive: true });
+    const head = 'recipe-freshness';
+    const base = sampleJson as unknown as Sample;
+    const send = (dt: number, patch: Partial<Sample> = {}) => {
+      act(() => {
+        liveStore.pushSample({ ...base, node_id: head, ts: base.ts + dt, ...patch });
+        liveStore.flush();
+      });
+    };
+    const view = render(<ServePanel serve={serve({ head, status: 'serving' })} />);
+    try {
+      expect(screen.getByRole('link', { name: 'Benchmark this server' })).toBeVisible();
+      send(0);
+      expect(screen.getByRole('link', { name: 'Benchmark this model' })).toBeVisible();
+      send(1, { errors: { llm: 'Timed out' } });
+      expect(screen.queryByRole('link', { name: /Benchmark/ })).toBeNull();
+      send(11);
+      expect(screen.queryByRole('link', { name: /Benchmark/ })).toBeNull();
+      expect(screen.getByText('Waiting for fresh model server readings.')).toBeVisible();
+      const llm = base.llm?.map((srv) => ({ ...srv, scraped_ts: base.ts + 12 }));
+      send(12, { llm });
+      expect(screen.getByRole('link', { name: 'Benchmark this model' })).toBeVisible();
+      send(13, { llm: llm?.map((srv) => ({ ...srv, models: srv.models.map((m) => ({ ...m, id_shortened: true })) })) });
+      expect(screen.getByRole('link', { name: 'Benchmark this server' }).getAttribute('href')).not.toContain('model=');
+    } finally {
+      view.unmount();
+      liveStore.removeNode(head);
+    }
+  });
+
+  it('hides the recipe benchmark while the head or console is offline and recovers without model metrics', () => {
+    const head = 'recipe-head';
+    const online = { node_id: head, url: '', status: 'online' as const, since: 0, last_sample_ts: null, error: null, info: null, next_retry_ts: null };
+    useConnection.setState({ status: 'live', everLive: true });
+    useCluster.getState().setNode(online);
+    render(<ServePanel serve={serve({ head, status: 'serving' })} />);
+    const link = () => screen.queryByRole('link', { name: 'Benchmark this server' });
+    expect(link()).toHaveAttribute('href', '/benchmarks?configure=llm-inference&node=recipe-head&port=8000&serve=sv1');
+    for (const status of ['stale', 'offline', 'error'] as const) {
+      act(() => { useCluster.getState().setNode({ ...online, status }); });
+      expect(link()).toBeNull();
+      expect(screen.getByText('Waiting for fresh model server readings.')).toBeVisible();
+    }
+    act(() => { useCluster.getState().setNode(online); });
+    expect(link()).toBeVisible();
+    act(() => { useConnection.setState({ status: 'reconnecting' }); });
+    expect(link()).toBeNull();
+    act(() => { useConnection.setState({ status: 'live' }); });
+    expect(link()).toBeVisible();
+  });
+
+  it('links RecipeCard to /fit and a serving recipe to inference on its head and port, without guessing a model id', async () => {
+    useConnection.setState({ status: 'live', everLive: true });
     consoleWith({ ...LIST, 'GET /api/v1/serves': { body: [serve({ status: 'serving', phase: '' })] } });
     render(<Recipes />);
     const lumen = await card('Lumen 7B NVFP4');
     expect(within(lumen).getByRole('link', { name: 'Check fit' })).toHaveAttribute('href', '/fit?repo=example-labs%2FLumen-7B-NVFP4');
 
     const panel = await screen.findByRole('region', { name: 'Quartz 70B' });
-    expect(within(panel).getByRole('link', { name: 'Run benchmark' })).toHaveAttribute('href', '/benchmarks?configure=1&node=spark1');
+    expect(within(panel).getByRole('link', { name: 'Benchmark this server' })).toHaveAttribute('href', '/benchmarks?configure=llm-inference&node=spark1&port=8000&serve=sv1');
   });
 
   it('supports ?q= and ?family= URL filtering', async () => {

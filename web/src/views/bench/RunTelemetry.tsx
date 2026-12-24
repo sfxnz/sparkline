@@ -3,7 +3,7 @@
 // throughput and busy time for storage; interconnect receive/transmit for the interconnect. While the run is active the
 // data comes from the LiveStore (refreshed at most once a second) and the x axis reaches to the expected finish;
 // afterwards from the GPU telemetry the console saved with the run, else from the history API.
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { ProblemState } from '../../design/components/ProblemState';
 import { api, problemOf } from '../../lib/api';
@@ -18,6 +18,7 @@ import { alignByNode, elapsed, formatBytesRate, isActive, parseRunSeries, projec
 import { RunChart, type ChartSeries, type Marker } from './RunChart';
 
 const LEAD_S = 30;
+const TelemetryPlot = memo(RunChart);
 
 export interface TelemetryChart {
   id: string;
@@ -85,7 +86,7 @@ function nodeSeries(node: string, charts: readonly TelemetryChart[], info: NodeI
 
 const allKeys = (charts: readonly TelemetryChart[], info: NodeInfo | undefined, gpu: number) => [...new Set(charts.flatMap((c) => c.keys(info, gpu)))];
 
-function fromLive(run: BenchRun, charts: readonly TelemetryChart[], infos: Infos, from: number): Data {
+function fromLive(run: Pick<BenchRun, 'nodes' | 'gpu_index'>, charts: readonly TelemetryChart[], infos: Infos, from: number): Data {
   const per = run.nodes.map((node) => {
     const gpu = runGpu(run, node) ?? 0;
     const keys = allKeys(charts, infos(node), gpu);
@@ -106,7 +107,7 @@ function fromSaved(run: BenchRun, charts: readonly TelemetryChart[]): Data {
 }
 
 /** Start/end rules for every chart of a run. */
-export function runMarkers(run: BenchRun): Marker[] {
+export function runMarkers(run: Pick<BenchRun, 'started_ts' | 'finished_ts' | 'status'>): Marker[] {
   const markers: Marker[] = [];
   if (run.started_ts != null) markers.push({ ts: run.started_ts, label: 'Start' });
   if (run.finished_ts != null && run.started_ts != null) markers.push({ ts: run.finished_ts, label: run.status === 'succeeded' ? 'Done' : run.status === 'cancelled' ? 'Cancelled' : 'Stopped' });
@@ -182,19 +183,25 @@ export function RunTelemetry({ run, category, estimate = null, expected }: Props
   const active = isActive(run.status);
   const start = run.started_ts ?? run.created_ts;
   const charts = telemetryCharts(category);
+  // Run snapshots carry fresh arrays and objects even when only stream text changed. Keep the
+  // telemetry inputs stable so those messages don't bypass useLiveTick and redraw every plot.
+  const selectNodes = useShallow((r: BenchRun) => r.nodes);
+  const selectGpus = useShallow((r: BenchRun) => r.gpu_index);
+  const nodes = selectNodes(run);
+  const gpuIndex = selectGpus(run);
   // Narrow subscription: only re-render if one of this run's nodes changes its NodeInfo.
   const infoList = useCluster(useShallow((s) => run.nodes.map((n) => s.nodes[n]?.info ?? undefined)));
   const hello = useCluster((s) => s.cluster !== null);
   const connStatus = useConnection((s) => s.status);
   const infoByNode = useMemo(() => {
     const map = new Map<string, NodeInfo | undefined>();
-    run.nodes.forEach((n, i) => { map.set(n, infoList[i]); });
+    nodes.forEach((n, i) => { map.set(n, infoList[i]); });
     return map;
-  }, [run.nodes, infoList]);
+  }, [nodes, infoList]);
   const infos: Infos = useCallback((n: string) => infoByNode.get(n), [infoByNode]);
   const nic = useMemo(() => nicHeading(nicModel(infoList.flatMap((info) => info?.net ?? []))), [infoList]);
 
-  const tick = useLiveTick(run.nodes, active);
+  const tick = useLiveTick(nodes, active);
   const saved = useMemo(() => (active ? null : fromSaved(run, charts)), [active, run, charts]);
   // A run that finished moments ago is still in the live buffer, which is complete at 1 s where history may lag.
   const recent = useMemo(() => (!active && !saved ? fromLive(run, charts, infos, start - LEAD_S) : null), [active, saved, run, charts, infos, start]);
@@ -234,25 +241,29 @@ export function RunTelemetry({ run, category, estimate = null, expected }: Props
   }, [needHistory, infoPending, span]);
 
   const liveData = useMemo(
-    () => (active && tick >= 0 ? fromLive(run, charts, infos, start - LEAD_S) : null),
-    [active, run, charts, infos, start, tick],
+    () => (active && tick >= 0 ? fromLive({ nodes, gpu_index: gpuIndex }, charts, infos, start - LEAD_S) : null),
+    [active, nodes, gpuIndex, charts, infos, start, tick],
   );
 
   const historyError = !active && !saved && !inLive && history.id === span && history.status === 'error' ? history.problem : null;
   const data: Data = active ? liveData : (saved ?? (inLive ? recent : history.id === span && history.status === 'ready' ? history.data : null));
   const loading = !active && !saved && !inLive && history.id !== span;
 
-  const xRange = useMemo((): [number, number] => {
+  const [left, right] = useMemo((): [number, number] => {
     const now = active && tick >= 0 ? serverNow() : (run.finished_ts ?? start);
     const exp = expected ?? (estimate === null ? elapsed(run, now) : projectedTotal(run, now, estimate));
     return runFrame(run, now, exp, !!saved);
   }, [active, run, start, expected, estimate, saved, tick]);
 
-  const markers = useMemo(() => runMarkers(run), [run]);
+  // The ETA changes on every snapshot, but the axis moves in 10 s steps. Reuse the
+  // chart props between steps so stream updates skip the plots and their summaries.
+  const xRange = useMemo(() => [left, right] as const, [left, right]);
+  const { started_ts, finished_ts, status } = run;
+  const markers = useMemo(() => runMarkers({ started_ts, finished_ts, status }), [started_ts, finished_ts, status]);
 
   const seriesByChart = useMemo<readonly ChartSeries[][]>(
-    () => charts.map((t) => run.nodes.map((n, i) => ({ label: n, values: data?.byKey[t.id]?.[i] ?? EMPTY_TS }))),
-    [charts, run.nodes, data],
+    () => charts.map((t) => nodes.map((n, i) => ({ label: n, values: data?.byKey[t.id]?.[i] ?? EMPTY_TS }))),
+    [charts, nodes, data],
   );
 
   if (historyError) {
@@ -270,7 +281,7 @@ export function RunTelemetry({ run, category, estimate = null, expected }: Props
   return (
     <div className="bench-telemetry" data-tick={tick}>
       {charts.map((t, idx) => (
-        <RunChart
+        <TelemetryPlot
           key={t.id}
           title={typeof t.title === 'string' ? t.title : t.title(nic)}
           ts={data?.ts ?? EMPTY_TS}

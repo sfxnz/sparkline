@@ -12,7 +12,7 @@ from sparkline.agent.config import AgentConfig
 from sparkline.agent.info import Collectors
 from sparkline.agent.sampler import Sampler
 from sparkline.common.metrics import flatten
-from sparkline.common.schema import AlertRule, ConsoleSettings, Event, Problem
+from sparkline.common.schema import AlertRule, ConsoleSettings, Event, ModelServerSample, Problem
 from sparkline.console.alerts import DEFAULT_RULES, AlertEngine, fmt_value, validate_rules
 from sparkline.console.cluster import Cluster
 from sparkline.console.demo import DemoModel
@@ -249,6 +249,249 @@ def test_wildcard_metric(eng):
     )
     engine.evaluate_sample("spark2", sample(T0))
     assert [e.metric for e in sink.events] == ["fs.root.used_pct"]  # boot_efi is <1% used
+
+
+def llm_sample(ts: float, servers: dict[int, dict[str, float]]):
+    s = sample(ts)
+    s.llm = [
+        ModelServerSample(port=port, adapter="prometheus", values={"up": 1, **values}, scraped_ts=ts)
+        for port, values in servers.items()
+    ]
+    return s
+
+
+def test_llm_alert_is_scoped_by_node_and_port_and_reports_latency_in_ms(eng):
+    engine, sink = eng
+    rule = AlertRule(
+        id="latency",
+        name="Slow first token",
+        metric="llm.8001.ttft_p95_s",
+        threshold=0.75,
+        for_s=2,
+        nodes=["spark2"],
+    )
+    engine.set_rules([rule], T0)
+    for i in range(3):
+        engine.evaluate_sample("spark1", llm_sample(T0 + i, {8001: {"ttft_p95_s": 1.5}}))
+        engine.evaluate_sample("spark2", llm_sample(T0 + i, {8000: {"ttft_p95_s": 1.5}}))
+    assert sink.events == []
+    for i in range(3, 6):
+        engine.evaluate_sample("spark2", llm_sample(T0 + i, {8001: {"ttft_p95_s": 0.891}}))
+    assert fired(sink.events) == [
+        ("latency", "llm.8001.ttft_p95_s", "Slow first token on spark2 · port 8001")
+    ]
+    assert sink.events[0].value == 0.891
+    assert sink.events[0].detail == "891 ms for 2 s (threshold 750 ms)"
+    # No first tokens in the window, then a reading within 2% hysteresis, then a measured recovery.
+    for i, reading in enumerate([{}, {"ttft_p95_s": 0.74}, {"ttft_p95_s": 0.62}], 6):
+        engine.evaluate_sample("spark2", llm_sample(T0 + i, {8001: reading}))
+    assert sink.resolved == {1: T0 + 8}
+    assert sink.events[1].detail.startswith("Now 620 ms")
+
+
+def test_llm_all_ports_are_independent_and_any_failure_clears_at_zero(eng):
+    engine, sink = eng
+    rule = AlertRule(id="failed", name="Failures", metric="llm.*.failures_per_s", threshold=0, for_s=0)
+    engine.set_rules([rule], T0)
+    high = {"failures_per_s": 0.1}
+    good = {"failures_per_s": 0}
+    engine.evaluate_sample("spark2", llm_sample(T0, {8000: high, 8080: high}))
+    assert fired(sink.events) == [
+        ("failed", "llm.8000.failures_per_s", "Failures on spark2 · port 8000"),
+        ("failed", "llm.8080.failures_per_s", "Failures on spark2 · port 8080"),
+    ]
+    assert sink.events[0].detail == "0.1 failures/s (threshold 0 failures/s)"
+    engine.evaluate_sample("spark2", llm_sample(T0 + 1, {8000: good}))
+    assert sink.resolved == {1: T0 + 1}  # a missing port is not a recovery
+    engine.evaluate_sample("spark2", llm_sample(T0 + 2, {8000: high, 8080: good}))
+    assert sink.resolved == {1: T0 + 1, 2: T0 + 2}
+    assert [ev.metric for ev in sink.events if ev.kind == "alert"].count("llm.8000.failures_per_s") == 2
+
+
+@pytest.mark.parametrize("monotonic", [True, False])
+def test_llm_durations_require_distinct_polls_per_port(eng, monotonic):
+    engine, sink = eng
+    rule = AlertRule(id="queue", name="Queued", metric="llm.*.waiting", threshold=0, for_s=1)
+    engine.set_rules([rule], T0)
+
+    def poll(tick, stamp, waiting):
+        s = llm_sample(T0 + tick, {8000: {"waiting": waiting}, 8001: {"waiting": 1}})
+        s.llm[0].scraped_ts = T0 + stamp
+        engine.evaluate_sample("spark2", s, flat=flatten(s), now_mono=50 + tick if monotonic else None)
+
+    poll(0, 0, 1)
+    poll(1, 0, 1)  # same snapshot on 8000, second poll on 8001
+    assert [e.metric for e in sink.events] == ["llm.8001.waiting"]
+    poll(2, 0.75, 1)  # distinct, but the measurements are only 750 ms apart
+    assert len(sink.events) == 1
+    poll(3, 2, 1)
+    assert sink.events[-1].metric == "llm.8000.waiting" and sink.events[-1].ts == T0 + 2
+    poll(4, 2, 0)  # a repeated timestamp cannot resolve the alert either
+    assert not sink.resolved
+    poll(5, 5.1, 0)  # poll completed during the tick, never date an event in the future
+    assert sink.resolved == {2: T0 + 5}
+
+
+def test_llm_same_poll_can_feed_multiple_rules_and_nodes_and_older_agents_lack_timestamps(eng):
+    engine, sink = eng
+    rules = [
+        AlertRule(id="latency", name="Slow", metric="llm.8000.ttft_p95_s", threshold=1, for_s=0),
+        AlertRule(id="queue", name="Queued", metric="llm.8000.waiting", threshold=0, for_s=1),
+    ]
+    engine.set_rules(rules, T0)
+    for i in range(2):
+        for node in ("spark1", "spark2"):
+            s = llm_sample(T0 + i, {8000: {"waiting": 2, "ttft_p95_s": 1.5}})
+            if node == "spark2":
+                s.llm[0].scraped_ts = None
+            engine.evaluate_sample(node, s)
+    assert [(e.rule_id, e.node_id) for e in sink.events] == [
+        ("latency", "spark1"),
+        ("latency", "spark2"),
+        ("queue", "spark1"),
+        ("queue", "spark2"),
+    ]
+    engine.evaluate_sample("spark1", llm_sample(T0 + 2, {9000: {"waiting": 0}}))
+    assert engine._llm_scrapes == {"spark1": {"9000": T0 + 2}}
+    engine.evaluate_sample("spark1", llm_sample(T0 + 3, {}))
+    assert not engine._llm_scrapes
+
+
+@pytest.mark.parametrize("gap", ["collector", "omitted", "stale"])
+def test_cached_llm_poll_cannot_restart_pending_breach_after_a_gap(eng, gap):
+    engine, sink = eng
+    engine.set_rules([AlertRule(id="queue", name="Queued", metric="llm.*.waiting", threshold=0, for_s=1)], T0)
+    queued = {8000: {"waiting": 1}}
+    engine.evaluate_sample("spark2", llm_sample(T0, queued))
+    if gap in ("collector", "omitted"):
+        failed = llm_sample(T0 + 1, queued)
+        failed.llm[0].scraped_ts = T0
+        if gap == "omitted":
+            failed.llm = None
+        failed.errors["llm"] = "poll failed"
+        engine.evaluate_sample("spark2", failed)
+    else:
+        engine.evaluate_status("spark2", "stale", None, T0 + 1)
+    cached = llm_sample(T0 + 2, queued)
+    cached.llm[0].scraped_ts = T0
+    engine.evaluate_sample("spark2", cached)
+    engine.evaluate_sample("spark2", llm_sample(T0 + 3, queued))
+    assert not sink.events
+    engine.evaluate_sample("spark2", llm_sample(T0 + 5, queued))
+    assert sink.kinds("queue") == ["alert"]
+
+
+def test_expired_llm_poll_breaks_a_pending_breach(eng):
+    engine, sink = eng
+    engine.set_rules([AlertRule(id="queue", name="Queued", metric="llm.*.waiting", threshold=0, for_s=1)], T0)
+    queued = {8000: {"waiting": 1}}
+    engine.evaluate_sample("spark2", llm_sample(T0, queued))
+    stale = llm_sample(T0 + 11, queued)
+    stale.llm[0].scraped_ts = T0
+    engine.evaluate_sample("spark2", stale)
+    engine.evaluate_sample("spark2", llm_sample(T0 + 12, queued))
+    assert not sink.events
+    engine.evaluate_sample("spark2", llm_sample(T0 + 14, queued))
+    assert sink.kinds("queue") == ["alert"]
+
+
+@pytest.mark.parametrize("monotonic", [True, False])
+def test_llm_gap_between_ticks_interrupts_only_that_ports_pending_breach(eng, monotonic):
+    engine, sink = eng
+    engine.set_rules(
+        [AlertRule(id="queue", name="Queued", metric="llm.*.waiting", threshold=0, for_s=30)], T0
+    )
+
+    def poll(tick, stamp, waiting=1):
+        s = llm_sample(T0 + tick, {8000: {"waiting": waiting}, 8001: {"waiting": 1}})
+        s.llm[0].scraped_ts = T0 + stamp
+        engine.evaluate_sample("spark2", s, flat=flatten(s), now_mono=1000 + tick if monotonic else None)
+
+    for second in range(31):
+        poll(second, min(20, second // 2 * 2))
+    # At tick 30 the old scrape is exactly 10 s old and still visible. It expires before
+    # the next poll at 30.75, even though the console never receives an empty tick.
+    poll(31, 30.75)
+    assert [(e.ts, e.metric) for e in sink.events] == [(T0 + 30, "llm.8001.waiting")]
+    for second in (41, 51, 61):
+        poll(second, second - 0.25)
+    assert [(e.ts, e.metric) for e in sink.events[1:]] == [(T0 + 60.75, "llm.8000.waiting")]
+    poll(73, 73)  # An interruption does not clear an active alert.
+    assert not sink.resolved
+    poll(85, 85, waiting=0)
+    assert sink.resolved == {2: T0 + 85}
+
+
+def test_gap_between_llm_polls_interrupts_an_adopted_breach(eng):
+    engine, sink = eng
+    engine.set_rules(
+        [AlertRule(id="queue", name="Queued", metric="llm.8000.waiting", threshold=0, for_s=5)], T0
+    )
+    queued = {8000: {"waiting": 1}}
+    for t in (0, 5):
+        engine.evaluate_sample("spark2", llm_sample(T0 + t, queued))
+    engine = restarted(engine, sink)
+    for t in (100, 110.5, 115):
+        engine.evaluate_sample("spark2", llm_sample(T0 + t, queued))
+    assert not sink.resolved and sink.kinds("queue") == ["alert"]
+    engine.evaluate_sample("spark2", llm_sample(T0 + 116, queued))
+    assert sink.resolved == {1: T0 + 116}
+    assert sink.kinds("queue") == ["alert", "alert"]
+
+
+def test_out_of_order_llm_polls_cannot_clear_or_repeat_an_alert(eng):
+    engine, sink = eng
+    engine.set_rules(
+        [AlertRule(id="queue", name="Queued", metric="llm.8000.waiting", threshold=0, for_s=0)], T0
+    )
+    for tick, stamp, waiting in ((0, 0, 1), (2, -1, 0), (3, 0, 1), (4, 4, 0)):
+        s = llm_sample(T0 + tick, {8000: {"waiting": waiting}})
+        s.llm[0].scraped_ts = T0 + stamp
+        engine.evaluate_sample("spark2", s)
+    assert sink.kinds("queue") == ["alert", "recovered"]
+    assert sink.resolved == {1: T0 + 4}
+
+
+def test_large_clock_step_back_permits_new_llm_polls_without_negative_duration(eng):
+    engine, sink = eng
+    engine.set_rules(
+        [AlertRule(id="queue", name="Queued", metric="llm.8000.waiting", threshold=0, for_s=2)], T0
+    )
+    for i, (stamp, waiting) in enumerate(((0, 1), (2, 1), (-30, 0), (-28, 1), (-26, 1))):
+        engine.evaluate_sample("spark2", llm_sample(T0 + stamp, {8000: {"waiting": waiting}}), now_mono=2 * i)
+    assert sink.kinds("queue") == ["alert", "recovered", "alert"]
+    assert sink.resolved[1] == sink.events[1].ts == T0 + 2
+    assert sink.events[2].ts == T0 - 26
+
+
+@pytest.mark.parametrize("gap", ["stale", "offline", "idle", "collector"])
+def test_missing_inference_samples_interrupt_pending_and_adopted_breaches(eng, gap):
+    engine, sink = eng
+    rule = AlertRule(id="queue", name="Queued", metric="llm.*.waiting", threshold=0, for_s=5)
+    engine.set_rules([rule], T0)
+    for start in (T0, T0 + 100):
+        if start != T0:
+            engine = restarted(engine, sink)
+        queued = {8000: {"waiting": 1}}
+        engine.evaluate_sample("spark2", llm_sample(start, queued))
+        if gap == "collector":
+            # Poller still exposes its last snapshot. It cannot prove a continued breach.
+            stale = llm_sample(start + 5, queued)
+            stale.errors["llm"] = "poll failed"
+            engine.evaluate_sample("spark2", stale)
+        elif gap == "idle":
+            engine.evaluate_sample("spark2", llm_sample(start + 5, {8000: {}}))
+        else:
+            engine.evaluate_status("spark2", gap, None, start + 5)
+        engine.evaluate_sample("spark2", llm_sample(start + 6, queued))
+        assert not sink.resolved
+        assert len(sink.events) == (0 if start == T0 else 1)
+        engine.evaluate_sample("spark2", llm_sample(start + 11, queued))
+        assert sink.events[-1].detail == "1 request for 5 s (threshold 0 requests)"
+        assert sink.events[-1].ts == start + 11
+    assert sink.resolved == {1: T0 + 111}
+    engine.evaluate_sample("spark2", llm_sample(T0 + 112, {8000: {"waiting": 0}}))
+    assert sink.kinds("queue") == ["alert", "alert", "recovered"]
 
 
 def test_values_carry_units_and_throttle_reasons_read_as_a_phrase():
@@ -785,6 +1028,9 @@ SHOWN_AS = {
     "mbit_s": {"b/s", "kb/s", "Mb/s", "Gb/s"},
     "mbyte_s": {"MB/s"},
     "kwh": {"kWh"},
+    "ms": {"ms"},
+    "requests": {"request", "requests"},
+    "failures_per_s": {"failures/s"},
     "plain": {""},
 }
 

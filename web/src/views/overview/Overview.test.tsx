@@ -103,9 +103,9 @@ describe('Overview', () => {
     const [vllm, down] = full.llm ?? [];
     if (!vllm || !down) throw new Error('fixture has two model servers');
     act(() => {
-      liveStore.pushSample({ ...full, node_id: 'llm1', ts: now });
+      liveStore.pushSample({ ...full, node_id: 'llm1' });
       liveStore.pushSample({ ...full, node_id: 'llm2', ts: now, llm: [] });
-      liveStore.pushSample({ ...full, node_id: 'llm3', ts: now, llm: [vllm, down, { ...down, port: 9932 }, { ...down, port: 9933 }] });
+      liveStore.pushSample({ ...full, node_id: 'llm3', llm: [vllm, down, { ...down, port: 9932 }, { ...down, port: 9933 }] });
       liveStore.flush();
     });
     render(<Overview />);

@@ -68,6 +68,14 @@ describe('live snapshot guard', () => {
 });
 
 describe('detail guard', () => {
+  it('keeps measured zero overlap distinct from missing or impossible peak counts', () => {
+    const read = (overlap_streams?: unknown) =>
+      parseDetail({ llm: { levels: [{ level: 4, overlap_streams }] } })?.levels[0]?.overlap_streams;
+    expect(read()).toBeNull();
+    expect([0, 1, 4].map(read)).toEqual([0, 1, 4]);
+    for (const bad of [null, -1, 0.5, 5, '4', true, Infinity]) expect(read(bad)).toBeNull();
+  });
+
   it('reads levels and timelines by column name, skipping rows it cannot place', () => {
     const d = parseDetail({
       llm: {
@@ -220,7 +228,7 @@ describe('sweep', () => {
 describe('timeline', () => {
   it('describes a request and lays out one lane per stream in time order', () => {
     expect(requestRate({ slot: 0, req: 5, sent: 0, first: 0.21, end: 2.75, tokens: 128, ok: true })).toBeCloseTo(50);
-    expect(requestText({ slot: 0, req: 5, sent: 0, first: 0.21, end: 2.75, tokens: 128, ok: true })).toBe('Request 5 · TTFT 210 ms · 128 tokens · 50.0 tok/s');
+    expect(requestText({ slot: 0, req: 5, sent: 0, first: 0.21, end: 2.75, tokens: 128, ok: true })).toBe('Request 5 · TTFT 210 ms · 128 tokens · ≈50.0 tok/s');
     expect(requestText({ slot: 0, req: 7, sent: 1, first: null, end: 2.2, tokens: 0, ok: false })).toBe('Request 7 · failed after 1.20 s');
     const d = parseDetail(simulate({ concurrency: 4, sweep: false, requests: 8, maxTokens: 64 }).detail());
     const t = d?.timelines[0];
@@ -229,6 +237,32 @@ describe('timeline', () => {
     expect(lanes).toBe(4);
     expect(bySlot.flat()).toHaveLength(8);
     for (const lane of bySlot) for (let i = 1; i < lane.length; i++) expect((lane[i]?.sent ?? 0) >= (lane[i - 1]?.end ?? 0) - 1e-3).toBe(true);
+  });
+
+  it('uses the reported decode duration even when request cleanup took much longer or timestamps rounded together', () => {
+    const cols = ['req', 'slot', 'sent', 'decode_tok_s', 'ok', 'tokens', 'first', 'end'];
+    const rows = [
+      [1, 0, 0, 72.5, 1, 146, 0.25, 12.25],
+      [2, 0, 13, 25000, true, 2, 13.1, 13.1],
+      [3, 0, 14, null, 1, 146, 14.25, 26.25],
+      [4, 0, 27, 67.5, 0, 146, 27.25, 39.25],
+      [5, 0, 40, 'bad', 1, 146, 40.25, 52.25],
+      [6, 0, 53, -1, 1, 146, 53.25, 65.25],
+    ];
+    const requests = parseDetail({ llm: { timeline: { 1: { cols, rows } } } })?.timelines[0]?.requests ?? [];
+    expect(requests.map(requestRate)).toEqual([72.5, 25000, null, null, null, null]);
+    const text = requests.map(requestText);
+    expect(text[0]).toBe('Request 1 · TTFT 250 ms · 146 tokens · 72.5 tok/s');
+    expect(text[2]).toBe('Request 3 · TTFT 250 ms · 146 tokens');
+    expect(text[3]).toMatch(/^Request 4 · failed after/);
+  });
+
+  it('estimates only when the timeline omits the decode column, and never for a failed partial response', () => {
+    const cols = ['req', 'slot', 'sent', 'first', 'end', 'tokens', 'ok'];
+    const rows = [[1, 0, 0, 0.25, 1.25, 51, 1], [2, 0, 2, 2.25, 3.25, 51, 0]];
+    const read = (columns: string[]) => parseDetail({ llm: { timeline: { 1: { cols: columns, rows } } } })?.timelines[0]?.requests ?? [];
+    expect(read(cols).map(requestRate)).toEqual([50, null]);
+    expect(read([...cols, 'decode_tok_s']).map(requestRate)).toEqual([null, null]);
   });
 });
 

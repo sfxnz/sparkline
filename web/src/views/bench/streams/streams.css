@@ -118,7 +118,12 @@ button.strm-card:hover { background: var(--fill-2); border-color: var(--separato
 .strm-card--compact { --lines: 1; gap: 6px; padding: 10px var(--space-3) 12px; border-radius: var(--radius-sm); }
 .strm-card--compact:focus-visible { border-radius: var(--radius-sm); }
 
-.strm-card__head { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+/* A changing rate or text tail must not resize or invalidate the rest of the grid. Both rows
+   have known line heights in rem, including when the viewer increases the font size. */
+.strm-card__head {
+  display: flex; align-items: center; gap: var(--space-2); min-width: 0;
+  height: var(--lh-body); flex: none; contain: strict;
+}
 .strm-slot {
   flex: none; padding: 1px 6px; border-radius: var(--radius-xs); background: var(--fill-2);
   font-family: var(--font-mono); font-size: var(--fs-caption); line-height: var(--lh-caption); font-weight: 600; color: var(--text-2);
@@ -126,8 +131,8 @@ button.strm-card:hover { background: var(--fill-2); border-color: var(--separato
 .strm-pill { flex: none; }
 .strm-card__rate { margin-inline-start: auto; display: inline-flex; align-items: baseline; gap: 3px; white-space: nowrap; }
 .strm-card__num { font-size: var(--fs-callout); line-height: var(--lh-callout); font-weight: 600; color: var(--text-1); }
-.strm-card__unit { font-size: var(--fs-caption); font-weight: 500; color: var(--text-3); }
-.strm-card__dash { font-size: var(--fs-callout); color: var(--text-3); }
+.strm-card__unit { font-size: var(--fs-caption); line-height: var(--lh-caption); font-weight: 500; color: var(--text-3); }
+.strm-card__dash { font-size: var(--fs-callout); line-height: var(--lh-callout); color: var(--text-3); }
 .strm-card--large .strm-card__num { font-size: var(--fs-headline); }
 /* a showcase stream's prompt, one line under the head */
 .strm-card__prompt {
@@ -135,16 +140,19 @@ button.strm-card:hover { background: var(--fill-2); border-color: var(--separato
   font-size: var(--fs-footnote); line-height: var(--lh-footnote); font-weight: 500; color: var(--text-2);
 }
 .strm-card--compact .strm-card__prompt { margin-top: -1px; font-size: var(--fs-caption); line-height: var(--lh-caption); }
-@container (max-width: 12.5rem) {
+@container (max-width: 14rem) {
   .strm-card .strm-pill { padding: 0 5px; }
-  .strm-card .strm-pill .status__label, .strm-card .strm-card__unit { display: none; }
+  .strm-card .strm-pill .status__label { display: none; }
+}
+@container (max-width: 10.5rem) {
+  .strm-card .strm-card__unit { display: none; }
 }
 
 /* The text: it fills from the top like a terminal; once it overflows, the newest line stays at the bottom and the
    lines above fade out (the fade only starts when there is hidden text above: container units, no measuring). */
 .strm-body {
   display: flex; flex-direction: column; justify-content: flex-end; flex: none;
-  height: calc(var(--lines) * var(--body-lh)); overflow: hidden; container-type: size;
+  height: calc(var(--lines) * var(--body-lh)); overflow: hidden; container-type: size; contain: strict;
   font-family: var(--font-mono); font-size: var(--fs-footnote); line-height: var(--body-lh); color: var(--text-1);
   white-space: pre-wrap; overflow-wrap: anywhere;
 }
@@ -179,9 +187,12 @@ button.strm-card:hover { background: var(--fill-2); border-color: var(--separato
 
 /* compact: one line that fills from the left; once it overflows, the newest characters stay at the right edge and
    the older ones fade out on the left */
-.strm-line { display: flex; align-items: baseline; gap: 6px; min-width: 0; height: var(--body-lh); }
+.strm-line { display: flex; align-items: center; gap: 6px; min-width: 0; height: var(--body-lh); }
 .strm-line__tag { flex: none; }
-.strm-line__text { flex: 1; min-width: 0; display: flex; justify-content: flex-end; overflow: hidden; white-space: nowrap; container-type: inline-size; }
+.strm-line__text {
+  flex: 1; min-width: 0; display: flex; justify-content: flex-end; overflow: clip; white-space: nowrap;
+  height: var(--body-lh); container-type: inline-size; contain: strict;
+}
 .strm-line__inner {
   --over: calc(100% - 100cqw);
   flex: none; min-width: 100%;
@@ -209,12 +220,14 @@ button.strm-card:hover { background: var(--fill-2); border-color: var(--separato
   box-shadow: 0 10px 28px -20px var(--accent);
 }
 .strm-card.is-decode .strm-meter > span { background: var(--accent); }
-.strm-card.is-live.is-decode::before {
+.strm-card--large.is-live.is-decode::before {
   content: ''; position: absolute; inset-block-start: 0; inset-inline-start: 0; width: 42%; height: 1px; pointer-events: none;
   background: linear-gradient(90deg, transparent, var(--accent), transparent);
   animation: strm-sheen 2.8s var(--ease-in-out) infinite; animation-delay: calc(var(--i, 0) * -0.37s);
 }
 @keyframes strm-sheen { from { transform: translateX(-100%); } to { transform: translateX(240%); } }
+.strm-card:not(.strm-card--large) .strm-meter > span { transition: none; }
+.strm-card:not(.strm-card--large) .strm-caret { animation: none; }
 .strm-card.is-done .strm-body, .strm-card.is-stopped .strm-body { color: var(--text-2); }
 .strm-card.is-done .strm-card__num { font-weight: 600; color: var(--text-2); }
 .strm-card.is-error { border-color: color-mix(in srgb, var(--tone) 38%, var(--separator)); }
@@ -245,8 +258,13 @@ button.strm-card:hover { background: var(--fill-2); border-color: var(--separato
 
 /* -------------------------------------------------------------- sweep */
 .strm-sweep__body, .strm-tl__body { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); container-type: inline-size; }
+.strm-capacity { display: grid; gap: var(--space-3); padding-block-end: var(--space-4); border-block-end: var(--hairline) solid var(--separator); }
+.strm-capacity__summary, .strm-capacity__title, .strm-capacity__actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
+.strm-capacity__summary { justify-content: space-between; }
+.strm-capacity__title h3 { font-size: var(--fs-headline); line-height: var(--lh-headline); color: var(--text-1); font-weight: 600; }
+.strm-capacity__check { display: block; white-space: normal; max-inline-size: 11rem; min-inline-size: 7rem; font-size: var(--fs-footnote); line-height: var(--lh-footnote); }
 .strm-multiples { display: grid; gap: var(--space-5) var(--space-8); grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); }
-.strm-chart { margin: 0; display: grid; gap: var(--space-2); min-width: 0; }
+.strm-chart { margin: 0; display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: var(--space-2); min-width: 0; }
 .strm-chart__head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px var(--space-3); min-height: 1.25rem; }
 .strm-chart__title { font-size: var(--fs-footnote); line-height: var(--lh-footnote); font-weight: 600; color: var(--text-1); }
 .strm-chart__readout { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: 0 var(--space-3); font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--text-2); }
@@ -258,6 +276,10 @@ button.strm-card:hover { background: var(--fill-2); border-color: var(--separato
 .strm-chart__tick { fill: var(--chart-axis); font-family: var(--font-sans); font-size: var(--fs-caption); font-variant-numeric: tabular-nums; }
 .strm-chart__x { fill: var(--text-2); font-family: var(--font-sans); font-size: var(--fs-caption); font-weight: 500; font-variant-numeric: tabular-nums; }
 .strm-chart__x.is-peak, .strm-chart__x.is-hover { fill: var(--text-1); font-weight: 700; }
+.strm-chart__match { stroke: var(--ok-text); stroke-width: 2; stroke-linecap: round; }
+.strm-chart__target { stroke: var(--ok-text); stroke-width: 1.75; stroke-dasharray: 5 4; }
+.strm-chart__reference { display: flex; align-items: center; justify-content: center; gap: var(--space-2); margin-top: var(--space-2); font-size: var(--fs-footnote); color: var(--text-2); }
+.strm-chart__reference span { width: 20px; border-top: 2px dashed var(--ok-text); }
 .strm-chart__band { fill: var(--fill-2); }
 .strm-chart__bar { fill: var(--chart-3); }
 .strm-chart__whisker { fill: none; stroke: var(--chart-3); stroke-width: 1.5; stroke-linecap: round; }
@@ -287,6 +309,15 @@ button.strm-card:hover { background: var(--fill-2); border-color: var(--separato
 
 .strm-sweep__table { margin: 0 calc(-1 * var(--space-5)); border-top: var(--hairline) solid var(--separator); }
 .strm-sweep__table td { white-space: nowrap; }
+.strm-sweep__table :is(th, td):not(:first-child, :last-child) { padding-inline: var(--space-2); }
+.strm-sweep__table :is(th, td):first-child {
+  position: sticky; inset-inline-start: 0; background: var(--surface-2); z-index: var(--z-sticky-cell);
+  border-inline-end: var(--hairline) solid var(--separator);
+}
+.strm-sweep__table th:first-child { z-index: calc(var(--z-sticky-cell) + 1); }
+.strm-sweep__table .table-wrap { scroll-padding-inline-start: 7rem; }
+.strm-sweep__table .table__sort { max-inline-size: 100%; min-inline-size: 3.75rem; }
+.strm-sweep__table .table__sort > span { white-space: normal; text-align: end; text-wrap: balance; }
 .strm-level-cell { display: inline-flex; align-items: center; gap: var(--space-2); font-weight: 600; }
 .strm-peak { padding: 0 7px; border-radius: var(--radius-full); background: var(--accent-soft); color: var(--accent-text); font-size: var(--fs-caption); line-height: 1.125rem; font-weight: 600; }
 .strm-bar-cell { display: inline-flex; align-items: center; justify-content: flex-end; gap: var(--space-3); }

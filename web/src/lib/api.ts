@@ -1,5 +1,5 @@
 // REST client for the console. Same-origin (dev/preview proxy /api to the console); auth is an HttpOnly cookie.
-import type { AlertRule, AlertRulesStatus, BenchCompare, BenchCreate, BenchRun, BenchSpec, ConsoleSettings, Event, FitRequest, FitResponse, HistoryResponse, ModelFacts, NodeState, NotifyChannelStatus, Onboarding, OnboardingPatch, Preflight, Problem, RecipesView, RecommendationsView, RunStatus, Serve, ServeCreate } from './types';
+import type { AlertRule, AlertRulesStatus, BenchCompare, BenchCreate, BenchRun, BenchSpec, CapacityRequest, CodingPlan, ConsoleSettings, Event, FitRequest, FitResponse, GuideFacts, HistoryResponse, ModelFacts, NodeState, NotifyChannelStatus, Onboarding, OnboardingPatch, Preflight, Problem, RecipesView, RecommendationsView, RunStatus, Serve, ServeCreate } from './types';
 
 export type ApiErrorKind = 'unauthorized' | 'unreachable' | 'server' | 'client';
 
@@ -139,7 +139,7 @@ export const api = {
   /** Always 200 from this console: `authenticated: false` when signed out (older consoles answered 401, which
    *  throws ApiError('unauthorized')). `first_run`: nobody has signed in to this console yet. */
   me: (signal?: AbortSignal) =>
-    request<{ authenticated?: boolean; auth_required?: boolean; demo?: boolean; first_run?: boolean }>('/api/v1/auth/me', signal ? { signal } : undefined),
+    request<{ authenticated?: boolean; auth_required?: boolean; demo?: boolean; first_run?: boolean; scope?: 'full' | 'bench' }>('/api/v1/auth/me', signal ? { signal } : undefined),
   login: (token: string, signal?: AbortSignal) => request<unknown>('/api/v1/auth/login', { ...json({ token }), ...(signal ? { signal } : {}) }),
   logout: () => request<unknown>('/api/v1/auth/logout', { method: 'POST' }),
   /** Ask the console to reconnect to a node now instead of waiting for its backoff. */
@@ -157,7 +157,7 @@ export const api = {
       }).toString()}`,
       signal ? { signal } : undefined,
     ),
-  events: (limit = 500, signal?: AbortSignal) => request<Event[]>(`/api/v1/events?${query({ limit: String(limit) })}`, signal ? { signal } : undefined),
+  events: (limit = 500, signal?: AbortSignal) => request<Event[]>(`/api/v1/events?${query({ limit: String(limit), include_open: 'true' })}`, signal ? { signal } : undefined),
   ack: (id: number) => request<Event>(`/api/v1/events/${id}/ack`, { method: 'POST' }),
   rules: () => request<AlertRule[]>('/api/v1/alerts/rules'),
   rulesStatus: () => request<AlertRulesStatus>('/api/v1/alerts/rules/status'),
@@ -169,12 +169,15 @@ export const api = {
   putSettings: (s: ConsoleSettings) => request<ConsoleSettings>('/api/v1/settings', json(s, 'PUT')),
   /** Merge a patch into the console's first-run state. The same patch twice gives the same row. */
   updateOnboarding: (patch: OnboardingPatch) => request<Onboarding>('/api/v1/onboarding', json(patch, 'PUT')),
+  guideFacts: () => request<GuideFacts>('/api/v1/onboarding/facts'),
   /** Irreversible: deletes the node's stored history (the console requires the explicit confirm body). */
   clearHistory: (node: string) =>
     request<{ ok: boolean; demo?: boolean }>(`/api/v1/history?${query({ node })}`, json({ confirm: 'DELETE' }, 'DELETE')),
   /** The console reads the public repo from huggingface.co, so this call leaves the LAN. */
   fitLookup: (repo: string) => request<ModelFacts>(`/api/v1/fit/lookup?${query({ repo })}`),
   fitEstimate: (body: FitRequest) => request<FitResponse>('/api/v1/fit/estimate', json(body)),
+  fitPlan: (body: CapacityRequest, signal?: AbortSignal) =>
+    request<CodingPlan>('/api/v1/fit/plan', { ...json(body), ...(signal ? { signal } : {}), timeoutMs: 6000, idempotent: false }),
 };
 
 export interface BenchRunFilters {
@@ -188,12 +191,12 @@ const benchRun = (id: string) => `/api/v1/bench/runs/${encodeURIComponent(id)}`;
 
 /** Benchmark suite (used only by the lazy benchmarks chunk). */
 export const benchApi = {
-  catalog: () => request<BenchSpec[]>('/api/v1/bench/catalog'),
+  catalog: (signal?: AbortSignal) => request<BenchSpec[]>('/api/v1/bench/catalog', signal ? { signal } : undefined),
   runs: (f: BenchRunFilters = {}) => {
     const q = query(Object.fromEntries(Object.entries(f).filter(([, v]) => v !== undefined && v !== '').map(([k, v]) => [k, String(v)])));
     return request<BenchRun[]>(`/api/v1/bench/runs${q ? `?${q}` : ''}`);
   },
-  run: (id: string) => request<BenchRun>(benchRun(id)),
+  run: (id: string, signal?: AbortSignal) => request<BenchRun>(benchRun(id), signal ? { signal } : undefined),
   /** `confirm` must be true: the console refuses (400) otherwise. */
   create: (body: BenchCreate) => request<BenchRun>('/api/v1/bench/runs', json(body)),
   cancel: (id: string) => request<unknown>(`${benchRun(id)}/cancel`, { method: 'POST' }),

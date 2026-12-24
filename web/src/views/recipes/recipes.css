@@ -138,6 +138,7 @@
   min-width: 0;
 }
 .serve__endpoint .btn { text-decoration: none; }
+.serve__endpoint .ds-select { max-width: min(100%, 18rem); }
 .serve__address {
   flex: 1 1 16rem;
   min-width: 0;

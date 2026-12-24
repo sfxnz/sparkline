@@ -1,9 +1,9 @@
 // Data for the benchmark screens: the catalog, the run list, a single run (stream first, REST to fill in and as a
 // fallback while the stream is quiet), and the optimistic start of a run.
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, benchApi, problemOf } from '../../lib/api';
 import type { BenchRun, BenchSpec, Problem } from '../../lib/types';
-import { MAX_RUNS, useBench } from '../../store/bench';
+import { MAX_RUNS, mergeRun, onRunEvicted, useBench } from '../../store/bench';
 import { serverNow } from '../../store/cluster';
 import { useConnection } from '../../store/connection';
 import { onSessionChange } from '../../store/session';
@@ -180,27 +180,28 @@ export function useRunList(): { state: 'loading' | 'ready' | 'error'; problem: P
 // ------------------------------------------------------------------------------------------------ one run
 
 const POLL_MS = 3_000;
+type RunDetail = { id: string; evicted?: BenchRun; missing?: Problem; gone?: boolean };
 
 /**
  * A run from the store, fetched in full on open (the list omits per-node states) and polled while it is active
  * and the stream has said nothing for a while (a dropped socket must not freeze the progress bar).
  */
 export function useRun(id: string): { run: BenchRun | undefined; missing: Problem | null; gone: boolean; refetch: () => void } {
-  const run = useBench((s) => s.runs[id]);
-  const [errState, setErrState] = useState<{ id: string; missing: Problem | null; gone: boolean }>({ id, missing: null, gone: false });
-  const [nonce, setNonce] = useState(0);
-
-  const missing = errState.id === id ? errState.missing : null;
-  const gone = errState.id === id ? errState.gone : false;
+  const cached = useBench((s) => s.runs[id]);
+  const [loaded, setDetail] = useState<RunDetail>({ id });
+  const detail: RunDetail = loaded.id === id ? loaded : { id };
+  if (detail !== loaded) setDetail(detail);
+  const run = detail.gone ? undefined : cached ?? detail.evicted;
+  const reload = useRef<() => void>(undefined);
   const pending = id.startsWith(PENDING_PREFIX);
-  // Stop polling immediately once the console reports 404 (gone).
-  const active = !gone && (run ? isActive(run.status) : true);
 
   useEffect(() => {
-    if (pending || gone) return;
+    if (pending) return;
     let cancelled = false;
+    let request = 0;
+    let fetching = false;
     let lastSeen = Date.now();
-    let lastRun = useBench.getState().runs[id];
+    let current = useBench.getState().runs[id];
     let timer: ReturnType<typeof setInterval> | null = null;
 
     const stopTimer = () => {
@@ -211,63 +212,95 @@ export function useRun(id: string): { run: BenchRun | undefined; missing: Proble
     };
 
     const fetchOnce = () => {
+      if (cancelled) return;
+      const token = ++request;
+      fetching = true;
+      const before = current;
       benchApi.run(id).then(
         (r) => {
-          if (cancelled) return;
-          setErrState({ id, missing: null, gone: false });
-          useBench.getState().upsert(r);
+          if (cancelled || request !== token) return;
+          fetching = false;
+          // A terminal frame may be the first update we see, overtaking a GET for the still
+          // running benchmark. Read the recorded telemetry once it is available.
+          if (current && current !== before && !isActive(current.status) && isActive(r.status)) {
+            fetchOnce();
+            return;
+          }
+          // An intervening stream frame may include a new baseline flag. Keep its newer
+          // values, filling in the full response's node state and recorded telemetry.
+          const next = current && current !== before ? mergeRun(r, current) : mergeRun(current, r);
+          current = next;
+          useBench.getState().upsert(next);
         },
         (e: unknown) => {
-          if (cancelled) return;
+          if (cancelled || request !== token) return;
+          fetching = false;
           if (e instanceof ApiError && e.status === 404) {
-            stopTimer();
             useBench.getState().remove(id);
-            setErrState({
-              id,
-              gone: true,
-              missing: {
-                message: 'This benchmark run no longer exists',
-                cause: 'It was deleted, or the link is from another console.',
-                fix: 'Open the history to pick another run.',
-              },
-            });
-          } else if (!useBench.getState().runs[id]) {
-            setErrState({ id, gone: false, missing: problemOf(e, 'load this benchmark run') });
+          } else if (!current) {
+            setDetail({ id, missing: problemOf(e, 'load this benchmark run') });
           }
         },
       );
     };
 
-    fetchOnce();
-    if (!active) return () => { cancelled = true; };
-
-    const unsub = useBench.subscribe((s) => {
-      if (s.runs[id] !== lastRun) {
-        lastRun = s.runs[id];
-        lastSeen = Date.now();
+    const receive = (next: BenchRun) => {
+      const wasActive = current && isActive(current.status);
+      current = next;
+      lastSeen = Date.now();
+      if (!isActive(next.status)) {
+        stopTimer();
+        // A stream completion needs a final full read. A completed GET already has it.
+        if (wasActive) fetchOnce();
+      }
+    };
+    const unsub = useBench.subscribe((s, prev) => {
+      const next = s.runs[id];
+      if (!cancelled && next && next !== prev.runs[id]) receive(next);
+    });
+    const unwatch = onRunEvicted(id, (next) => {
+      if (cancelled) return;
+      if (next) {
+        const evicted = current === next ? next : mergeRun(current, next);
+        receive(evicted);
+        setDetail({ id, evicted });
+      } else {
+        cancelled = true;
+        stopTimer();
+        setDetail({ id, gone: true, missing: {
+          message: 'This benchmark run no longer exists',
+          cause: 'It was deleted, or the link is from another console.',
+          fix: 'Open the history to pick another run.',
+        } });
       }
     });
 
-    timer = setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
-      const st = useConnection.getState().status;
-      if (st === 'offline' || st === 'unauthorized') return;
-      if (Date.now() - lastSeen >= POLL_MS) fetchOnce();
-    }, POLL_MS);
+    reload.current = fetchOnce;
+    fetchOnce();
+    if (!current || isActive(current.status)) {
+      timer = setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
+        const st = useConnection.getState().status;
+        if (st === 'offline' || st === 'unauthorized') return;
+        if (!fetching && Date.now() - lastSeen >= POLL_MS) fetchOnce();
+      }, POLL_MS);
+    }
 
     return () => {
       cancelled = true;
+      reload.current = undefined;
       stopTimer();
       unsub();
+      unwatch();
     };
-  }, [id, pending, active, gone, nonce]);
+  }, [id, pending]);
 
   const refetch = useCallback(() => {
-    setErrState({ id, missing: null, gone: false });
-    setNonce((n) => n + 1);
-  }, [id]);
+    setDetail((prev) => prev.missing && !prev.gone ? { id: prev.id } : prev);
+    reload.current?.();
+  }, []);
 
-  return { run, missing: run ? null : missing, gone: !run && (gone || pending), refetch };
+  return { run, missing: run ? null : detail.missing ?? null, gone: !run && (!!detail.gone || pending), refetch };
 }
 
 // ------------------------------------------------------------------------------------------------ start a run

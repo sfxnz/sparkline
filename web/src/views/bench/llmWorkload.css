@@ -1,0 +1,29 @@
+.bench-llm {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+}
+.bench-llm__fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: var(--space-3);
+}
+.bench-llm__fields .ds-select { width: 100%; }
+.bench-llm__plan {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  background: var(--fill-1);
+  color: var(--text-2);
+  font-size: var(--fs-footnote);
+  line-height: var(--lh-footnote);
+}
+.bench-llm__plan strong {
+  color: var(--text-1);
+  font-size: var(--fs-callout);
+  font-weight: 600;
+}
+.bench-llm__plan p { margin: 0; }
+.bench-llm__origin, .bench-config .bench-review__param { overflow-wrap: anywhere; }
+.bench-config__body[role='region'] { scroll-margin-block-start: var(--space-4); }

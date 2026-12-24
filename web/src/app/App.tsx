@@ -12,7 +12,7 @@ import { useConnection } from '../store/connection';
 import { usePrefs, watchSystemTheme } from '../store/prefs';
 import { startSession } from '../store/session';
 import { confirmDiscardIfDirty, useUi } from '../store/ui';
-import { Login, Wall, documentTitle, paths, saveReturnPath, takeReturnPath } from './routes';
+import { BenchmarkCard, Login, Wall, documentTitle, paths, saveReturnPath, takeReturnPath } from './routes';
 import { Shell } from './Shell';
 import { ShortcutsHelp } from './ShortcutsHelp';
 
@@ -244,6 +244,7 @@ export function App() {
               <Switch>
                 <Route path="/login" component={Login} />
                 <Route path="/wall" component={Wall} />
+                <Route path="/benchmarks/runs/:id/card" component={BenchmarkCard} />
                 <Route>
                   <Shell />
                 </Route>

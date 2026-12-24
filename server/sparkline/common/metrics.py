@@ -6,10 +6,10 @@ omitted so unsupported metrics never masquerade as 0.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import NamedTuple
 
-from .schema import Sample
+from .schema import ModelServerSample, Sample
 
 # Keys whose rollup keeps the last value in a bucket instead of the average (monotonic counters).
 COUNTER_KEYS_SUFFIX = (".energy_j",)
@@ -17,6 +17,26 @@ COUNTER_KEYS_SUFFIX = (".energy_j",)
 BITMASK_KEYS_SUFFIX = (".throttle_mask",)
 # Per-interval event counts (new errors/drops in that tick): a bucket keeps their sum, so totals stay exact.
 SUM_KEYS_SUFFIX = (".errors", ".drops")
+# The model-server poller normally refreshes its snapshot every two seconds.
+LLM_MAX_AGE_S = 10.0
+
+
+def current_model_servers(s: Sample) -> Iterator[ModelServerSample]:
+    """Keep poll errors and frozen snapshots out of history, alerts and Prometheus.
+
+    Both timestamps come from the agent. A poll can complete just after a tick starts, and
+    older samples can lack the poll timestamp. A down or loading server still reports its
+    current availability even when its last successful scrape was a long time ago.
+    """
+    if "llm" in s.errors:
+        return
+    for srv in s.llm or ():
+        if (
+            srv.state in ("down", "loading")
+            or srv.scraped_ts is None
+            or abs(s.ts - srv.scraped_ts) <= LLM_MAX_AGE_S
+        ):
+            yield srv
 
 
 def _total(values: list[float]) -> float:
@@ -128,7 +148,11 @@ def flatten(s: Sample) -> dict[str, float]:
     for t in s.temps:
         put(f"temp.{t.id}", t.c)
 
-    for srv in s.llm or []:
+    for srv in current_model_servers(s):
+        if srv.state in ("down", "loading"):
+            if srv.values.get("up") == 0:
+                put(f"llm.{srv.port}.up", 0)
+            continue
         for name, value in srv.values.items():
             put(f"llm.{srv.port}.{name}", value)
 

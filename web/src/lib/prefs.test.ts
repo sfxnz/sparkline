@@ -39,7 +39,7 @@ describe('cross-tab prefs storage sync, dir, and URL helpers', () => {
     localStorage.clear();
     document.documentElement.removeAttribute('dir');
     document.documentElement.removeAttribute('data-reduce-transparency');
-    usePrefs.setState({ ...DEFAULT_PREFS, dir: undefined });
+    usePrefs.setState({ ...DEFAULT_PREFS, dir: undefined, capacityTargets: undefined });
   });
 
   it('syncs store state and document attributes when another tab updates localStorage', () => {
@@ -73,5 +73,19 @@ describe('cross-tab prefs storage sync, dir, and URL helpers', () => {
     expect(updateSearchParams({ range: '1h', status: null }, '?node=spark1&status=failed')).toBe('?node=spark1&range=1h');
     applyPrefsToDocument({ ...DEFAULT_PREFS, theme: 'dark', dir: 'ltr' });
     expect(document.documentElement.getAttribute('dir')).toBe('ltr');
+  });
+
+  it('keeps valid capacity targets across unrelated changes and drops invalid or cleared targets', () => {
+    const capacityTargets = { firstTokenMs: 800, decodeRate: 15.5, failurePct: 0.5 };
+    usePrefs.getState().set({ capacityTargets });
+    usePrefs.getState().set({ theme: 'dark' });
+    expect(loadPrefs().capacityTargets).toEqual(capacityTargets);
+    for (const invalid of [{ failurePct: 101 }, { firstTokenMs: 0 }, { decodeRate: '15.5' }, { firstTokenMs: null }, { decodeRate: -2 }]) {
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ capacityTargets: { ...capacityTargets, ...invalid } }));
+      expect(loadPrefs().capacityTargets).toBeUndefined();
+    }
+    localStorage.clear();
+    window.dispatchEvent(new StorageEvent('storage', { key: null }));
+    expect(usePrefs.getState().capacityTargets).toBeUndefined();
   });
 });

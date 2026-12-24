@@ -21,6 +21,7 @@ from sparkline.agent.collectors.prom import (
     pick_namespace,
     reduce_scrape,
 )
+from sparkline.common.metrics import LLM_MAX_AGE_S
 from sparkline.common.schema import LLM_FIELDS
 
 FIXTURES = Path(__file__).parent / "fixtures" / "agent" / "llm"
@@ -110,7 +111,7 @@ def test_a_server_with_its_own_prefix_reports_every_field_and_its_identity():
     s = scrape(ACMESERVE)
     assert s.present == frozenset(LLM_FIELDS) - {"up"}
     assert s.gauges == {"running": 2, "waiting": 1, "kv_cache_pct": 50, "mem_bytes": 68719476736}
-    assert s.counters == {"gen_tps": 21000, "prompt_tps": 400000, "preempt_per_s": 3}
+    assert s.counters == {"gen_tps": 21000, "prompt_tps": 400000, "preempt_per_s": 3, "failures_per_s": 2}
     assert (s.info["version"], s.info["model"]) == ("0.0.0", "example-model")
     assert s.started_ts == 1700000000 and s.sleeping is False
 
@@ -163,7 +164,7 @@ def test_vllm_is_asleep_when_its_awake_series_is_zero():
 
 def test_sglang_reads_its_own_names_and_reports_no_memory_or_preemption():
     s = scrape(FROM_DOCUMENTATION["sglang"])
-    assert s.present == frozenset(LLM_FIELDS) - {"up", "mem_bytes", "preempt_per_s"}
+    assert s.present == frozenset(LLM_FIELDS) - {"up", "mem_bytes", "preempt_per_s", "failures_per_s"}
     assert s.gauges == {"running": 2, "waiting": 5, "kv_cache_pct": pytest.approx(28.0)}
 
 
@@ -179,8 +180,57 @@ def test_one_scrape_gives_gauges_and_no_rate_or_quantile():
 
 def test_an_idle_server_has_a_rate_of_zero_and_no_first_token_time():
     got = readings(ACMESERVE, ACMESERVE, ACMESERVE)
-    assert (got["gen_tps"], got["prompt_tps"], got["preempt_per_s"]) == (0, 0, 0)
+    assert (got["gen_tps"], got["prompt_tps"], got["preempt_per_s"], got["failures_per_s"]) == (0, 0, 0, 0)
     assert "ttft_p50_s" not in got and "ttft_p95_s" not in got
+
+
+def errors(*counts: int) -> str:
+    return "vllm:num_requests_running 2\n" + "".join(
+        f'vllm:request_success_total{{engine="{i}",finished_reason="error"}} {count}\n'
+        for i, count in enumerate(counts)
+    )
+
+
+def test_only_explicit_server_errors_count_and_missing_error_series_stay_unknown():
+    ordinary = "".join(
+        f'vllm:request_success_total{{finished_reason="{reason}"}} 300\n'
+        for reason in ("abort", "length", "stop", "repetition")
+    )
+    old = errors() + ordinary
+    assert "failures_per_s" not in scrape(old).present
+    assert "failures_per_s" not in readings(old, old)
+    assert "failures_per_s" in scrape(errors(0)).present
+    assert "failures_per_s" not in readings(errors(0))
+    assert readings(errors(1, 2), errors(2, 4) + ordinary)["failures_per_s"] == 1.5
+    assert readings(errors(0), errors(0) + ordinary)["failures_per_s"] == 0
+    assert readings(errors(0), errors(0), errors(1), every_s=5)["failures_per_s"] == 0.1
+
+
+def test_rates_ignore_label_order_and_relearn_after_a_changed_engine_or_a_gap():
+    ordered = errors(1).replace('engine="0",finished_reason="error"', 'finished_reason="error",engine="0"')
+    assert readings(errors(0), ordered)["failures_per_s"] == 0.5
+    assert "failures_per_s" not in readings(errors(0), errors(0, 1000))
+    assert readings(errors(0), errors(0, 1000), errors(2, 1001))["failures_per_s"] == 1.5
+    assert "failures_per_s" not in readings(errors(100), errors(), errors(1))
+    assert readings(errors(100), errors(), errors(1), errors(2))["failures_per_s"] == 0.5
+    assert "failures_per_s" not in readings(errors(10, 0), errors(0, 20))  # a reset hidden by the sum
+    assert readings(errors(10, 0), errors(0, 20), errors(1, 20))["failures_per_s"] == 0.5
+
+
+def test_sustained_collection_keeps_the_full_window_without_retaining_older_series_labels():
+    window = Window()
+    for t in range(0, 200, 2):
+        window.push(scrape(errors(t, 2 * t) + ttft("one", t), t))
+    assert len(window.scrapes) == 31
+    assert [s.t for s in window.scrapes if s.counter_series] == [198]
+    assert window.derive()["failures_per_s"] == 3
+    assert window.derive()["ttft_p95_s"] == 0.475
+
+
+@pytest.mark.parametrize("bad", [errors(-1), errors(1) + errors(2)])
+def test_malformed_error_counters_do_not_become_rates(bad):
+    assert "failures_per_s" not in readings(errors(0), bad)
+    assert "failures_per_s" not in readings(bad, errors(1))
 
 
 def with_first_tokens(text: str, at_most_half_a_second: int, at_most_five: int) -> str:
@@ -208,6 +258,51 @@ def test_first_token_quantiles_come_from_the_requests_of_the_last_minute_only():
     window.push(scrape(busy, 2.0))
     window.push(scrape(busy, 70.0))
     assert "ttft_p50_s" not in window.derive()
+
+
+def ttft(model: str, total: int, bounds: tuple[str, ...] = ("0.5", "+Inf")) -> str:
+    return "".join(
+        f'vllm:time_to_first_token_seconds_bucket{{model_name="{model}",le="{le}"}} {total}\n'
+        for le in bounds
+    )
+
+
+def test_a_stalled_poller_cannot_revive_latency_observations_after_expiry():
+    window = Window()
+    window.push(scrape(errors(0) + ttft("model", 0), 0))
+    window.push(scrape(errors(1) + ttft("model", 1), LLM_MAX_AGE_S))
+    assert window.derive()["ttft_p95_s"] == 0.475
+    assert window.derive()["failures_per_s"] == 0.1
+
+    after_gap = 2 * LLM_MAX_AGE_S + 0.01
+    window.push(scrape(errors(2) + ttft("model", 1), after_gap))
+    assert window.derive() == {"running": 2}
+    window.push(scrape(errors(2) + ttft("model", 1), after_gap + 2))
+    assert window.derive() == {"running": 2, "failures_per_s": 0}
+    window.push(scrape(errors(3) + ttft("model", 2), after_gap + 4))
+    assert window.derive()["ttft_p95_s"] == 0.475
+    assert window.derive()["failures_per_s"] == 0.25
+
+
+def test_latency_restarts_after_a_missing_histogram_even_when_bounds_change_while_absent():
+    start = ttft("one", 5)
+    gap = errors(3)
+    bounds = ("0.5", "1", "+Inf")
+    for layout in (bounds, ("0.5", "+Inf")):
+        new = ttft("one", 20, layout)
+        assert readings(start, gap, new) == {}
+        assert readings(start, gap, new, ttft("one", 21, layout))["ttft_p95_s"] == 0.475
+    assert readings(start, ttft("another", 10)) == {}
+    assert readings(start, ttft("one", 6) + ttft("another", 10)) == {}
+
+
+def test_latency_rejects_partial_engine_histograms_and_inconsistent_cumulative_deltas():
+    good = ttft("one", 2)
+    partial = ttft("another", 3, ("1", "+Inf"))
+    assert scrape(good + partial).histograms == {}
+    assert scrape(ttft("one", 0, ("0.5",))).histograms == {}
+    assert scrape(ttft("one", 0, ("NaN", "+Inf"))).histograms == {}
+    assert histogram_quantile(0.95, ((0.5, 10.0), (math.inf, 5.0))) is None
 
 
 def test_a_rate_covers_the_last_ten_seconds():

@@ -77,6 +77,7 @@ test('wrong token shows a helpful error', async ({ page }) => {
 
 test('with a console: hello populates the sidebar and the indicator goes Live', async ({ page }) => {
   const now = Date.now() / 1000;
+  await noBackend(page);
   await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: { ok: true } }));
   await page.route('**/api/v1/live**', (route) => route.fulfill({ status: 404, body: '' }));
   await page.routeWebSocket('**/api/v1/stream', (ws) => {

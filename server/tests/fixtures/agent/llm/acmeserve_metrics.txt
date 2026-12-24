@@ -18,6 +18,7 @@ acmeserve:prompt_tokens_total 400000
 acmeserve:cached_prompt_tokens_total 90000
 # HELP acmeserve:preemptions_total Requests paused to make room for another.
 acmeserve:preemptions_total 3
+acmeserve:request_success_total{finished_reason="error"} 2
 # HELP acmeserve:time_to_first_token_seconds Wait before the first output token.
 acmeserve:time_to_first_token_seconds_bucket{le="0.25"} 10
 acmeserve:time_to_first_token_seconds_bucket{le="0.5"} 20

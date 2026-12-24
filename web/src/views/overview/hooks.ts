@@ -2,7 +2,6 @@
 // on connect), so an offline node still shows its last known values after a reload. Re-exports shared live primitives
 // for compatibility with guide/ and tests while narrowing cluster subscriptions to primitive keys.
 import { useEffect, useMemo, useState, type RefObject } from 'react';
-import { useShallow } from 'zustand/react/shallow';
 import { gapAcross, type NotReported } from '../../lib/capabilities';
 import { gpuCountText, gpuSetGap, nodeGpuKey, nodeTotalGap, totalFrom } from '../../lib/gpu';
 import { guideStage, isNewNode } from '../../lib/onboarding';
@@ -10,7 +9,7 @@ import type { HistoryResponse, NodeInfo, NodeState } from '../../lib/types';
 import { quietGpusOf, silentForOf, useLiveConditions } from '../../store/attention';
 import { useCluster } from '../../store/cluster';
 import { useConnection } from '../../store/connection';
-import { openAlerts, useEvents } from '../../store/events';
+import { useOpenAlerts } from '../../store/events';
 import { liveStore } from '../../store/live';
 import { energyKeys, gpuStops, sameStops, sumCounters, type GpuStop } from '../shared/energy';
 import {
@@ -114,8 +113,8 @@ export function useClusterHealth(): Health & { welcome: string | null } {
     return order.filter((id) => nodes[id]?.status !== 'online');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [order, stateKey]);
-  const alerts = useEvents(useShallow((s) => openAlertCounts(s.events, notLiveIds)));
-  const open = useEvents(useShallow((s) => openAlerts(s.events)));
+  const open = useOpenAlerts();
+  const alerts = openAlertCounts(open, notLiveIds);
   const conditions = useLiveConditions(order);
   const firstVisit = useCluster((s) => guideStage(s.onboarding) === 'first');
   const nodes = useCluster.getState().nodes;

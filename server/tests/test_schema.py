@@ -117,6 +117,26 @@ def test_a_model_server_with_only_a_port_and_an_adapter_reads_with_no_reading():
     assert (server.state, server.values, server.reports, server.models) == ("ready", {}, [], [])
 
 
+def test_a_legacy_model_label_stays_unverified_after_console_serialization():
+    # Two different paths on a 0.5 server can be displayed under the same basename.
+    sample = json.loads(WEB_SAMPLE.read_text())
+    sample["llm"][0]["models"] = [
+        {"name": "model.gguf"},
+        {"name": "model.gguf"},
+        {"name": "weights.gguf", "id_shortened": True},
+        {"name": "lab/exact", "id_shortened": False},
+    ]
+    parsed = Sample.model_validate(sample)
+    models = json.loads(parsed.model_dump_json())["llm"][0]["models"]
+    assert [(m["name"], m["id_shortened"]) for m in models] == [
+        ("model.gguf", None),
+        ("model.gguf", None),
+        ("weights.gguf", True),
+        ("lab/exact", False),
+    ]
+    assert Sample.model_validate_json(parsed.model_dump_json()) == parsed
+
+
 def test_web_types_list_the_same_server_states():
     m = re.search(r"SERVER_STATES = \[([^\]]*)\] as const", WEB_TYPES.read_text())
     assert m, f"SERVER_STATES not found in {WEB_TYPES}"

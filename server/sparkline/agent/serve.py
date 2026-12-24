@@ -198,6 +198,7 @@ class _Serve:
     task: asyncio.Task[None] | None = None  # what drives it now: the start and the watch, or the stop
     unremoved: bool = False  # the last stop left its containers: the next stop says so, then tries again
     log_lines: deque[str] = field(default_factory=lambda: deque(maxlen=LOG_TAIL))
+    nodes: int | None = None  # known from the manifest at launch, absent in recovered Docker labels
 
 
 def _private(ip: str) -> bool:
@@ -327,7 +328,13 @@ class ServeRunner:
         phase = st.status
         assert phase != "stopped"
         self._coordinator.set_serve_state(
-            phase, owner=st.owner, repo=st.repo, serve_id=st.serve_id, step_phase=st.phase
+            phase,
+            owner=st.owner,
+            repo=st.repo,
+            serve_id=st.serve_id,
+            step_phase=st.phase,
+            port=st.port,
+            nodes=serve.nodes,
         )
 
     # -- what the routes call --------------------------------------------------------------------------
@@ -425,7 +432,7 @@ class ServeRunner:
                     phase=_phase("starting", steps[0], steps),
                     started_ts=time.time(),
                 )
-                serve = self._serve = _Serve(state, steps)
+                serve = self._serve = _Serve(state, steps, nodes=manifest.nodes)
                 self._sync_coordinator()
                 committed = True
                 serve.task = asyncio.create_task(self._drive(serve))

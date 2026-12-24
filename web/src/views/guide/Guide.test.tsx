@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { Router } from 'wouter';
 import { memoryLocation } from 'wouter/memory-location';
 import { mergeOnboarding } from '../../lib/onboarding';
-import type { ClusterState, NodeState, Onboarding, OnboardingPatch, Sample } from '../../lib/types';
+import type { ClusterState, GuideFacts, NodeState, Onboarding, OnboardingPatch, Sample } from '../../lib/types';
 import { useCluster } from '../../store/cluster';
 import { useConnection } from '../../store/connection';
 import { useGuideFacts } from '../../store/guide';
@@ -27,15 +27,17 @@ const cluster = (onboarding: Onboarding | undefined, nodes: NodeState[] = [node(
 });
 const first: Onboarding = { started: now, finished: null, reopened: false, seen: [] };
 
-/** A console: answers the two counts, and merges a PUT as the real one does. */
+const empty = { notify_channels: 0, tested_channels: 0, success_id: null, baseline_id: null };
+const complete = { notify_channels: 1, tested_channels: 1, success_id: 'r2', baseline_id: 'r1' };
+const factsUrl = '/api/v1/onboarding/facts';
+/** A console: reports verified outcomes and merges a PUT as the real one does. */
 let sent: OnboardingPatch[] = [];
-function consoleWith({ channels = 0, runs = 0 }: { channels?: number; runs?: number } = {}) {
+function consoleWith(facts: GuideFacts = empty) {
   sent = [];
   const json = (body: unknown) => Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } }));
   vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
     const url = typeof input === 'string' ? input : '';
-    if (url.startsWith('/api/v1/notify/channels')) return json(Array.from({ length: channels }, (_, i) => ({ name: `c${i}` })));
-    if (url.startsWith('/api/v1/bench/runs')) return json(Array.from({ length: runs }, (_, i) => ({ id: `r${i}` })));
+    if (url === factsUrl) return json(facts);
     if (url === '/api/v1/onboarding') {
       const patch = JSON.parse(init?.body as string) as OnboardingPatch;
       sent.push(patch);
@@ -63,7 +65,7 @@ beforeAll(() => {
 });
 beforeEach(() => {
   useConnection.setState({ status: 'live', everLive: true });
-  useGuideFacts.setState({ notifyChannels: null, benchRuns: null });
+  useGuideFacts.setState({ facts: null });
   useUi.setState({ guideWanted: false, guideLeft: null, paletteOpen: false });
   usePrefs.setState({ guideOpen: null });
   liveStore.removeNode('spark1');
@@ -76,7 +78,7 @@ describe('the guide follows the console', () => {
     show(first);
     const p = panel();
     expect(within(p).getByText(/^\w+ things Sparkline does\. Each one opens the real page, in any order\.$/)).toBeInTheDocument();
-    expect(within(p).getAllByRole('heading', { level: 3 }).map((h) => h.textContent)).toEqual(['Set up', 'Already on', 'Try it']);
+    expect(within(p).getAllByRole('heading', { level: 3 }).map((h) => h.textContent)).toEqual(['Set up', 'Measure', 'Try it']);
     expect(within(p).getAllByRole('listitem')).toHaveLength(ROWS);
     // spark1 has reported, so "Connect your nodes" is already done. Its nodes are on this page: it is not a link.
     expect(within(p).getByText('Connect your nodes').closest('.guide-tile')).toHaveTextContent(/Connect your nodes\s*\(done\)/);
@@ -86,7 +88,8 @@ describe('the guide follows the console', () => {
     expect(within(p).getByRole('link', { name: /^Recipes/ })).toHaveAttribute('href', '/recipes');
     expect(within(p).getAllByRole('link')).toHaveLength(ROWS - 1);
     expect(within(p).getByRole('img', { name: `1 of ${ROWS} done` })).toBeInTheDocument();
-    await waitFor(() => { expect(fetch).toHaveBeenCalledWith('/api/v1/notify/channels', expect.anything()); });
+    await waitFor(() => { expect(fetch).toHaveBeenCalledWith(factsUrl, expect.anything()); });
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it('is one line with the next step once the person has opened something', () => {
@@ -97,12 +100,11 @@ describe('the guide follows the console', () => {
     expect(screen.queryByRole('region', { name: 'Getting started' })).toBeNull();
   });
 
-  it('ticks a row the person has opened and moves "Next" on, whatever the cluster has', () => {
-    // No channel and no benchmark run on this console: the Alerts and Benchmarks pages were opened, and that counts.
+  it('moves past an explored task without claiming that setup succeeded', () => {
     show({ ...first, seen: ['notifications', 'benchmarks'] });
     const s = strip();
-    expect(s).toHaveAccessibleName(`Getting started, 3 of ${ROWS} done`);
-    expect(within(s).getByRole('link', { name: /Next\s*Model servers/ })).toBeInTheDocument();
+    expect(s).toHaveAccessibleName(`Getting started, 1 of ${ROWS} done`);
+    expect(within(s).getByRole('link', { name: /Next\s*Prometheus export/ })).toBeInTheDocument();
   });
 
   it('is gone once finished, with no entry in the sidebar and no chip', () => {
@@ -127,7 +129,7 @@ describe('the guide follows the console', () => {
   it('tags a row with what the cluster reports', async () => {
     show(first);
     act(() => {
-      liveStore.pushSample({ ...(sampleJson as unknown as Sample), node_id: 'spark1', ts: now });
+      liveStore.pushSample({ ...(sampleJson as unknown as Sample), node_id: 'spark1' });
       liveStore.flush();
     });
     const servers = (sampleJson as unknown as Sample).llm?.length ?? 0;
@@ -189,21 +191,30 @@ describe('what the person does is kept by the console', () => {
   });
 
   it('finishes itself when every row is done, with one quiet line', async () => {
-    // The console has a channel and a run. Every other row was opened.
-    consoleWith({ channels: 1, runs: 1 });
-    show({ ...first, seen: EVERY_ROW.filter((id) => id !== 'notifications' && id !== 'benchmarks') });
+    consoleWith(complete);
+    show({ ...first, seen: GUIDE_ITEMS.filter((item) => !item.stateOnly).map((i) => i.id) });
     await waitFor(() => { expect(sent).toEqual([{ finished: true }]); });
     expect(screen.getByRole('status')).toHaveTextContent('That is all of it. Getting started is put away. It stays in Settings and in Search (Ctrl K).');
     expect(screen.queryByRole('button', { name: 'Bring it back' })).toBeNull();
   });
 
-  it('finishes itself once every page has been opened, on a console with no channel and no run', async () => {
+  it('keeps setup tasks open after every page has been visited, until a verified result arrives', async () => {
     show({ ...first, seen: EVERY_ROW });
+    await waitFor(() => { expect(useGuideFacts.getState().facts).toEqual(empty); });
+    expect(sent).toEqual([]);
+    expect(strip()).toHaveAccessibleName(`Getting started, ${ROWS - 3} of ${ROWS} done`);
+    consoleWith({ ...complete, baseline_id: null });
+    act(() => { dispatch({ type: 'guide_changed' }); });
+    expect(await within(strip()).findByRole('link', { name: /Save a baseline/ })).toHaveAttribute('href', '/benchmarks/runs/r2#benchmark-results');
+    expect(sent).toEqual([]);
+    consoleWith(complete);
+    act(() => { dispatch({ type: 'guide_changed' }); });
     await waitFor(() => { expect(sent).toEqual([{ finished: true }]); });
     expect(screen.getByRole('status')).toHaveTextContent('That is all of it. Getting started is put away.');
   });
 
   it('does not finish itself before the console has answered what is done', async () => {
+    consoleWith(complete);
     const theConsole = vi.mocked(fetch).getMockImplementation();
     let answer = () => {};
     const asked = new Promise<void>((done) => { answer = done; });
@@ -211,13 +222,28 @@ describe('what the person does is kept by the console', () => {
     show({ ...first, seen: EVERY_ROW });
     await act(() => Promise.resolve());
     expect(strip()).toBeInTheDocument();
-    // The request for the two counts is shared by every test in this file: it ends with this one.
+    // One response unblocks all three guide surfaces.
     answer();
     await waitFor(() => { expect(sent).toEqual([{ finished: true }]); });
     await act(() => new Promise<void>((done) => { setTimeout(done, 0); }));
   });
 
+  it('discards stale verification if a baseline is removed while the shared request is in flight', async () => {
+    let resolve!: (value: Response) => void;
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise<Response>((done) => { resolve = done; }));
+    show({ ...first, seen: EVERY_ROW });
+    act(() => {
+      dispatch({ type: 'guide_changed' });
+      resolve(Response.json(complete));
+    });
+    await waitFor(() => { expect(useGuideFacts.getState().facts).toEqual(empty); });
+    expect(sent).toEqual([]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(strip()).toHaveAccessibleName(`Getting started, ${ROWS - 3} of ${ROWS} done`);
+  });
+
   it.each(['Settings', 'Search'])('a guide that finished itself comes back from %s and stays, every row ticked, until it is dismissed', async (from) => {
+    consoleWith(complete);
     const user = userEvent.setup();
     const loc = show({ ...first, seen: EVERY_ROW }, { path: '/settings' });
     await waitFor(() => { expect(sent).toEqual([{ finished: true }]); });
@@ -247,9 +273,10 @@ describe('what the person does is kept by the console', () => {
   });
 
   it('a guide brought back on another device is not put away by this one', async () => {
+    consoleWith(complete);
     show({ ...first, seen: EVERY_ROW, finished: now });
     act(() => { dispatch({ type: 'onboarding', onboarding: { ...first, seen: EVERY_ROW, reopened: true } }); });
-    await waitFor(() => { expect(useGuideFacts.getState().benchRuns).not.toBeNull(); });
+    await waitFor(() => { expect(useGuideFacts.getState().facts).toEqual(complete); });
     await act(() => new Promise<void>((done) => { setTimeout(done, 50); }));
     expect(sent).toEqual([]);
     // It is what the browser that asked shows: every row, ticked. This browser's own Collapse still makes it one line.
@@ -313,8 +340,7 @@ describe('the sidebar entry and the phone chip', () => {
     sent = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
       const url = typeof input === 'string' ? input : '';
-      if (url.startsWith('/api/v1/notify/channels')) return fail ? Promise.reject(new Error('offline')) : json([]);
-      if (url.startsWith('/api/v1/bench/runs')) return json([]);
+      if (url === factsUrl) return fail ? Promise.reject(new Error('offline')) : json(complete);
       if (url === '/api/v1/onboarding') {
         const patch = JSON.parse(init?.body as string) as OnboardingPatch;
         sent.push(patch);
@@ -324,8 +350,8 @@ describe('the sidebar entry and the phone chip', () => {
     });
 
     show({ ...first, seen: EVERY_ROW });
-    await waitFor(() => { expect(useGuideFacts.getState().benchRuns).toBe(0); });
-    expect(useGuideFacts.getState().notifyChannels).toBeNull();
+    await waitFor(() => { expect(fetch).toHaveBeenCalledWith(factsUrl, expect.anything()); });
+    expect(useGuideFacts.getState().facts).toBeNull();
     expect(sent).toEqual([]);
 
     fail = false;

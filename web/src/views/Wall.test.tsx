@@ -5,7 +5,7 @@ import { memoryLocation } from 'wouter/memory-location';
 import type { Event, NodeInfo, NodeState, Sample } from '../lib/types';
 import { useCluster } from '../store/cluster';
 import { useConnection } from '../store/connection';
-import { useEvents } from '../store/events';
+import { MAX_EVENTS, useEvents } from '../store/events';
 import { liveStore } from '../store/live';
 import { usePrefs } from '../store/prefs';
 import gb10Info from '../test/fixtures/platforms/gb10/info.json';
@@ -24,6 +24,7 @@ beforeAll(() => {
 
 afterEach(() => {
   cleanup();
+  useEvents.getState().replace([]);
   vi.useRealTimers();
   vi.restoreAllMocks();
   usePrefs.setState({ timeRange: 'live' });
@@ -211,6 +212,20 @@ describe('Wall landmarks, interactive AlertTicker, URL sync, and offline/stale t
     );
     expect(screen.getByText('No open alerts')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'View alerts' })).toHaveAttribute('href', '/alerts');
+  });
+
+  it('keeps the wall warning and ticker live when a queue alert leaves recent history', () => {
+    setupTwoNodes();
+    const waiting = alertEvent(1, { metric: 'llm.8000.waiting', title: 'Requests waiting on spark1' });
+    const recent = Array.from({ length: MAX_EVENTS }, (_, i) =>
+      alertEvent(i + 2, { ts: now, severity: 'info', kind: 'bench' }));
+    useEvents.getState().replace([...recent, waiting]);
+    render(<Router hook={memoryLocation({ path: '/wall' }).hook}><Wall /></Router>);
+    expect(screen.getByRole('link', { name: /Requests waiting on spark1/ })).toHaveAttribute('href', '/alerts?event=1');
+    expect(screen.getByRole('heading', { level: 1 })).not.toHaveTextContent(/healthy/i);
+    act(() => { useEvents.getState().receive({ ...waiting, resolved_ts: now }); });
+    expect(screen.getByText('No open alerts')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(/healthy/i);
   });
 
   it('supports interactive Prev/Next/Pause controls and /alerts?event= link in AlertTicker', async () => {

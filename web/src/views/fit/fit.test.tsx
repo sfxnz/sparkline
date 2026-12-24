@@ -1,3 +1,4 @@
+import { StrictMode } from 'react';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { FitRequest, FitResponse, ModelFacts, Sample } from '../../lib/types';
@@ -6,7 +7,7 @@ import { useConnection } from '../../store/connection';
 import { liveStore } from '../../store/live';
 import { useServes } from '../../store/serve';
 import Fit from '../Fit';
-import { EMPTY_DRAFT, fromLookup, headroomBar, maxContextOf, parseCount, parseSize, readFrom, toRequest, type Draft } from './model';
+import { EMPTY_DRAFT, fromLookup, headroomBar, maxContextOf, parseContext, parseCount, parseSize, readFrom, sameRequest, toRequest, type Draft } from './model';
 
 const GIB = 1024 ** 3;
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -87,6 +88,149 @@ describe('Will it fit', () => {
   it('exposes a semantic <h1> heading', () => {
     render(<Fit />);
     expect(screen.getByRole('heading', { level: 1, name: 'Will it fit?' })).toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: 'Concurrent streams' })).toHaveValue('1');
+  });
+
+  it('keeps verified hybrid state through a lookup, a size edit and a single-GPU estimate', async () => {
+    const user = userEvent.setup();
+    const hybrid = { attention_layers: 6, state_bytes_per_stream: 20_201_472 };
+    const model = { ...QWEN, repo: 'Qwen/Qwen3.5-0.8B', num_layers: 24, head_dim: 256, num_kv_heads: 2, max_context: 262144, hybrid };
+    const reply = { ...RESPONSE, estimate: { ...RESPONSE.estimate, state_bytes: hybrid.state_bytes_per_stream } };
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation((_, init) => Promise.resolve(json(init?.method === 'POST' ? reply : model)));
+    render(<Fit />);
+    await user.type(screen.getByRole('textbox', { name: 'Hugging Face repo' }), model.repo + '{Enter}');
+    await screen.findByText(/6 of 24 layers store KV/);
+    await user.click(screen.getByRole('button', { name: 'Enter a size' }));
+    await user.type(screen.getByRole('textbox', { name: 'Weights' }), '1');
+    await user.click(screen.getByRole('button', { name: 'Estimate' }));
+    const result = await screen.findByRole('region', { name: 'Result' });
+    expect(result).toHaveTextContent('6 KV layers plus 19.3 MiB of recurrent state across one stream');
+    const request = sent(spy);
+    expect(request.facts).toEqual({ ...model, weights_bytes: GIB, repo: null });
+    expect(sameRequest(request, { ...request, facts: { ...request.facts, hybrid: null } })).toBe(false);
+    for (const field of ['attention_layers', 'state_bytes_per_stream'] as const) {
+      expect(sameRequest(request, { ...request, facts: { ...request.facts, hybrid: { ...hybrid, [field]: 1 } } })).toBe(false);
+    }
+    await user.type(screen.getByRole('textbox', { name: 'Layers' }), '0');
+    expect(screen.queryByText(/6 of 24 layers store KV/)).toBeNull();
+    expect(result).toHaveTextContent('Inputs changed');
+  });
+
+  it('resolves a linked model in Strict Mode and discards a slow answer after the repo changes', async () => {
+    window.history.replaceState(null, '', '/fit?repo=slow%2Fmodel');
+    let resolve!: (response: Response) => void;
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementationOnce(() => new Promise<Response>((done) => { resolve = done; }))
+      .mockResolvedValueOnce(json(SHARDED));
+    render(<StrictMode><Fit /></StrictMode>);
+    await screen.findByRole('button', { name: /Looking up/ });
+    const input = screen.getByRole('textbox', { name: 'Hugging Face repo' });
+    const user = userEvent.setup();
+    await user.clear(input);
+    await user.type(input, 'some/sharded{Enter}');
+    expect(await screen.findByText('Filled in from some/sharded.')).toBeVisible();
+    await act(async () => { resolve(json(QWEN)); await Promise.resolve(); });
+    expect(input).toHaveValue('some/sharded');
+    expect(screen.getByText('Filled in from some/sharded.')).toBeVisible();
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  it('prefills an inference plan locally and retains the per-stream window through a lookup', async () => {
+    const user = userEvent.setup();
+    const spy = fakeConsole();
+    window.history.replaceState(null, '', '/fit?streams=8&context=131072');
+    render(<Fit />);
+    const streams = screen.getByRole('textbox', { name: 'Concurrent streams' });
+    expect(streams).toHaveValue('8');
+    expect(screen.getByRole('textbox', { name: 'Context length' })).toHaveValue('131072');
+    expect(screen.getByText(/1,048,576 total KV tokens/)).toBeInTheDocument();
+    expect(spy).not.toHaveBeenCalled();
+
+    await user.type(screen.getByRole('textbox', { name: 'Hugging Face repo' }), 'Qwen/Qwen3-8B{Enter}');
+    await screen.findByText('Filled in from Qwen/Qwen3-8B.');
+    await user.click(screen.getByRole('button', { name: 'Estimate' }));
+    expect(sent(spy)).toEqual({ facts: QWEN, streams: 8, context_tokens: 131072, kv_dtype: 'bf16' });
+    const result = await screen.findByRole('region', { name: 'Result' });
+    expect(result).toHaveTextContent('8 streams × 131,072 tokens each');
+    expect(result).toHaveTextContent("Context length exceeds this model's 40,960-token limit");
+    expect(result).toHaveTextContent(/fresh load/i);
+    expect(result).toHaveTextContent(/live KV cache/i);
+
+    await user.clear(streams);
+    await user.type(streams, '4');
+    expect(result).toHaveTextContent('Inputs changed since this estimate');
+    expect(result).toHaveTextContent('8 streams × 131,072 tokens each');
+    expect(screen.getByText(/524,288 total KV tokens/)).toBeInTheDocument();
+  });
+
+  it('sets exact binary context sizes for the coding presets and lets the user adjust both values', async () => {
+    const user = userEvent.setup();
+    const spy = fakeConsole();
+    render(<Fit />);
+    const context = screen.getByRole('textbox', { name: 'Context length' });
+    const streams = screen.getByRole('textbox', { name: 'Concurrent streams' });
+    await user.click(screen.getByRole('button', { name: '128K × 8 streams' }));
+    expect(context).toHaveValue('131072');
+    expect(streams).toHaveValue('8');
+    await user.click(screen.getByRole('button', { name: '256K × 8 streams' }));
+    expect(context).toHaveValue('262144');
+    expect(streams).toHaveValue('8');
+    expect(screen.getByText(/2,097,152 total KV tokens/)).toBeInTheDocument();
+    expect(spy).not.toHaveBeenCalled();
+
+    await user.clear(context);
+    await user.type(context, '32768');
+    await user.clear(streams);
+    await user.type(streams, '2');
+    await user.type(screen.getByRole('textbox', { name: 'Hugging Face repo' }), 'Qwen/Qwen3-8B{Enter}');
+    await screen.findByText('Filled in from Qwen/Qwen3-8B.');
+    await user.click(screen.getByRole('button', { name: 'Estimate' }));
+    expect(sent(spy)).toEqual({ facts: QWEN, streams: 2, context_tokens: 32768, kv_dtype: 'bf16' });
+    const result = await screen.findByRole('region', { name: 'Result' });
+    expect(result).toHaveTextContent('65,536 tokens across 2 streams');
+    expect(result).not.toHaveTextContent('Context length exceeds');
+  });
+
+  it.each([
+    ['128K', 131_072, '128K'],
+    ['256K', 262_144, '256K'],
+    ['128 k', 131_072, '128K'],
+  ] as const)('treats a typed %s like its coding preset in the selection, preview and request', async (text, tokens, preset) => {
+    const user = userEvent.setup();
+    const spy = fakeConsole();
+    window.history.replaceState(null, '', '/fit?streams=8&context=32k');
+    render(<Fit />);
+    const context = screen.getByRole('textbox', { name: 'Context length' });
+    expect(context).toHaveAccessibleDescription(/1K = 1,024 tokens/);
+    expect(screen.getByText(/262,144 total KV tokens/)).toBeVisible();
+    await user.clear(context);
+    await user.type(context, text);
+    const button = screen.getByRole('button', { name: preset + ' × 8 streams' });
+    expect(button).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText(/total KV tokens/)).toHaveTextContent((8 * tokens).toLocaleString('en') + ' total KV tokens');
+    await user.type(screen.getByRole('textbox', { name: 'Hugging Face repo' }), 'Qwen/Qwen3-8B{Enter}');
+    await screen.findByText('Filled in from Qwen/Qwen3-8B.');
+    expect(context).toHaveAccessibleDescription(/1K = 1,024 tokens.*More than this model supports/);
+    await user.click(screen.getByRole('button', { name: 'Estimate' }));
+    const result = await screen.findByRole('region', { name: 'Result' });
+    expect(sent(spy)).toMatchObject({ streams: 8, context_tokens: tokens });
+    await user.click(button);
+    expect(context).toHaveValue(String(tokens));
+    expect(result).not.toHaveTextContent('Inputs changed');
+  });
+
+  it('keeps an invalid linked stream count visible for correction and blocks the estimate', async () => {
+    const user = userEvent.setup();
+    const spy = fakeConsole();
+    window.history.replaceState(null, '', '/fit?streams=33&context=131072');
+    render(<Fit />);
+    const streams = screen.getByRole('textbox', { name: 'Concurrent streams' });
+    expect(streams).toHaveValue('33');
+    expect(spy).not.toHaveBeenCalled();
+    await user.type(screen.getByRole('textbox', { name: 'Hugging Face repo' }), 'Qwen/Qwen3-8B{Enter}');
+    await screen.findByText('Filled in from Qwen/Qwen3-8B.');
+    await user.click(screen.getByRole('button', { name: 'Estimate' }));
+    expect(streams).toHaveAttribute('aria-invalid', 'true');
+    expect(spy).toHaveBeenCalledTimes(1);
   });
 
   it('looks a repo up, estimates it and shows a verdict for every node', async () => {
@@ -709,9 +853,13 @@ describe('Will it fit', () => {
     expect(row('ws1').getByText('198% of budget')).toBeInTheDocument();
   });
 
-  it('offers quick-fill presets from active running ModelServers', async () => {
+  it.each([
+    ['/fit', '16384'],
+    ['/fit?streams=8&context=131072', '131072'],
+  ])('offers quick-fill from active ModelServers and preserves an explicit context at %s', async (path, expected) => {
     const user = userEvent.setup();
     fakeConsole();
+    window.history.replaceState(null, '', path);
     const sample: Sample = {
       node_id: 'spark1',
       ts: 1000,
@@ -733,7 +881,12 @@ describe('Will it fit', () => {
           version: '0.8',
           prefix: null,
           state: 'ready',
-          models: [{ name: 'Qwen/Qwen3-8B', context_len: 16384, size_bytes: null, vram_bytes: null, expires_ts: null }],
+          models: [
+            { name: 'Qwen/Qwen3-8B', id_shortened: false, context_len: 16384, size_bytes: null, vram_bytes: null, expires_ts: null },
+            { name: 'lab/legacy', context_len: null, size_bytes: null, vram_bytes: null, expires_ts: null },
+            { name: 'lab/unknown', id_shortened: null, context_len: null, size_bytes: null, vram_bytes: null, expires_ts: null },
+            { name: 'lab/clipped', id_shortened: true, context_len: null, size_bytes: null, vram_bytes: null, expires_ts: null },
+          ],
           values: {},
           reports: [],
           mem_source: null,
@@ -753,19 +906,50 @@ describe('Will it fit', () => {
     render(<Fit />);
     const presetBtn = screen.getByRole('button', { name: /Qwen\/Qwen3-8B/ });
     expect(presetBtn).toHaveTextContent('Running on spark1');
+    expect(screen.queryByRole('button', { name: /lab\/(legacy|unknown|clipped)/ })).toBeNull();
     await user.click(presetBtn);
     expect(await screen.findByText('Filled in from Qwen/Qwen3-8B.')).toBeInTheDocument();
-    expect(screen.getByRole('textbox', { name: 'Context length' })).toHaveValue('16384');
+    expect(screen.getByRole('textbox', { name: 'Context length' })).toHaveValue(expected);
   });
 });
 
 describe('fit form model', () => {
+  it('accepts only whole stream counts in range and omits the default from the wire', () => {
+    const draft = fromLookup(EMPTY_DRAFT, 'Qwen/Qwen3-8B', QWEN);
+    for (const streams of ['', '0', '33', '-1', '1.5', '0.008K', '8e0']) {
+      expect(toRequest({ ...draft, streams })).toEqual({ ok: false, errors: { streams: 'Enter a whole number from 1 to 32' } });
+    }
+    const one = { facts: QWEN, context_tokens: 32768, kv_dtype: 'bf16' } as const;
+    expect(toRequest(draft)).toEqual({ ok: true, request: one });
+    expect(toRequest({ ...draft, streams: '32' })).toEqual({ ok: true, request: { ...one, streams: 32 } });
+    expect(sameRequest(one, { ...one, streams: 1 })).toBe(true);
+    expect(sameRequest(one, { ...one, streams: 2 })).toBe(false);
+    expect(toRequest({ ...draft, streams: '2', context: String(Number.MAX_SAFE_INTEGER) })).toEqual({ ok: false, errors: { context: 'Enter a smaller context length' } });
+  });
+
   it('reads counts the way model cards write them', () => {
     expect(parseCount('8190735360')).toBe(8_190_735_360);
     expect(parseCount(' 8,190,735,360 ')).toBe(8_190_735_360);
     expect(parseCount('8.19B')).toBe(8_190_000_000);
     expect(parseCount('32k')).toBe(32_000);
     for (const bad of ['', '0', '-3', '1e9', '8 billion', '0.4', '32.5']) expect(parseCount(bad), bad).toBeNull();
+  });
+
+  it('uses binary K only for contexts and preserves model dimensions and weight units', () => {
+    const parsed = toRequest({
+      ...EMPTY_DRAFT, context: '32K', shape: { from: 'hand', layers: '1k', kvHeads: '2K', headDim: '3k' },
+      weights: { from: 'hand', size: '1', unit: 'GB' },
+    });
+    expect(parsed).toMatchObject({
+      ok: true, request: {
+        context_tokens: 32_768, facts: { num_layers: 1000, num_kv_heads: 2000, head_dim: 3000, weights_bytes: 1e9 },
+      },
+    });
+    expect(parseContext(' 256 k ')).toBe(262_144);
+    expect(parseContext('131,072')).toBe(131_072);
+    expect(parseContext('1.5K')).toBe(1536);
+    expect(parseContext('1M')).toBe(1_000_000);
+    for (const bad of ['', '0k', '-1k', '1.1K', '128KK', '8796093022208K']) expect(parseContext(bad), bad).toBeNull();
   });
 
   it('sends the size a lookup found as it came', () => {

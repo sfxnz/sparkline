@@ -4,7 +4,9 @@ import { buildGuide, GUIDE_GROUPS, GUIDE_ITEMS, type GuideContext, type GuideIte
 const live = (id: string) => ({ node_id: id, status: 'online' as const, first_seen: 100 });
 const refused = (id: string) => ({ node_id: id, status: 'offline' as const, first_seen: null });
 const connecting = (id: string) => ({ node_id: id, status: 'connecting' as const, first_seen: null });
-const ctx = (p: Partial<GuideContext> = {}): GuideContext => ({ nodes: [live('spark1')], servers: [], notifyChannels: 0, benchRuns: 0, seen: new Set(), ...p });
+const empty = { notify_channels: 0, tested_channels: 0, success_id: null, baseline_id: null };
+const verified = { notify_channels: 2, tested_channels: 1, success_id: 'r2', baseline_id: 'r1' };
+const ctx = (p: Partial<GuideContext> = {}): GuideContext => ({ nodes: [live('spark1')], servers: [], facts: empty, seen: new Set(), ...p });
 const row = (id: string, c: GuideContext) => {
   const found = buildGuide(c).rows.find((r) => r.item.id === id);
   if (!found) throw new Error(`no row ${id}`);
@@ -49,18 +51,18 @@ describe('the guide table', () => {
     expect(opened.rows.find((r) => r.item.id === 'fake-row-a')?.done).toBe(true);
     expect(opened.done).toBe(g.done + 1);
     // The guide is not complete until the new rows are done too.
-    expect(buildGuide(ctx({ seen: new Set(EVERY_ROW) }), items).next?.item.id).toBe('fake-row-b');
-    expect(buildGuide(ctx({ seen: new Set([...EVERY_ROW, 'fake-row-a', 'fake-row-b']) }), items).next).toBeNull();
+    expect(buildGuide(ctx({ facts: verified, seen: new Set(EVERY_ROW) }), items).next?.item.id).toBe('fake-row-b');
+    expect(buildGuide(ctx({ facts: verified, seen: new Set([...EVERY_ROW, 'fake-row-a', 'fake-row-b']) }), items).next).toBeNull();
   });
 
   it('does not draw a group that has no rows', () => {
-    const g = buildGuide(ctx(), GUIDE_ITEMS.filter((i) => i.group !== 'on'));
+    const g = buildGuide(ctx(), GUIDE_ITEMS.filter((i) => i.group !== 'measure'));
     expect(g.sections.map((s) => s.label)).toEqual(['Set up', 'Try it']);
   });
 });
 
 describe('a row is done when the person has opened it or the cluster’s own state shows it', () => {
-  it('holds for every row but the one that asks for something to happen', () => {
+  it('holds for every row except those that ask for something to happen', () => {
     const nothingYet = ctx({ nodes: [refused('spark1')] });
     const opened = (id: string) => ctx({ nodes: [refused('spark1')], seen: new Set([id]) });
     for (const item of GUIDE_ITEMS) {
@@ -68,8 +70,8 @@ describe('a row is done when the person has opened it or the cluster’s own sta
       expect(row(item.id, opened(item.id)).done, item.id).toBe(!item.stateOnly);
     }
     // Shown by the cluster, never opened.
-    const shown = ctx({ servers: [{ node: 'spark1', name: 'm' }], notifyChannels: 1, benchRuns: 1 });
-    for (const id of ['connect-nodes', 'notifications', 'model-servers', 'benchmarks']) expect(row(id, shown).done, id).toBe(true);
+    const shown = ctx({ servers: [{ node: 'spark1', name: 'm' }], facts: verified });
+    for (const id of ['connect-nodes', 'notifications', 'model-servers', 'benchmarks', 'baseline']) expect(row(id, shown).done, id).toBe(true);
     expect(row('prometheus', shown).done).toBe(false);
     expect(row('fit', shown).done).toBe(false);
     expect(row('recommendations', shown).done).toBe(false);
@@ -89,11 +91,13 @@ describe('a row is done when the person has opened it or the cluster’s own sta
     expect(row('connect-nodes', ctx({ nodes: [refused('spark1')], seen: new Set(['connect-nodes']) })).done).toBe(false);
   });
 
-  it('notifications: done when the console has a channel, or once opened', () => {
+  it('notifications: only an accepted test counts, even if previously opened', () => {
     expect(row('notifications', ctx())).toMatchObject({ done: false, tag: null, to: '/alerts#notifications' });
-    expect(row('notifications', ctx({ notifyChannels: null })).done).toBe(false);
-    expect(row('notifications', ctx({ notifyChannels: 2 }))).toMatchObject({ done: true, tag: '2 channels' });
-    expect(row('notifications', ctx({ seen: new Set(['notifications']) }))).toMatchObject({ done: true, tag: null });
+    expect(row('notifications', ctx({ facts: null })).done).toBe(false);
+    expect(row('notifications', ctx({ facts: verified }))).toMatchObject({ done: true, tag: '1 tested' });
+    const untested = ctx({ facts: { ...empty, notify_channels: 2 }, seen: new Set(['notifications']) });
+    expect(row('notifications', untested)).toMatchObject({ done: false, tag: 'Opened' });
+    expect(row('notifications', untested).blurb).toContain('Send test');
   });
 
   it('model-servers: done when an agent found one, named from what it found, or once opened', () => {
@@ -108,10 +112,14 @@ describe('a row is done when the person has opened it or the cluster’s own sta
     expect(row('prometheus', ctx({ seen: new Set(['prometheus']) })).done).toBe(true);
   });
 
-  it('benchmarks: done when a run exists, or once opened', () => {
-    expect(row('benchmarks', ctx()).done).toBe(false);
-    expect(row('benchmarks', ctx({ benchRuns: 1 })).done).toBe(true);
-    expect(row('benchmarks', ctx({ seen: new Set(['benchmarks']) })).done).toBe(true);
+  it('separates a successful benchmark from its saved baseline and links directly to the result', () => {
+    const opened = ctx({ seen: new Set(['benchmarks', 'baseline']) });
+    expect(row('benchmarks', opened).done).toBe(false);
+    expect(row('baseline', opened)).toMatchObject({ done: false, to: '/benchmarks' });
+    const successful = ctx({ facts: { ...empty, success_id: 'r2' } });
+    expect(row('benchmarks', successful).done).toBe(true);
+    expect(row('baseline', successful)).toMatchObject({ done: false, to: '/benchmarks/runs/r2#benchmark-results' });
+    expect(row('baseline', ctx({ facts: verified }))).toMatchObject({ done: true, to: '/benchmarks/runs/r1#benchmark-results' });
   });
 
   it('fit: nothing to derive, so done once opened', () => {
@@ -133,9 +141,10 @@ describe('a row is done when the person has opened it or the cluster’s own sta
     const g = buildGuide(ctx({ servers: [{ node: 'spark1', name: 'm' }] }));
     expect([g.done, g.next?.item.id]).toEqual([2, 'notifications']);
     const afterAlerts = buildGuide(ctx({ servers: [{ node: 'spark1', name: 'm' }], seen: new Set(['notifications']) }));
-    expect([afterAlerts.done, afterAlerts.next?.item.id]).toEqual([3, 'prometheus']);
-    // Every page opened on a cluster with no channel and no run: the guide can finish.
-    const all = buildGuide(ctx({ seen: new Set(EVERY_ROW) }));
+    expect([afterAlerts.done, afterAlerts.next?.item.id]).toEqual([2, 'prometheus']);
+    const explored = buildGuide(ctx({ seen: new Set(EVERY_ROW) }));
+    expect([explored.done, explored.next?.item.id]).toEqual([explored.total - 3, 'notifications']);
+    const all = buildGuide(ctx({ facts: verified, seen: new Set(EVERY_ROW) }));
     expect([all.done, all.next]).toEqual([all.total, null]);
   });
 });

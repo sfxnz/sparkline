@@ -111,6 +111,7 @@
 .bench-head__delta { min-height: 1.5rem; }
 .bench-cmp th.bench-cmp__metric, .bench-cmp th.bench-cmp__corner { position: sticky !important; inset-inline-start: 0; z-index: var(--z-sticky-cell); background: var(--surface-2) !important; box-shadow: 1px 0 0 var(--separator); }
 .bench-cmp thead th.bench-cmp__corner { z-index: calc(var(--z-sticky-cell) + 1); }
+.bench-cmp__wrap { container-type: inline-size; }
 .bench-cmp__wrap:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
 .bench-config__section { display: grid; gap: var(--space-3); }
 .bench-config__h { font-size: var(--fs-caption); line-height: var(--lh-caption); font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-3); }
@@ -178,6 +179,9 @@
 .bench-hist .panel__actions { min-width: 0; max-width: 100%; flex-wrap: wrap; }
 .bench-hist__tools { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; justify-content: flex-end; min-width: 0; max-width: 100%; }
 .bench-hist__bench { display: grid; gap: 1px; }
+.bench-hist__model { max-inline-size: min(18rem, 100%); }
+.bench-hist__inference { display: grid; gap: 1px; min-inline-size: 12rem; max-inline-size: 21rem; overflow-wrap: anywhere; font-size: var(--fs-footnote); line-height: var(--lh-footnote); }
+.bench-hist__issue { display: block; min-inline-size: 8rem; max-inline-size: 16rem; overflow-wrap: anywhere; }
 .bench-hist__link { font-weight: 500; color: var(--text-1); display: inline-flex; align-items: center; }
 .bench-hist__result { display: inline-grid; justify-items: end; gap: 1px; }
 .bench-hist__params { font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--text-3); }
@@ -214,7 +218,7 @@
    there, so the part that starts a visual line has its "·" cut off and no line starts or ends with one. */
 .bench-run__sub, .bench-run__item { display: flex; flex-wrap: wrap; margin-inline-start: calc(-1 * var(--sep)); clip-path: inset(0 0 0 var(--sep)); }
 .bench-run__sub { --sep: calc(2 * var(--space-2) + 0.28em); font-size: var(--fs-callout); color: var(--text-2); }
-.bench-run__item { --sep: 0.84em; }
+.bench-run__item { --sep: 0.84em; overflow-wrap: anywhere; }
 .bench-run__sub > span, .bench-run__item > span { position: relative; padding-inline-start: var(--sep); }
 .bench-run__sep { position: absolute; inset-inline-start: 0; width: var(--sep); text-align: center; white-space: pre; }
 .bench-run__actions { display: flex; gap: var(--space-2); flex-wrap: wrap; min-width: 0; max-width: 100%; }
@@ -262,6 +266,8 @@
 .bench-done__title { font-size: var(--fs-title3); line-height: var(--lh-title3); font-weight: 600; }
 .bench-done__sub { font-size: var(--fs-callout); line-height: var(--lh-callout); color: var(--text-2); text-wrap: pretty; }
 .bench-done__heads { display: flex; gap: var(--space-8); flex-wrap: wrap; justify-content: flex-end; }
+.bench-done__actions { grid-column: 2 / -1; display: flex; gap: var(--space-2); flex-wrap: wrap; }
+.bench-done__actions .btn { min-width: 0; max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; text-align: start; }
 .bench-head { display: grid; gap: 2px; justify-items: start; align-content: end; max-width: 14rem; } /* long labels (LLM model tags) wrap instead of stacking the row */
 .bench-head__label { font-size: var(--fs-footnote); line-height: var(--lh-footnote); font-weight: 500; color: var(--text-2); }
 .bench-head__node { color: var(--text-3); font-weight: 400; }
@@ -270,7 +276,8 @@
 .bench-head__unit { font-size: var(--fs-body); font-weight: 500; color: var(--text-2); }
 .bench-head .bench-delta { justify-content: flex-start; }
 @media (max-width: 900px) {
-  .bench-done { grid-template-columns: auto 1fr; }
+  .bench-done { grid-template-columns: auto minmax(0, 1fr); }
+  .bench-done__actions { grid-column: 1 / -1; }
   .bench-done__heads { grid-column: 1 / -1; justify-content: flex-start; }
 }
 
@@ -296,6 +303,13 @@
 .bench-meta dd { margin: 0; font-size: var(--fs-callout); color: var(--text-1); overflow-wrap: anywhere; }
 .bench-meta--nested { gap: 2px; }
 .bench-meta--nested > div { border: 0; padding: 0; grid-template-columns: minmax(6rem, 9rem) minmax(0, 1fr); }
+@media (max-width: 40rem) {
+  .bench-meta:not(.bench-meta--nested) > div { grid-template-columns: minmax(0, 1fr); gap: var(--space-1); }
+  .bench-meta--nested > div { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); overflow-wrap: anywhere; }
+  .bench-done { padding: var(--space-4); gap: var(--space-4); }
+  .bench-done__heads { gap: var(--space-4); }
+  .bench-done__actions .btn { min-height: 2.75rem; }
+}
 
 /* log */
 .bench-log summary { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: var(--fs-callout); font-weight: 500; color: var(--accent-text); border-radius: var(--radius-xs); list-style: none; }
@@ -326,8 +340,20 @@
 
 /* -------------------------------------------------------------- compare */
 .bench-cmp th, .bench-cmp td { vertical-align: top; }
+.bench-cmp__targets { padding: var(--space-2) var(--space-5); border-block-end: var(--hairline) solid var(--separator); }
+.bench-cmp__targets summary { cursor: pointer; font-weight: 500; padding-block: var(--space-2); font-size: var(--fs-callout); }
+.bench-cmp__targets summary span { margin-inline-start: var(--space-2); text-wrap: balance; }
+.bench-cmp__targets summary span, .bench-cmp__preferences, .bench-cmp__match > span { font-size: var(--fs-footnote); font-weight: 400; color: var(--text-2); }
+.bench-cmp__match > * { display: block; }
+.bench-cmp__match + .bench-cmp__match { margin-block-start: var(--space-2); }
+.bench-cmp__preferences { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-2); margin-block-start: var(--space-2); }
+.bench-cmp__capacity td { background: var(--fill-1); }
+.bench-cmp__context td { white-space: normal; overflow-wrap: anywhere; }
 .bench-cmp__corner { width: 14rem; }
-.bench-cmp__run { white-space: normal !important; min-width: 12rem; }
+.bench-cmp__run { white-space: normal !important; min-width: 12rem; overflow-wrap: anywhere; }
+.bench-inference-id > span, .bench-inference-id__recipe { display: block; }
+.bench-inference-id__recipe { color: var(--text-2); font-weight: 400; }
+.bench-cmp__run .bench-inference-id { color: var(--text-1); margin-block: 2px; }
 .bench-cmp__run > * { display: block; }
 .bench-cmp__ref { font-size: var(--fs-caption); font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--text-3); }
 .bench-cmp__name { font-size: var(--fs-callout); font-weight: 600; color: var(--text-1); margin: 2px 0; }
@@ -335,13 +361,21 @@
 .bench-cmp__params { display: flex !important; flex-wrap: wrap; gap: 2px 8px; margin-top: 4px; font-weight: 400; color: var(--text-3); }
 .bench-cmp__params .is-diff { color: var(--warn-text); font-weight: 600; }
 .bench-cmp__metric { display: table-cell; font-weight: 500; color: var(--text-1) !important; font-size: var(--fs-callout) !important; }
+.bench-cmp th.bench-cmp__metric { white-space: normal; min-inline-size: 9rem; overflow-wrap: anywhere; }
 .bench-cmp__metric > * { display: block; }
 .bench-cmp__cell > * { display: block; }
 .bench-cmp__cell .bench-delta { justify-content: flex-start; margin-top: 2px; }
 .bench-cmp__value { font-weight: 600; }
 .bench-compare > .ds-banner { margin: 0; }
+/* Keep one whole result visible alongside the sticky metric, including the narrowest phone layout. */
+@container (max-width: 21rem) {
+  .bench-cmp th.bench-cmp__metric, .bench-cmp th.bench-cmp__corner { min-inline-size: 7rem; width: 7rem; padding-inline: var(--space-2); }
+  .bench-cmp__run { min-width: calc(100cqi - 7rem); }
+}
 
 /* -------------------------------------------------------------- share card */
+.bench-share__client { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
+.bench-share__client .ds-select { max-width: 100%; }
 .bench-share__preview { width: 100%; border-radius: var(--radius-lg); overflow: hidden; background: var(--fill-1); }
 .bench-share__preview img { width: 100%; height: auto; display: block; }
 .bench-share__status { margin-inline-end: auto; font-size: var(--fs-footnote); color: var(--text-2); }
@@ -355,6 +389,9 @@
   .bench-pair { grid-template-columns: 1fr; }
 }
 @media (max-width: 40rem) {
+  .bench-cmp__targets summary span { display: block; margin-inline-start: 0; }
+  .bench-cmp__targets summary { min-height: 2.75rem; }
+  .bench-cmp__corner { width: 9rem; }
   .bench-hist .panel__actions,
   .bench-res .panel__actions { flex: 1 1 100%; margin: 0; min-width: 0; max-width: 100%; }
   .bench-hist__tools,

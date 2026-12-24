@@ -1,9 +1,10 @@
 import { THROTTLE_REASONS } from '../../lib/throttle';
 import type { AlertRule } from '../../lib/types';
+import { inferenceMetric, INFERENCE_RULES } from './inferenceRules';
 
 export const GIB = 1024 ** 3;
 
-export type RuleUnit = 'celsius' | 'gib' | 'percent' | 'watts' | 'mhz' | 'mbit_s' | 'mbyte_s' | 'kwh' | 'plain';
+export type RuleUnit = 'celsius' | 'gib' | 'percent' | 'watts' | 'mhz' | 'mbit_s' | 'mbyte_s' | 'kwh' | 'ms' | 'requests' | 'failures_per_s' | 'plain';
 
 interface UnitSpec {
   suffix: string;
@@ -20,6 +21,9 @@ export const UNITS: Record<RuleUnit, UnitSpec> = {
   mbit_s: { suffix: 'Mb/s', wirePerUnit: 1e6 / 8, range: [0, 10_000_000] },
   mbyte_s: { suffix: 'MB/s', wirePerUnit: 1e6, range: [0, 1_000_000] },
   kwh: { suffix: 'kWh', wirePerUnit: 3.6e6, range: [0, 1_000_000] },
+  ms: { suffix: 'ms', wirePerUnit: 0.001, range: [0, 600_000] },
+  requests: { suffix: 'requests', wirePerUnit: 1, range: [0, 1_000_000] },
+  failures_per_s: { suffix: 'failures/s', wirePerUnit: 1, range: [0, 1_000_000] },
   plain: { suffix: '', wirePerUnit: 1, range: [-1e9, 1e9] },
 };
 
@@ -39,6 +43,9 @@ const UNIT_PATTERNS: readonly (readonly [string, RuleUnit])[] = [
   ['fs.*.total', 'gib'],
   ['fs.*.free', 'gib'],
   ['llm.*.mem_bytes', 'gib'],
+  ['llm.*.ttft_p95_s', 'ms'],
+  ['llm.*.waiting', 'requests'],
+  ['llm.*.failures_per_s', 'failures_per_s'],
   ['*power_w', 'watts'],
   ['*_mhz', 'mhz'],
   ['*.mhz', 'mhz'],
@@ -79,6 +86,7 @@ export const RULE_METRICS: readonly MetricMeta[] = [
   { key: 'disk.*.busy_pct', label: 'NVMe busy' },
   { key: 'temp.nvme.composite', label: 'NVMe temperature' },
   { key: 'temp.*', label: 'Any temperature sensor' },
+  ...INFERENCE_RULES.map(({ field, label }) => ({ key: `llm.*.${field}`, label: `${label} (any server)` })),
 ];
 
 const BY_KEY = new Map(RULE_METRICS.map((m) => [m.key, m]));
@@ -90,12 +98,22 @@ export function unitFor(key: string | null): RuleUnit {
 
 export function metricMeta(key: string | null): MetricMeta {
   if (!key) return { key: '', label: 'No metric' };
-  return BY_KEY.get(key) ?? { key, label: key };
+  return BY_KEY.get(key) ?? { key, label: inferenceMetric(key)?.label ?? key };
 }
+
+const inferenceUnit = (unit: RuleUnit) => unit === 'ms' || unit === 'requests' || unit === 'failures_per_s';
+// Numeric fields accept plain decimal text. Keep small rates (even 1e-7) legible and editable.
+const decimal = new Intl.NumberFormat('en-US', { useGrouping: false, maximumSignificantDigits: 21 });
 
 /** Wire value -> the number shown in the editor. */
 export function toDisplay(value: number | null, unit: RuleUnit): string {
   if (value == null || !Number.isFinite(value)) return '';
+  if (inferenceUnit(unit)) {
+    if (unit !== 'ms') return decimal.format(value);
+    // Shift the decimal point on the wire representation so 1.005 s displays as 1005 ms.
+    const [digits, exponent] = value.toExponential().split('e');
+    return decimal.format(`${digits}e${Number(exponent) + 3}` as Intl.StringNumericLiteral);
+  }
   return String(Math.round((value / UNITS[unit].wirePerUnit) * 100) / 100);
 }
 
@@ -105,6 +123,7 @@ export function fromDisplay(text: string, unit: RuleUnit): number | null {
   if (!/^-?(\d+\.?\d*|\.\d+)$/.test(t)) return null;
   const n = Number(t);
   if (!Number.isFinite(n)) return null;
+  if (unit === 'ms') return n / 1000;
   const { wirePerUnit } = UNITS[unit];
   return wirePerUnit === 1 ? n : Math.round(n * wirePerUnit);
 }
@@ -119,14 +138,15 @@ export interface RuleDraft {
 export type RuleErrors = Partial<Record<'name' | 'threshold' | 'for_s' | 'mask', string>>;
 
 export function toDraft(rule: AlertRule): RuleDraft {
+  const unit = unitFor(rule.metric);
   return {
     rule,
-    thresholdText: rule.kind === 'threshold' ? toDisplay(rule.threshold, unitFor(rule.metric)) : '',
-    forText: toDisplay(rule.for_s, 'plain'),
+    thresholdText: rule.kind === 'threshold' ? toDisplay(rule.threshold, unit) : '',
+    forText: inferenceUnit(unit) ? decimal.format(rule.for_s) : toDisplay(rule.for_s, 'plain'),
   };
 }
 
-export function validateDraft(d: RuleDraft): RuleErrors {
+export function validateDraft(d: RuleDraft, saved?: AlertRule): RuleErrors {
   const e: RuleErrors = {};
   const { rule } = d;
   if (!rule.name.trim()) e.name = 'Give the rule a name.';
@@ -135,10 +155,17 @@ export function validateDraft(d: RuleDraft): RuleErrors {
   if (forS === null) e.for_s = 'Enter a duration in seconds.';
   else if (forS < 0 || forS > 86_400) e.for_s = 'Use 0 to 86400 seconds (24 h).';
   if (rule.kind === 'threshold') {
-    const { suffix, range: [lo, hi] } = UNITS[unitFor(rule.metric)];
+    const unit = unitFor(rule.metric);
+    // Earlier consoles allowed custom globs and fractional queue thresholds. Keep the
+    // exact saved threshold on that metric, even if the user edits a different field.
+    if (inferenceUnit(unit) && saved?.kind === 'threshold' && saved.id === rule.id &&
+        saved.metric === rule.metric && Number.isFinite(saved.threshold) &&
+        d.thresholdText === toDisplay(saved.threshold, unit)) return e;
+    const { suffix, range: [lo, hi] } = UNITS[unit];
     const shown = fromDisplay(d.thresholdText, 'plain');
     if (shown === null) e.threshold = 'Enter a number.';
     else if (shown < lo || shown > hi) e.threshold = `Use ${lo} to ${hi}${suffix ? ` ${suffix}` : ''}.`;
+    else if (unit === 'requests' && !Number.isInteger(shown)) e.threshold = 'Use a whole number of requests.';
   }
   if (rule.kind === 'throttle' && !(rule.threshold && Math.trunc(rule.threshold) > 0)) e.mask = 'Pick at least one reason.';
   return e;

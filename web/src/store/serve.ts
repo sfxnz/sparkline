@@ -31,15 +31,24 @@ export function boundServes(serves: Record<string, Serve>, max = MAX_SERVES): Re
 
 interface ServeStore {
   serves: Record<string, Serve>;
-  /** A copy that is behind (a REST list fetched before the stream reported a change) never moves a serve backwards. */
-  upsert: (serves: readonly Serve[]) => void;
+  /** On reconnect pass the snapshot taken before requesting the full list, to reconcile missing active ids. */
+  upsert: (serves: readonly Serve[], beforeRefresh?: Readonly<Record<string, Serve>>) => void;
 }
 
 export const useServes = create<ServeStore>()((set) => ({
   serves: {},
-  upsert: (list) => {
+  upsert: (list, beforeRefresh) => {
     set((s) => {
-      const serves = { ...s.serves };
+      let serves: Record<string, Serve>;
+      if (beforeRefresh) {
+        // The console lists every active serve but only recent terminal ones. A missing old active
+        // id has ended. Preserve newer stream changes that arrived while this list was in flight.
+        const listed = new Set(list.map((r) => r.id));
+        serves = Object.fromEntries(Object.entries(s.serves).filter(([id, current]) =>
+          RANK[current.status] === 3 || beforeRefresh[id] !== current || listed.has(id)));
+      } else {
+        serves = { ...s.serves };
+      }
       for (const next of list) serves[next.id] = mergeServe(serves[next.id], next);
       return { serves: Object.keys(serves).length <= MAX_SERVES ? serves : boundServes(serves) };
     });

@@ -32,11 +32,14 @@ async function stubDeterministicConsole(page: Page) {
   const ts = Array.from({ length: 30 }, (_, i) => FIXED_S - (29 - i) * 60);
   const makeInfo = (id: string) => ({ ...gb10Info, node_id: id, hostname: id, boot_time: FIXED_S - 86_400 });
   const baseGpus = gb10Sample.gpu as Record<string, unknown>[];
+  const modelServers = gb10Sample.llm as Record<string, unknown>[];
   const makeSample = (id: string, util: number, temp: number, power: number, sampleTs = FIXED_S) => ({
     ...gb10Sample,
     node_id: id,
     ts: sampleTs,
     gpu: baseGpus.map((g) => ({ ...g, util, temp_c: temp, power_w: power })),
+    // The fixture represents a successful scrape at the same time as each sample.
+    llm: modelServers.map((s) => ({ ...s, scraped_ts: sampleTs })),
   });
 
   await page.route('**/api/**', (route) => route.fulfill({ status: 502, body: '' }));

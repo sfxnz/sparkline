@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Literal
 
-from ..common.metrics import GPU_TOTALS, flatten
+from ..common.metrics import GPU_TOTALS, LLM_MAX_AGE_S, flatten
 from ..common.schema import AlertRule, Event, NodeInfo, NodeStatus, Problem, Sample
 from ..common.throttle import decode
 
@@ -68,6 +68,8 @@ DEFAULT_RULES: list[AlertRule] = [
 
 
 _GPU_KEY = re.compile(r"gpu(\d+)\.(.+)")
+_LLM_KEY = re.compile(r"llm\.([1-9][0-9]{0,4}|\*)\.[a-z0-9_]+")
+_INFERENCE_FIELDS = (".ttft_p95_s", ".waiting", ".failures_per_s")
 
 
 @lru_cache(maxsize=256)
@@ -85,8 +87,9 @@ def _watched_keys(metric: str, flat: Mapping[str, float]) -> list[str]:
     return [k for k in keys if k not in shadowed_totals]
 
 
-def validate_rules(rules: list[AlertRule]) -> None:
+def validate_rules(rules: list[AlertRule], *, existing: Collection[AlertRule] = ()) -> None:
     """Raise ValueError with a human-readable message for an invalid rule set."""
+    saved = {r.id: r for r in existing if r.kind == "threshold"}
     seen: set[str] = set()
     for r in rules:
         if not r.id.strip():
@@ -100,11 +103,47 @@ def validate_rules(rules: list[AlertRule]) -> None:
             raise ValueError(f"Rule {r.id!r}: threshold must be a finite number")
         if r.kind == "threshold" and (not r.metric or r.threshold is None):
             raise ValueError(f"Rule {r.id!r}: threshold rules need a metric and a threshold")
+        # Keep custom fields from newer agents usable. Check the selectors offered in the editor.
+        if (
+            r.kind == "threshold"
+            and r.metric
+            and r.metric.startswith("llm.")
+            and r.metric.endswith(_INFERENCE_FIELDS)
+        ):
+            # PUT replaces the entire list. A custom port glob or other value saved on 0.5
+            # must not block edits elsewhere. Check every new field and any changed selector.
+            old = saved.get(r.id)
+            if old and old.metric != r.metric:
+                old = None
+            match = _LLM_KEY.fullmatch(r.metric)
+            if not old and (not match or (match[1] != "*" and int(match[1]) > 65535)):
+                raise ValueError(f"Rule {r.id!r}: use a model server port from 1 to 65535 or *")
+            if r.threshold is not None and r.threshold < 0 and (not old or old.threshold != r.threshold):
+                raise ValueError(f"Rule {r.id!r}: the model server threshold must be at least zero")
+            if (
+                r.nodes is not None
+                and (not old or old.nodes != r.nodes)
+                and (not r.nodes or any(not n.strip() for n in r.nodes))
+            ):
+                raise ValueError(f"Rule {r.id!r}: choose at least one node or use all nodes")
         if r.kind == "throttle" and (r.threshold is None or int(r.threshold) <= 0):
             raise ValueError(f"Rule {r.id!r}: throttle rules need a non-zero bitmask in threshold")
 
 
-Unit = Literal["celsius", "gib", "percent", "watts", "mhz", "mbit_s", "mbyte_s", "kwh", "plain"]
+Unit = Literal[
+    "celsius",
+    "gib",
+    "percent",
+    "watts",
+    "mhz",
+    "mbit_s",
+    "mbyte_s",
+    "kwh",
+    "ms",
+    "requests",
+    "failures_per_s",
+    "plain",
+]
 
 UNIT_PATTERNS: tuple[tuple[str, Unit], ...] = (
     ("*temp_c", "celsius"),
@@ -122,6 +161,9 @@ UNIT_PATTERNS: tuple[tuple[str, Unit], ...] = (
     ("fs.*.total", "gib"),
     ("fs.*.free", "gib"),
     ("llm.*.mem_bytes", "gib"),
+    ("llm.*.ttft_p95_s", "ms"),
+    ("llm.*.waiting", "requests"),
+    ("llm.*.failures_per_s", "failures_per_s"),
     ("*power_w", "watts"),
     ("*_mhz", "mhz"),
     ("*.mhz", "mhz"),
@@ -148,6 +190,9 @@ _FORMAT: dict[Unit, Callable[[float], str]] = {
     "mbit_s": _bitrate,
     "mbyte_s": lambda v: f"{v / 1e6:.3g} MB/s",
     "kwh": lambda v: f"{v / 3.6e6:.3g} kWh",
+    "ms": lambda v: f"{v * 1000:g} ms",
+    "requests": lambda v: f"{v:g} request{'s' if v != 1 else ''}",
+    "failures_per_s": lambda v: f"{v:g} failures/s",
     "plain": lambda v: f"{v:g}",
 }
 
@@ -212,6 +257,7 @@ class AlertEngine:
         self._add = add
         self._resolve = resolve
         self._st: dict[tuple[str, str, str], _AlertState] = {}
+        self._llm_scrapes: dict[str, dict[str, float]] = {}  # node -> port -> last poll time
         self._link_seen: set[tuple[str, str]] = set()  # (node, iface) seen up+ACTIVE
         self._net_cache: dict[str, tuple[int, set[str], set[str]]] = {}  # node -> (id(info), inter, cabled)
 
@@ -264,6 +310,41 @@ class AlertEngine:
     def _applies(self, r: AlertRule, node: str) -> bool:
         return r.enabled and (r.nodes is None or node in r.nodes)
 
+    def _interrupt_pending(self, state_key: tuple[str, str, str]) -> None:
+        state = self._st.get(state_key)
+        if isinstance(state, _Pending):
+            del self._st[state_key]
+        elif isinstance(state, _Adopted) and state.pending_start_ts is not None:
+            self._st[state_key] = _Adopted(state.event)
+
+    def _interrupt_missing_llm(self, node: str, flat: Mapping[str, float] | None = None) -> None:
+        """No traffic, an absent server or a lost connection breaks a sustained breach. It is not a
+        recovery. Leave fired alerts open until a real reading clears them, including after a restart."""
+        for state_key in list(self._st):
+            _, owner, key = state_key
+            if owner != node or not key.startswith("llm.") or (flat is not None and key in flat):
+                continue
+            self._interrupt_pending(state_key)
+
+    def _llm_poll_times(self, node: str, s: Sample) -> tuple[dict[str, float], dict[str, float]]:
+        """Remember poll times even across a collector failure, so its cached result cannot
+        restart a breach. A successful round replaces the map to forget disappeared ports."""
+        previous = self._llm_scrapes.pop(node, {})
+        current = previous.copy() if "llm" in s.errors else {}
+        for server in s.llm or ():
+            if server.scraped_ts is None:
+                continue  # older agent
+            port, stamp = str(server.port), server.scraped_ts
+            last = previous.get(port)
+            # Discard reordered snapshots. If the agent clock stepped so far back that the
+            # previous timestamp is no longer plausible, accept a new sequence instead.
+            if last is not None and stamp < last <= s.ts + LLM_MAX_AGE_S:
+                stamp = last
+            current[port] = stamp
+        if current:
+            self._llm_scrapes[node] = current
+        return previous, current
+
     def _interconnect_sets(self, node: str, info: NodeInfo | None) -> tuple[set[str] | None, set[str]]:
         if info is None:
             return None, set()
@@ -287,6 +368,11 @@ class AlertEngine:
         now_mono: float | None = None,
     ) -> None:
         flat_map = flatten(s) if flat is None else flat
+        if "llm" in s.errors:
+            # The poller retains its last snapshot on a failed round.
+            flat_map = {k: v for k, v in flat_map.items() if not k.startswith("llm.")}
+        self._interrupt_missing_llm(node, flat_map)
+        previous, scrapes = self._llm_poll_times(node, s)
         gpus = len(info.gpus) if info else len(s.gpu)
         inter_sets: tuple[set[str] | None, set[str]] | None = None
         for r in self.rules:
@@ -298,11 +384,30 @@ class AlertEngine:
                     v = flat_map.get(key)
                     if v is None:
                         continue  # metric absent this tick (collector error): keep state
+                    ts, mono = s.ts, now_mono
+                    if key.endswith(_INFERENCE_FIELDS) and (llm := _LLM_KEY.fullmatch(key)):
+                        stamp = scrapes.get(llm[1])
+                        if stamp is not None:
+                            last = previous.get(llm[1])
+                            if stamp == last:
+                                continue
+                            # The previous poll can expire between two perfectly healthy sample
+                            # ticks. The first new observation starts a new sustained interval.
+                            if last is not None and (stamp < last or stamp - last > LLM_MAX_AGE_S):
+                                self._interrupt_pending((r.id, node, key))
+                            # The agent timestamps each poll and tick against the same clock. Subtract
+                            # the age from both clocks, allowing for a poll finishing during the tick.
+                            ts = min(s.ts, stamp)
+                            if now_mono is not None:
+                                mono = now_mono - (s.ts - ts)
                     if r.op == ">":
                         breach, clear = v > r.threshold, v < r.threshold - margin
+                        if r.threshold == 0 and key.startswith("llm."):
+                            # An alert on any failed or queued request must clear at zero.
+                            clear = v == 0
                     else:
                         breach, clear = v < r.threshold, v > r.threshold + margin
-                    self._step(r, node, key, v, breach, clear, s.ts, gpus=gpus, now_mono=now_mono)
+                    self._step(r, node, key, v, breach, clear, ts, gpus=gpus, now_mono=mono)
             elif r.kind == "throttle" and r.threshold:
                 for key in _watched_keys(r.metric or "gpu*.throttle_mask", flat_map):
                     v = flat_map.get(key)
@@ -344,6 +449,8 @@ class AlertEngine:
         *,
         now_mono: float | None = None,
     ) -> None:
+        if status != "online":
+            self._interrupt_missing_llm(node)
         for r in self.rules:
             if r.kind == "node_offline" and self._applies(r, node):
                 detail = f"{problem.message}. {problem.cause}" if problem else f"{node} is {status}"
@@ -371,6 +478,8 @@ class AlertEngine:
     ) -> Event:
         gpu = _GPU_KEY.fullmatch(key)
         title = f"{r.name} on {node}" + (f" · GPU {gpu[1]}" if gpu and gpus > 1 else "")
+        if llm := _LLM_KEY.fullmatch(key):
+            title += f" · port {llm[1]}"
         return self._add(
             Event(
                 id=0,
@@ -389,6 +498,8 @@ class AlertEngine:
     def _recover(
         self, r: AlertRule, node: str, key: str, v: float, ts: float, ev: Event, detail: str | None
     ) -> None:
+        # A corrected agent clock can predate the reading that opened the alert.
+        ts = max(ev.ts, ts)
         self._resolve(ev, ts)
         if r.kind == "threshold":
             now_txt = f"Now {fmt_value(key, v)}"
@@ -475,7 +586,7 @@ class AlertEngine:
         )
         start_mono = now_mono if st.pending_start_mono is None else st.pending_start_mono
         if self._elapsed(start_ts, start_mono, ts, now_mono) >= r.for_s:
-            self._resolve(st.event, ts)
+            self._resolve(st.event, max(st.event.ts, ts))
             self._st[state_key] = _Active(self._fire(r, node, key, v, ts, detail, gpus))
         else:
             self._st[state_key] = _Adopted(
@@ -487,4 +598,5 @@ class AlertEngine:
             titles = [x["title"] for x in decode(int(v) & int(r.threshold or 0))]
             return f"{_sentence(titles)} for {_dur(r.for_s)}"
         assert r.threshold is not None
-        return f"{fmt_value(key, v)} for {_dur(r.for_s)} (threshold {fmt_value(key, r.threshold)})"
+        duration = f" for {_dur(r.for_s)}" if r.for_s else ""
+        return f"{fmt_value(key, v)}{duration} (threshold {fmt_value(key, r.threshold)})"

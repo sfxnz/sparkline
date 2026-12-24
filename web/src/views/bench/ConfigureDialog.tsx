@@ -18,6 +18,8 @@ import { useConnection } from '../../store/connection';
 import { liveStore } from '../../store/live';
 import { registerDirtyGuard } from '../../store/ui';
 import { isServing, topGpuProcess, workloadName } from '../shared/workloads';
+import { LlmRequestPlan, LlmWorkloadPicker } from './LlmWorkloadPicker';
+import { runModeFor, workloadFor } from './llmWorkload';
 import {
   aboutDuration,
   competition,
@@ -57,14 +59,32 @@ interface Props {
   initialParams?: Record<string, unknown>;
   initialNodes?: string[];
   initialGpuIndex?: GpuIndex;
+  /** Identifies the source of the defaults, even if the user edits them. */
+  origin?: string;
 }
 
 const RAIL = 'rail';
+
+/** The catalog's shared prompt range covers its most capable client. Every selected client must accept it. */
+function forClients(spec: BenchSpec, nodes: readonly string[]): BenchSpec {
+  const limits = spec.prompt_tokens_max;
+  if (spec.id !== 'llm-inference' || !limits) return spec;
+  const prompt = spec.params.find((p) => p.name === 'prompt_tokens');
+  if (!prompt) return spec;
+  const max = Math.min(...nodes.map((node) => limits[node] ?? Infinity));
+  if (!Number.isSafeInteger(max) || max <= 0 || max >= (prompt.max ?? Infinity)) return spec;
+  const clients = listNodes(nodes.filter((node) => limits[node] === max));
+  const hint = `For longer prompts, deselect ${clients} or update the benchmark agent there.`;
+  const help = [prompt.help, hint].filter(Boolean).join(' ');
+  return { ...spec, params: spec.params.map((param) => param === prompt ? { ...param, max, help } : param) };
+}
 
 /** Defaults for the node picker: the previous run's nodes when still runnable, else the first runnable ones. */
 function initialPick(spec: BenchSpec, order: readonly string[], prev?: string[]): string[] {
   const ok = runnableNodes(spec, order);
   const kept = (prev ?? []).filter((n) => ok.includes(n));
+  // A loopback endpoint points at a different server on another node. Never silently substitute a target.
+  if (spec.id === 'llm-inference' && prev?.length && kept.length !== prev.length) return [];
   if (kept.length >= spec.min_nodes) return kept.slice(0, spec.max_nodes ?? kept.length);
   if (kept.length > 0) {
     const filled = [...kept, ...ok.filter((n) => !kept.includes(n))];
@@ -73,7 +93,7 @@ function initialPick(spec: BenchSpec, order: readonly string[], prev?: string[])
   return ok.slice(0, Math.max(1, spec.min_nodes));
 }
 
-export function ConfigureDialog({ spec, open, onClose, onRun, initialParams, initialNodes, initialGpuIndex }: Props) {
+export function ConfigureDialog({ spec, open, onClose, onRun, initialParams, initialNodes, initialGpuIndex, origin }: Props) {
   const idPrefix = useId();
   const nodesHeadingId = `${idPrefix}-nodes`;
   const paramsHeadingId = `${idPrefix}-params`;
@@ -159,11 +179,14 @@ export function ConfigureDialog({ spec, open, onClose, onRun, initialParams, ini
     if (prevStep.current === step) return;
     prevStep.current = step;
     (step === 'review' ? backRef : reviewRef).current?.focus();
+    // The native dialog keeps its scroll position. Always show the review from the top.
+    if (step === 'review') bodyRef.current?.scrollIntoView({ block: 'start' });
   }, [step]);
 
   // Single O(P) pass producing validated values, partial fallback values for live estimate, and errors.
-  const { values, partial, errors } = useMemo(() => validateParams(spec, form), [spec, form]);
   const pickedNodes = useMemo(() => nodes.filter(Boolean), [nodes]);
+  const selectedSpec = useMemo(() => forClients(spec, pickedNodes), [spec, pickedNodes]);
+  const { values, partial, errors } = useMemo(() => validateParams(selectedSpec, form), [selectedSpec, form]);
   const estimate = estimateOn(spec, pickedNodes, values ?? partial);
   const unknownOn = unestimated(spec, pickedNodes);
   const gpuOn = usesGpu(spec, values ?? partial);
@@ -172,16 +195,20 @@ export function ConfigureDialog({ spec, open, onClose, onRun, initialParams, ini
   const pair = spec.min_nodes === 2 && spec.max_nodes === 2;
   const maxNodes = spec.max_nodes ?? Infinity;
   const unavailable = pickedNodes.filter((id) => spec.availability[id] !== null);
+  const showWorkloads = spec.id === 'llm-inference' && ['prompt_tokens', 'max_tokens', 'concurrency', 'sweep', 'requests'].every((key) => key in form);
+  const lost = spec.id === 'llm-inference' && !pickedNodes.length ? (initialNodes ?? []).filter((n) => spec.availability[n] !== null) : [];
   const nodeError =
-    unavailable.length
-      ? `${listNodes(unavailable)} ${unavailable.length === 1 ? 'is' : 'are'} no longer available`
-      : pickedNodes.length < spec.min_nodes
-        ? pair ? 'Choose two different nodes' : `Choose at least ${spec.min_nodes} ${spec.min_nodes === 1 ? 'node' : 'nodes'}`
-        : pickedNodes.length > maxNodes
-          ? `Choose at most ${maxNodes}`
-          : pair && pickedNodes[0] === pickedNodes[1]
-            ? 'Choose two different nodes'
-            : null;
+    lost.length
+      ? `Cannot run on ${listNodes(lost)}. Choose a node and check the endpoint before continuing.`
+      : unavailable.length
+        ? `${listNodes(unavailable)} ${unavailable.length === 1 ? 'is' : 'are'} no longer available`
+        : pickedNodes.length < spec.min_nodes
+          ? pair ? 'Choose two different nodes' : `Choose at least ${spec.min_nodes} ${spec.min_nodes === 1 ? 'node' : 'nodes'}`
+          : pickedNodes.length > maxNodes
+            ? `Choose at most ${maxNodes}`
+            : pair && pickedNodes[0] === pickedNodes[1]
+              ? 'Choose two different nodes'
+              : null;
   const valid = !!values && !nodeError;
   const shownErrors = touched ? errors : Object.fromEntries(Object.entries(errors).filter(([k]) => typeof form[k] !== 'string' || form[k] !== ''));
 
@@ -216,6 +243,7 @@ export function ConfigureDialog({ spec, open, onClose, onRun, initialParams, ini
   const railParam = spec.params.find((p) => p.name === RAIL);
   const title = step === 'configure' ? `Configure ${spec.name}` : `Run ${spec.name}?`;
   const about = splitDescription(spec.description);
+  const openedFrom = origin ? <p className="bench-field__help bench-llm__origin">Opened from {origin}</p> : null;
 
   return (
     <>
@@ -258,13 +286,14 @@ export function ConfigureDialog({ spec, open, onClose, onRun, initialParams, ini
       >
       {step === 'configure' ? (
         <div className="bench-config__body" ref={bodyRef}>
+          {openedFrom}
           {about.method ? (
             <details className="bench-config__method">
               <summary>How it is measured</summary>
               <p>{about.method}</p>
             </details>
           ) : null}
-          <section className="bench-config__section" aria-labelledby={nodesHeadingId} data-invalid={nodeError && (touched || unavailable.length > 0) ? true : undefined}>
+          <section className="bench-config__section" aria-labelledby={nodesHeadingId} data-invalid={nodeError && (touched || unavailable.length > 0 || lost.length > 0) ? true : undefined}>
             <h3 id={nodesHeadingId} className="bench-config__h">{pair ? 'Nodes' : spec.max_nodes === 1 ? 'Node' : 'Nodes'}</h3>
             {pair ? (
               <PairPicker spec={spec} known={known} hintOf={hintOf} nodes={nodes} onChange={setNodes} />
@@ -277,17 +306,26 @@ export function ConfigureDialog({ spec, open, onClose, onRun, initialParams, ini
             {pair && railParam ? (
               <ParamField param={railParam} value={form[RAIL]} error={shownErrors[RAIL]} onChange={(v) => { set(RAIL, v); }} />
             ) : null}
-            {nodeError && (touched || pickedNodes.length > 0) ? <p className="ds-error" role="alert">{nodeError}</p> : null}
+            {nodeError && (touched || pickedNodes.length > 0 || lost.length > 0) ? <p className="ds-error" role="alert">{nodeError}</p> : null}
           </section>
+          {showWorkloads ? (
+            <LlmWorkloadPicker form={form} values={values} nodeCount={pickedNodes.length} onChange={(patch) => { setForm((old) => ({ ...old, ...patch })); }} />
+          ) : null}
           {spec.params.some((p) => !(pair && p.name === RAIL)) ? (
             <section className="bench-config__section" aria-labelledby={paramsHeadingId}>
               <h3 id={paramsHeadingId} className="bench-config__h">Parameters</h3>
-              <ParamForm params={spec.params} values={form} errors={shownErrors} onChange={set} skip={pair ? [RAIL] : []} />
+              <ParamForm params={selectedSpec.params} values={form} errors={shownErrors} onChange={set} skip={pair ? [RAIL] : []} />
             </section>
           ) : null}
         </div>
       ) : (
-        <Review spec={spec} nodes={pickedNodes} gpuIndex={gpuIndex} gpuOn={gpuOn} values={values ?? {}} estimate={estimate} unknownOn={unknownOn} statusOf={statusOf} />
+        // The review is read-only. Make it reachable by keyboard for scrolling on small screens.
+        // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
+        <div className="bench-config__body" ref={bodyRef} role="region" aria-label="Benchmark review" tabIndex={0}>
+          {openedFrom}
+          {errors.prompt_tokens ? <p role="alert" className="ds-error">The prompt limit changed. Go back to check the prompt length and selected nodes.</p> : null}
+          <Review spec={spec} nodes={pickedNodes} gpuIndex={gpuIndex} gpuOn={gpuOn} values={values ?? {}} estimate={estimate} unknownOn={unknownOn} statusOf={statusOf} />
+        </div>
       )}
       </Dialog>
       <ConfirmDialog
@@ -434,6 +472,9 @@ function recentTraffic(node: string, rails: readonly NetIfInfo[]): LinkTraffic[]
 
 function Review({ spec, nodes, gpuIndex, gpuOn, values, estimate, unknownOn, statusOf }: { spec: BenchSpec; nodes: string[]; gpuIndex: GpuIndex; gpuOn: boolean; values: ParamValues; estimate: number | null; unknownOn: readonly string[]; statusOf: (n: string) => NodeStatus | undefined }) {
   const competeHeadingId = useId();
+  const inference = spec.id === 'llm-inference';
+  const workload = inference ? [workloadFor(values)?.label, runModeFor(values.requests)].filter(Boolean).join(' · ') : '';
+  const demo = useCluster((s) => s.cluster?.demo ?? false);
   useNow(1000); // live: what it competes with is re-read every second
   // Narrow subscription: only watch NodeInfo for the selected nodes.
   const infoList = useCluster(useShallow((s) => nodes.map((n) => s.nodes[n]?.info ?? undefined)));
@@ -487,7 +528,9 @@ function Review({ spec, nodes, gpuIndex, gpuOn, values, estimate, unknownOn, sta
   return (
     <div className="bench-review">
       <p className="bench-review__lead">{runSentence(spec, nodes, gpuIndex)}</p>
+      {inference ? <LlmRequestPlan values={values} nodeCount={nodes.length} /> : null}
       <dl className="bench-review__facts">
+        {workload ? <div><dt>Workload</dt><dd>{workload}</dd></div> : null}
         <div>
           <dt>Estimated duration</dt>
           <dd className="num">
@@ -511,12 +554,13 @@ function Review({ spec, nodes, gpuIndex, gpuOn, values, estimate, unknownOn, sta
           <dt>Impact</dt>
           <dd>
             <ImpactChips impact={spec.impact} compact />
-            {spec.impact.note ? <p className="bench-review__note">{spec.impact.note}</p> : null}
+            {inference && demo ? <p className="bench-review__note">Demo mode simulates the requests without contacting a server.</p>
+              : spec.impact.note ? <p className="bench-review__note">{spec.impact.note}</p> : null}
           </dd>
         </div>
       </dl>
       <section className={`bench-review__compete${busy.length ? ' tone-warn is-busy' : stale ? ' tone-stale is-stale' : ''}`} aria-labelledby={competeHeadingId}>
-        <h3 id={competeHeadingId} className="bench-config__h">{busy.length ? 'It will compete with running work' : stale ? 'Current load unknown' : 'Nothing to compete with'}</h3>
+        <h3 id={competeHeadingId} className="bench-config__h">{busy.length ? 'It will compete with running work' : stale ? 'Current load unknown' : inference ? 'Load on the selected nodes' : 'Nothing to compete with'}</h3>
         <ul>
           {comp.map((c) => (
             <li key={c.node} className={c.busy ? 'is-busy' : c.stale ? 'is-stale' : undefined}>
@@ -526,7 +570,7 @@ function Review({ spec, nodes, gpuIndex, gpuOn, values, estimate, unknownOn, sta
           ))}
         </ul>
       </section>
-      <p className="bench-review__cancel">You can cancel at any time; cancelling cleans up containers and temp files.</p>
+      <p className="bench-review__cancel">{inference ? 'Cancelling stops the benchmark and leaves the model server running.' : 'You can cancel at any time; cancelling cleans up containers and temp files.'}</p>
     </div>
   );
 }

@@ -85,6 +85,8 @@ export function isWsMessage(x: unknown): x is WsMessage {
       return isRecord(x.settings);
     case 'onboarding':
       return isRecord(x.onboarding);
+    case 'guide_changed':
+      return true;
     case 'ping':
       return typeof x.ts === 'number';
     default:

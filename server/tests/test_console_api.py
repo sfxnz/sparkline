@@ -10,14 +10,14 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from sparkline.common.metrics import flatten
-from sparkline.common.schema import Event, HistoryResponse, Onboarding, OnboardingPatch
+from sparkline.common.schema import AlertRule, Event, HistoryResponse, Onboarding, OnboardingPatch
 from sparkline.console.alerts import DEFAULT_RULES
 from sparkline.console.app import create_app
 from sparkline.console.config import ConsoleConfig
 from sparkline.console.demo import DemoModel
 from sparkline.console.nodes import RING_S, NodeSource
 from sparkline.console.onboarding import merge
-from sparkline.console.store import Store
+from sparkline.console.store import EVENT_RETENTION_S, Store
 
 TOKEN = "s3cret-browser-token"
 SAME = {"Origin": "http://testserver"}
@@ -48,7 +48,13 @@ def test_everything_but_healthz_login_and_me_needs_auth(client):
     # signed out is a normal answer from /auth/me, not an error (no red 401 in the browser console)
     r = client.get("/api/v1/auth/me")
     assert r.status_code == 200
-    assert r.json() == {"authenticated": False, "auth_required": True, "demo": False, "first_run": True}
+    assert r.json() == {
+        "authenticated": False,
+        "auth_required": True,
+        "demo": False,
+        "first_run": True,
+        "scope": None,
+    }
     assert client.get("/api/v1/auth/me", headers=bearer("wrong")).json()["authenticated"] is False
     assert client.get("/api/v1/auth/me", headers=bearer()).json()["authenticated"] is True
     for method, path in [
@@ -83,6 +89,7 @@ def test_login_cookie_logout_and_sessions_survive_restart(tmp_path):
             "auth_required": True,
             "demo": False,
             "first_run": False,
+            "scope": "full",
         }
         sid = c.cookies["sparkline_session"]
     with TestClient(make(tmp_path)) as c2:  # restart: session persisted in SQLite
@@ -252,6 +259,68 @@ def test_rules_put_validates_and_persists(tmp_path):
         assert c.get("/api/v1/alerts/rules", headers=bearer()).json()[0]["threshold"] == 77
 
 
+def test_inference_rule_validation_and_persistence(tmp_path):
+    endpoint = "/api/v1/alerts/rules"
+    rules = [
+        {
+            "id": "first",
+            "name": "Slow",
+            "nodes": ["spark3"],
+            "metric": "llm.8001.ttft_p95_s",
+            "threshold": 0.75,
+        },
+        {"id": "busy", "name": "Queued", "metric": "llm.*.waiting", "threshold": 1},
+        {"id": "failure", "name": "Errors", "metric": "llm.65535.failures_per_s", "threshold": 0},
+    ]
+    with TestClient(make(tmp_path)) as c:
+        saved = c.put(endpoint, json=rules, headers=bearer())
+        assert saved.status_code == 200
+        for change in [
+            {"metric": "llm.0.waiting"},
+            {"metric": "llm.65536.failures_per_s"},
+            {"metric": "llm.08001.ttft_p95_s"},
+            {"metric": "llm.waiting"},
+            {"metric": "llm.80*.waiting"},
+            {"threshold": -1},
+            {"nodes": []},
+            {"nodes": [" "]},
+        ]:
+            bad = c.put(endpoint, json=[{**rules[0], **change}], headers=bearer())
+            assert bad.status_code == 422 and "Rule 'first'" in bad.json()["problem"]["cause"]
+    with TestClient(make(tmp_path)) as c:
+        persisted = c.get(endpoint, headers=bearer()).json()
+        assert persisted == saved.json()
+        assert persisted[0]["nodes"] == ["spark3"] and persisted[0]["threshold"] == 0.75
+        assert persisted[1]["nodes"] is None
+
+
+@pytest.mark.parametrize(
+    "legacy",
+    [
+        {"metric": "llm.80*.waiting"},
+        {"metric": "llm.8000.waiting", "threshold": -1},
+        {"metric": "llm.8000.ttft_p95_s", "nodes": []},
+    ],
+)
+def test_legacy_inference_rule_does_not_block_unrelated_edits(tmp_path, legacy):
+    endpoint = "/api/v1/alerts/rules"
+    rule = AlertRule.model_validate({"id": "old", "name": "Existing", "threshold": 0.5, **legacy})
+    with TestClient(make(tmp_path)) as c:
+        c.app.state.cluster.update_rules([rule])  # saved by 0.5 before selector validation
+    with TestClient(make(tmp_path)) as c:
+        saved = c.get(endpoint, headers=bearer()).json()[0]
+        edited = [
+            {**saved, "name": "Renamed"},
+            {"id": "new", "name": "Heat", "metric": "gpu*.temp_c", "threshold": 82},
+        ]
+        assert c.put(endpoint, json=edited, headers=bearer()).status_code == 200
+        for change in ({"id": "copy"}, {"metric": "llm.90*.waiting"}, {"threshold": -5}, {"nodes": [" "]}):
+            assert c.put(endpoint, json=[{**saved, **change}], headers=bearer()).status_code == 422
+        assert c.put(endpoint, json=[{**saved, "threshold": 4}], headers=bearer()).status_code == 200
+    with TestClient(make(tmp_path)) as c:
+        assert c.get(endpoint, headers=bearer()).json() == [{**saved, "threshold": 4}]
+
+
 def test_events_filter_and_ack(client):
     cluster = client.app.state.cluster
     for i, (node, sev) in enumerate([("spark1", "warning"), ("spark2", "critical"), ("spark1", "info")]):
@@ -267,6 +336,58 @@ def test_events_filter_and_ack(client):
     r = client.post(f"/api/v1/events/{ev[0]['id']}/ack", headers=bearer())
     assert r.status_code == 200 and r.json()["acked"] is True
     assert client.post("/api/v1/events/9999/ack", headers=bearer()).status_code == 404
+
+
+def test_event_snapshot_includes_older_active_alerts_and_preserves_filters(client):
+    store = client.app.state.cluster.store
+    base = time.time() - 1000
+
+    def add(t, node="spark1", severity="critical", kind="alert"):
+        return store.add_event(
+            Event(id=0, ts=base + t, node_id=node, severity=severity, kind=kind, title="t", detail="d")
+        ).id
+
+    active = add(0)
+    other = add(1, node="spark2")
+    warning = add(1, severity="warning")
+    closed = add(2)
+    store.update_event(closed, resolved_ts=base + 4)
+    for i in range(500):
+        add(i + 5, kind="bench")
+    newest = add(510)
+
+    def events(**params):
+        r = client.get("/api/v1/events", params=params, headers=bearer())
+        assert r.status_code == 200
+        return r.json()
+
+    assert len(events(limit=500)) == 500
+    rows = events(limit=500, include_open=True)
+    assert len(rows) == len({r["id"] for r in rows}) == 503
+    assert rows[0]["id"] == newest
+    assert [r["id"] for r in rows[500:]] == [warning, other, active]
+    assert closed not in {r["id"] for r in rows}
+    filtered = dict(limit=1, node="spark1", severity="critical", include_open=True)
+    assert [r["id"] for r in events(**filtered)] == [newest, active]
+    assert [r["id"] for r in events(**filtered, since=base + 1)] == [newest]
+    assert client.post(f"/api/v1/events/{active}/ack", headers=bearer()).status_code == 200
+    assert events(**filtered)[1]["acked"] is True
+    store.update_event(active, resolved_ts=base + 520)
+    assert [r["id"] for r in events(**filtered)] == [newest]
+
+
+def test_event_retention_keeps_an_active_alert_until_resolution(client):
+    store = client.app.state.cluster.store
+    old = time.time() - EVENT_RETENTION_S - 1
+    e = Event(id=0, ts=old, node_id="spark1", severity="critical", kind="alert", title="t", detail="d")
+    active = store.add_event(e)
+    store.add_event(e.model_copy(update={"kind": "bench"}))
+    store.add_event(e.model_copy(update={"resolved_ts": old + 1}))
+    store.prune()
+    assert store.list_events() == [active]
+    store.update_event(active.id, resolved_ts=time.time())
+    store.prune()
+    assert store.list_events() == []
 
 
 def test_unknown_node_is_a_problem(client):
@@ -540,7 +661,13 @@ def test_a_console_is_on_its_first_run_until_the_first_sign_in_and_never_again(t
         row = cluster_state(c)["onboarding"]
         assert before <= row["started"] <= time.time() and row == {**NEW, "started": row["started"]}
         assert c.post("/api/v1/auth/logout").status_code == 200
-        signed_out = {"authenticated": False, "auth_required": True, "demo": False, "first_run": False}
+        signed_out = {
+            "authenticated": False,
+            "auth_required": True,
+            "demo": False,
+            "first_run": False,
+            "scope": None,
+        }
         assert c.get(ME).json() == signed_out
         assert c.post(LOGIN, json={"token": TOKEN}).status_code == 200  # a later sign-in is not the first
         assert cluster_state(c)["onboarding"] == row

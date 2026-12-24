@@ -17,7 +17,7 @@ import { parseTimeRange, TIME_RANGES, updateSearchParams, type TimeRange } from 
 import { useLiveConditions, worstLevel } from '../store/attention';
 import { serverNow, useCluster } from '../store/cluster';
 import { useConnection } from '../store/connection';
-import { openAlertLevel, useEvents } from '../store/events';
+import { openAlertLevel, useOpenAlerts } from '../store/events';
 import { liveStore } from '../store/live';
 import { usePrefs } from '../store/prefs';
 import { clusterGpuNow, useClusterHealth, useOnlineIds } from './overview/hooks';
@@ -94,7 +94,7 @@ export default function Wall() {
     s.order.map((id) => `${id}:${s.nodes[id]?.status ?? ''}:${isNewNode(s.nodes[id]) ? '1' : '0'}`).join('|'),
   );
   const consoleLive = useConnection((s) => s.status === 'live');
-  const events = useEvents((s) => s.events);
+  const events = useOpenAlerts();
   const needLive = sort === 'util' || sort === 'temp';
   const needConditions = sort === 'status' || filter === 'issues';
   const conditions = useLiveConditions(needConditions ? order : []);
@@ -335,7 +335,7 @@ function QuietTicker() {
 
 /** Open alerts, one at a time, changing calmly every 8 s (auto-paused under reduced motion), with manual navigation and deep link to Alerts. */
 function AlertTicker() {
-  const events = useEvents((s) => s.events);
+  const events = useOpenAlerts();
   const alerts = useMemo(() => tickerAlerts(events), [events]);
   const [index, setIndex] = useState(0);
   const reducedMotion = usePrefersReducedMotion();

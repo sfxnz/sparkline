@@ -5,7 +5,8 @@ and synthesized history share one model. Scripted failures run on "scenario time
   spark1: thermal episode every 6 min from 60 s (~87 °C, sw_thermal then hw_thermal, clocks drop), ~50 s
   spark2: stream stalls 8 s every 4 min from 120 s; storage collector error (disk=[]) 15 s every 5 min
           from 240 s
-  spark3: from 150 s, every 150 s: stops sending 20 s (stale) -> refused 40 s (offline) -> reconnects
+  spark3: vLLM reports request errors from 130 s for 15 s every 10 min. From 150 s, every 150 s:
+          stops sending 20 s (stale) -> refused 40 s (offline) -> reconnects
 The first minute is calm (a newcomer first sees a healthy cluster), then the episodes come one at a time, all
 within about four minutes so a short demo still shows each of them. --demo-first-run holds the whole script
 still for its first FIRST_RUN_CALM_S, so a new install is not met by a failure (see DemoModel.scen).
@@ -21,7 +22,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, Protocol
 from weakref import WeakKeyDictionary
 
@@ -60,6 +61,10 @@ PERF = [5, 6, 7, 8, 9, 15, 16, 17, 18, 19]  # Cortex-X925
 EFF = [0, 1, 2, 3, 4, 10, 11, 12, 13, 14]  # Cortex-A725
 ACPI_BASE = [63, 65, 67, 72, 68, 64, 70]
 MODEL_PATH = "/root/.cache/huggingface/hub/models--turboderp--DeepSeek-V4.1-Flash-EXL3/snapshots/3f2a9c1e"
+# Port, model ID and simulated per-request window. Both ranks run the TP2 model but only its head
+# advertises the endpoint. Benchmarks use the same limits as the model servers in telemetry.
+_TP2 = (8000, "DeepSeek-V4.1-Flash-EXL3", 256 * 1024)
+SPARK_ENDPOINTS = {"spark1": _TP2, "spark2": _TP2, "spark3": (8001, "Qwen/Qwen3-32B", 40 * 1024)}
 
 NODES = {  # node_id -> (LAN ip, rail A ip, rail B ip, peer, root used fraction, workload)
     "spark1": ("198.51.100.48", "203.0.113.1", "192.0.2.1", "spark2", 0.82, "tp2"),
@@ -161,6 +166,16 @@ class BenchWindow:
     gpu: int = 0
 
 
+@dataclass(frozen=True)
+class _RecipeMemory:
+    serve_id: str
+    started: float
+    size: int
+    model: str
+    rank: int
+    ended: float = math.inf
+
+
 def served(servers: list[ModelServerSample], t: float) -> list[ModelServerSample]:
     """The model servers of the demo's serves (demo_serve) that were up at t."""
     return [s.model_copy(update={"scraped_ts": t}) for s in list(servers) if (s.started_ts or 0.0) <= t]
@@ -218,6 +233,22 @@ class DemoModel:
         # Demo storage benchmark disk load [start, end, read B/s, write B/s], added to the NVMe telemetry.
         self.disk_windows: list[list[float]] = []
         self.serving: list[ModelServerSample] = []  # the model servers of recipes served in the demo
+        # Each node can serve one recipe at a time. Retain recent intervals so a stop doesn't erase
+        # its memory use from history. Immutable snapshots also serve as the history cache key.
+        self.recipe_memory: tuple[_RecipeMemory, ...] = ()
+
+    def reserve_recipe(self, serve_id: str, started: float, size: int, model: str, rank: int) -> None:
+        if self.recipe_memory and self.recipe_memory[-1].ended == math.inf:
+            if self.recipe_memory[-1].serve_id == serve_id:
+                return
+            self.release_recipe(self.recipe_memory[-1].serve_id, started)
+        self.recipe_memory = (*self.recipe_memory[-63:], _RecipeMemory(serve_id, started, size, model, rank))
+
+    def release_recipe(self, serve_id: str, ended: float) -> None:
+        if self.recipe_memory:
+            last = self.recipe_memory[-1]
+            if last.serve_id == serve_id and last.ended == math.inf:
+                self.recipe_memory = (*self.recipe_memory[:-1], replace(last, ended=ended))
 
     # -- scenario ------------------------------------------------------------------------------------
     calm_s = 0.0  # the script holds still for this many scenario seconds after t0 (--demo-first-run)
@@ -350,9 +381,11 @@ class DemoModel:
             sm *= 0.72
             thermal_pct = 100.0
         if self.workload == "tp2":
-            gpu_mem = int(86.0e9 + 0.12e9 * self.slow(t))
+            primary_mem = int(86.0e9 + 0.12e9 * self.slow(t))
         else:
-            gpu_mem = int(61.0e9 + 0.1e9 * self.slow(t))
+            primary_mem = int(61.0e9 + 0.1e9 * self.slow(t))
+        recipe = next((r for r in reversed(self.recipe_memory) if r.started <= t < r.ended), None)
+        gpu_mem = primary_mem + (recipe.size if recipe else 0)
         gpu = GpuSample(
             index=0,
             util=round(util, 1),
@@ -376,12 +409,13 @@ class DemoModel:
         cache = int(15 * GIB + 4 * GIB * self.slow(t + 1700) + (2 * GIB if disk_x > 0.6 else 0))
         used = gpu_mem + anon + shmem + kernel + other
         available = MEM_TOTAL - used
+        cache = min(cache, max(0, available - GIB // 2))  # the recipe can reclaim page cache
         psi = max(0.0, self.blip(t) - 0.62) * 22
         mem = MemSample(
             total=MEM_TOTAL,
             available=available,
             used=used,
-            free=max(available - cache, GIB // 2),
+            free=available - cache,
             gpu=gpu_mem,
             anon=anon,
             cache=cache,
@@ -522,14 +556,18 @@ class DemoModel:
             disk=disk,
             fs=fs,
             temps=temps,
-            procs=self._procs(t, gpu_mem, util, b) if procs else None,
+            procs=self._procs(t, primary_mem, util, b, recipe) if procs else None,
             errors=errors,
-            llm=self._llm(t, b, active, gpu_mem) + served(self.serving, t),
+            llm=self._llm(t, b, active, primary_mem) + served(self.serving, t),
         )
 
     def _llm(self, t: float, b: float, active: float, gpu_mem: int) -> list[ModelServerSample]:
         if self.node_id == "spark2":
             return []
+        port, name, context = SPARK_ENDPOINTS[self.node_id]
+        loaded = LoadedModel(
+            name=name, id_shortened=False, context_len=context, served_context_tokens=context
+        )
         j = lambda key: _h(self.node_id, key, int(t))  # noqa: E731
         running = round(8 * b * active)
         gen = running * (38 - 1.2 * running) * (1 + 0.03 * j("gen"))
@@ -544,11 +582,12 @@ class DemoModel:
         if self.workload == "tp2":
             return [
                 ModelServerSample(
-                    port=8000,
+                    port=port,
+                    connect_host="127.0.0.1",
                     adapter="prometheus",
                     software="serve_stats",
                     prefix="serve_stats:",
-                    models=[LoadedModel(name="DeepSeek-V4.1-Flash-EXL3", context_len=65536)],
+                    models=[loaded],
                     values=values,
                     reports=["gen_tps", "prompt_tps", "running", "waiting"],
                     mem_source="process",
@@ -560,11 +599,12 @@ class DemoModel:
             ]
         since_restart = (self.scen(t) - 225) % 600
         server = ModelServerSample(
-            port=8001,
+            port=port,
+            connect_host="127.0.0.1",
             adapter="prometheus",
             software="vLLM",
             prefix="vllm:",
-            models=[LoadedModel(name="Qwen/Qwen3-32B", context_len=40960)],
+            models=[loaded],
             reports=sorted(f for f in LLM_FIELDS if f not in ("up", "mem_bytes")),
             mem_source="process",
             pid=30544,
@@ -581,6 +621,8 @@ class DemoModel:
             del values["gen_tps"], values["prompt_tps"]
         else:
             values["preempt_per_s"] = 0.5 if values["waiting"] > 2 else 0.0
+            # Leave time for recovery before this node goes stale at 150 s.
+            values["failures_per_s"] = 0.2 if 130 <= self.scen(t) % 600 < 145 else 0.0
             if running:
                 p50 = 0.16 + 0.9 * b * b
                 values |= {
@@ -590,7 +632,9 @@ class DemoModel:
         server.values = values
         return [server]
 
-    def _procs(self, t: float, gpu_mem: int, util: float, b: float) -> list[ProcSample]:
+    def _procs(
+        self, t: float, gpu_mem: int, util: float, b: float, recipe: _RecipeMemory | None
+    ) -> list[ProcSample]:
         j = lambda key: _h(self.node_id, key, int(t))  # noqa: E731
         if self.workload == "tp2":
             rank = 0 if self.node_id == "spark1" else 1
@@ -649,7 +693,21 @@ class DemoModel:
             ),
             (512, "systemd-journald", "/usr/lib/systemd/systemd-journald", "root", 0.1, 41 << 20),
         ]
-        return [main] + [
+        workload = [main]
+        if recipe:
+            workload.append(
+                ProcSample(
+                    pid=4242 + recipe.rank,
+                    name="model-server",
+                    cmdline=f"demo model server {recipe.model} (rank {recipe.rank})",
+                    user="root",
+                    rss=128 << 20,
+                    gpu_mem=recipe.size,
+                    container=f"sparkline-serve-{recipe.serve_id}-r{recipe.rank}",
+                    model=recipe.model,
+                )
+            )
+        return workload + [
             ProcSample(
                 pid=pid,
                 name=name,
@@ -882,6 +940,7 @@ def _model_state(model: DemoNode) -> tuple[object, ...]:
         model.calm_s,
         tuple((w.start, w.end, w.load, w.gpu) for w in list(model.bench_windows)),
         tuple(tuple(w) for w in list(model.disk_windows)),
+        model.recipe_memory if isinstance(model, DemoModel) else (),
         tuple((s.port, s.started_ts, s.state, tuple(sorted(s.values.items()))) for s in list(model.serving)),
     )
 

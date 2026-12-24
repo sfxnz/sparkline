@@ -1,5 +1,5 @@
 import { Bell, BookOpen, Compass, Gauge, LayoutGrid, Lightbulb, Menu, Monitor, PanelLeftClose, PanelLeftOpen, Scale, Search, Server, Settings as SettingsIcon, X, type LucideIcon } from 'lucide-react';
-import { Suspense, useCallback, useEffect, useId, useRef, useState, type ComponentPropsWithoutRef, type MouseEvent, type ReactNode } from 'react';
+import { Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ComponentPropsWithoutRef, type MouseEvent, type ReactNode } from 'react';
 import { Link, Route, Switch, useLocation } from 'wouter';
 import { Banner } from '../design/components/Banner';
 import { BrandMark } from '../design/components/BrandMark';
@@ -18,7 +18,7 @@ import { isApple } from '../lib/shortcuts';
 import { useCluster } from '../store/cluster';
 import { useConnection } from '../store/connection';
 import { useNodeDisplayStatus } from '../store/attention';
-import { openAlertCount, useEvents } from '../store/events';
+import { eventsWithOpen, openAlertCount, useEvents } from '../store/events';
 import { usePrefs } from '../store/prefs';
 import { confirmDiscardIfDirty, hasUnsavedChanges, useUi } from '../store/ui';
 import { GuideEntry } from '../views/guide/Guide';
@@ -198,6 +198,7 @@ export function Shell() {
                     <Route path="/benchmarks" component={Benchmarks} />
                     <Route path="/benchmarks/runs/:id" component={Benchmarks} />
                     <Route path="/benchmarks/compare" component={Benchmarks} />
+                    <Route path="/benchmarks/coding" component={Benchmarks} />
                     <Route path="/recommendations" component={Recommendations} />
                     <Route path="/fit" component={Fit} />
                     <Route path="/recipes" component={Recipes} />
@@ -285,7 +286,7 @@ function useEffectiveRemWidth(probeRef: React.RefObject<HTMLSpanElement | null>)
     const mo = typeof MutationObserver === 'function' ? new MutationObserver(update) : null;
     mo?.observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'class'] });
     const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(update) : null;
-    ro?.observe(document.documentElement);
+    // Page height changes as live panels arrive. The fixed probe already tracks the root font size.
     if (probeRef.current) ro?.observe(probeRef.current);
     return () => {
       window.removeEventListener('resize', update);
@@ -470,7 +471,7 @@ function Sidebar({
   location: string;
 }) {
   const order = useCluster((s) => s.order);
-  const alerts = useEvents((s) => openAlertCount(s.events));
+  const alerts = useEvents((s) => openAlertCount(eventsWithOpen(s)));
   const everLive = useConnection((s) => s.everLive);
   const setPrefs = usePrefs((s) => s.set);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
@@ -614,15 +615,26 @@ function Toolbar({
   const [toolbarTall, setToolbarTall] = useState(false);
   const bar = useRef<HTMLElement>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = bar.current;
     if (!el) return;
+    // Mobile toolbars are always static. Observing their wraps during the first live update
+    // can start a resize loop in WebKit, and scroll targets need no offset here.
+    if (mobile) {
+      document.documentElement.style.setProperty('--toolbar-offset', '0px');
+      return;
+    }
     const measure = () => {
       const vh = window.innerHeight || document.documentElement.clientHeight || 0;
       const h = el.offsetHeight;
       const tooTall = vh > 0 && h > vh * 0.18;
-      setToolbarTall(tooTall);
-      const isSticky = !mobile && !tooTall && getComputedStyle(el).position === 'sticky';
+      // Read position after React has applied the new class. The toolbar can become sticky
+      // again without changing its own height, so no further resize event is guaranteed.
+      if (tooTall !== toolbarTall) {
+        setToolbarTall(tooTall);
+        return;
+      }
+      const isSticky = getComputedStyle(el).position === 'sticky';
       document.documentElement.style.setProperty('--toolbar-offset', isSticky ? `${String(h)}px` : '0px');
     };
     measure();
@@ -633,7 +645,7 @@ function Toolbar({
       ro?.disconnect();
       window.removeEventListener('resize', measure);
     };
-  }, [mobile]);
+  }, [mobile, toolbarTall]);
 
   useEffect(() => {
     const onScroll = () => { setScrolled(window.scrollY > 0); };
@@ -643,7 +655,7 @@ function Toolbar({
   }, []);
 
   return (
-    <header ref={bar} className={`toolbar${scrolled ? ' is-scrolled' : ''}${toolbarTall ? ' toolbar--unsticky' : ''}`}>
+    <header ref={bar} className={`toolbar${scrolled ? ' is-scrolled' : ''}${mobile || toolbarTall ? ' toolbar--unsticky' : ''}`}>
       <div className="toolbar__title">
         {mobile ? (
           <IconButton

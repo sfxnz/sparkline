@@ -4,7 +4,7 @@ import { Router } from 'wouter';
 import { memoryLocation } from 'wouter/memory-location';
 import type { AlertRule, Event } from '../../lib/types';
 import { useCluster } from '../../store/cluster';
-import { useEvents } from '../../store/events';
+import { MAX_EVENTS, useEvents } from '../../store/events';
 import { confirmDiscardIfDirty, hasUnsavedChanges, resolveDirtyPrompt, useUi } from '../../store/ui';
 import Alerts from '../Alerts';
 import { OpenAlerts } from './OpenAlerts';
@@ -22,8 +22,59 @@ function Harness() {
 }
 
 describe('OpenAlerts acknowledge', () => {
-  beforeEach(() => { useEvents.setState({ events: [alert] }); });
-  afterEach(() => { vi.restoreAllMocks(); });
+  beforeEach(() => { useEvents.getState().replace([alert]); });
+  afterEach(() => {
+    cleanup();
+    useEvents.getState().replace([]);
+    vi.restoreAllMocks();
+  });
+
+  const older: Event = { ...alert, id: 8, metric: 'llm.8000.waiting', title: 'Queue full' };
+  const latest = Array.from({ length: MAX_EVENTS }, (_, i): Event => ({
+    ...alert, id: 100 + i, ts: alert.ts + 1 + i, kind: 'bench', severity: 'info', title: `Run ${i}`,
+  }));
+
+  it('focuses the older firing alert directly without expanding the 500-event timeline', () => {
+    useEvents.getState().replace([...latest, older]);
+    vi.spyOn(Element.prototype, 'scrollIntoView').mockImplementation(() => undefined);
+    const loc = memoryLocation({ path: '/alerts', searchPath: 'event=8&node=spark2' });
+    render(
+      <Router hook={loc.hook}>
+        <Harness />
+        <Timeline load={{ status: 'ready' }} onRetry={vi.fn()} />
+      </Router>,
+    );
+    expect(screen.getByText('Alert #8 is still firing')).toBeVisible();
+    expect(screen.getByText('0 of 500 events')).toBeInTheDocument();
+    expect(document.getElementById('open-alert-8')).toHaveFocus();
+    expect(document.getElementById('open-alert-8')).toHaveAttribute('data-highlight', 'true');
+    expect(screen.getByRole('link', { name: 'spark1' })).toHaveAttribute('href', '/node/spark1#model-servers');
+    expect(document.getElementById('event-8')).not.toBeInTheDocument();
+  });
+
+  it('rolls back a failed ack on an older alert and ignores a late success after recovery', async () => {
+    useEvents.getState().replace([...latest, older]);
+    let finish: (result: Response) => void = () => undefined;
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(json({ problem: { message: 'Temporarily unavailable', cause: '', fix: '' } }, 503))
+      .mockReturnValueOnce(new Promise((r) => { finish = r; }));
+    render(<Harness />);
+    const acknowledge = () => userEvent.click(screen.getByRole('button', { name: 'Acknowledge: Queue full' }));
+    await acknowledge();
+    expect(await screen.findByRole('alert')).toHaveTextContent('Temporarily unavailable');
+    expect(useEvents.getState().olderOpen).toEqual([older]);
+    await acknowledge();
+    expect(screen.getByText('Acknowledged')).toBeVisible();
+    expect(useEvents.getState().olderOpen[0]?.acked).toBe(true);
+    act(() => { useEvents.getState().receive({ ...older, resolved_ts: older.ts + 600 }); });
+    await act(async () => {
+      finish(json({ ...older, acked: true }));
+      await Promise.resolve();
+    });
+    expect(screen.getByText('No open alerts')).toBeInTheDocument();
+    expect(useEvents.getState().olderOpen).toEqual([]);
+    expect(useEvents.getState().events).toHaveLength(MAX_EVENTS);
+  });
 
   it('acks optimistically and keeps it when the console agrees', async () => {
     let resolve: (r: Response) => void = () => undefined;
@@ -49,6 +100,15 @@ describe('OpenAlerts acknowledge', () => {
     useEvents.setState({ events: [] });
     render(<Harness />);
     expect(screen.getByText('No open alerts')).toBeInTheDocument();
+  });
+
+  it('takes inference alerts and recoveries directly to model servers, while hardware events open the node', () => {
+    const llm: Event = { ...alert, id: 8, metric: 'llm.8000.waiting', title: 'Queue full' };
+    useEvents.setState({ events: [{ ...llm, id: 9, kind: 'recovered', title: 'Resolved' }, llm, alert] });
+    render(<><Harness /><Timeline load={{ status: 'ready' }} onRetry={vi.fn()} /></>);
+    const links = screen.getAllByRole('link', { name: 'spark1' }).map((l) => l.getAttribute('href'));
+    expect(links.filter((l) => l === '/node/spark1#model-servers')).toHaveLength(3);
+    expect(links.filter((l) => l === '/node/spark1')).toHaveLength(2);
   });
 });
 

@@ -1,8 +1,7 @@
 // One serve: what it is doing on each node, live from the stream's store, the address to send requests to once it
 // answers, its log tail, and Stop.
-import { Gauge, ScrollText, Square } from 'lucide-react';
+import { ScrollText, Square } from 'lucide-react';
 import { useMemo, useRef, useState, useEffect } from 'react';
-import { Link } from 'wouter';
 import { Badge } from '../../design/components/Badge';
 import { Button } from '../../design/components/Button';
 import { CommandLine } from '../../design/components/CommandLine';
@@ -14,9 +13,13 @@ import { StatusPill } from '../../design/components/StatusPill';
 import { useNow } from '../../design/useNow';
 import { problemOf, recipesApi } from '../../lib/api';
 import { andList, formatAgo } from '../../lib/format';
+import { modelServerAtPort } from '../../lib/metrics';
 import type { Problem, Serve } from '../../lib/types';
 import { serverNow, useCluster } from '../../store/cluster';
+import { useLatest } from '../../store/live';
 import { useServes } from '../../store/serve';
+import { useNodeStale } from '../shared/live';
+import { ModelBenchmarkLink } from '../shared/ModelBenchmarkLink';
 import { isActive, rankLabel, serveAddress, serveDomId, serveLog, shortSha, STATUS_LOOK } from './model';
 
 /** Ticks every 30s ONLY once the serve has ended (zero timer ticks while starting/serving/stopping). */
@@ -88,10 +91,7 @@ export function ServePanel({ serve }: { serve: Serve }) {
               <span className="serve__address-k">Send requests to</span>
               <CommandLine text={address} what="the address" prompt={false} />
             </div>
-            <Link href={`/benchmarks?configure=1&node=${encodeURIComponent(serve.head)}`} className="btn btn--secondary btn--sm">
-              <span className="btn__icon" aria-hidden="true"><Gauge /></span>
-              Run benchmark
-            </Link>
+            {!stopping ? <ServeBenchmark serve={serve} /> : null}
           </div>
         ) : null}
 
@@ -126,6 +126,22 @@ export function ServePanel({ serve }: { serve: Serve }) {
       />
     </Panel>
   );
+}
+
+/** Keep the live model subscription off the serve's log, stop dialog and inactive recipe rows. */
+function ServeBenchmark({ serve }: { serve: Serve }) {
+  const stale = useNodeStale(serve.head);
+  const server = useLatest(
+    serve.head,
+    (sample) => modelServerAtPort(sample, serve.port),
+    (a, b) => a === b || (!!a && !!b && a.connect_host === b.connect_host && a.state === b.state
+      && a.models.length === b.models.length && a.models.every((m, i) => {
+        const other = b.models[i];
+        return m.name === other?.name && m.id_shortened === other.id_shortened;
+      })),
+  );
+  if (stale || server === null) return <span className="t-footnote">Waiting for fresh model server readings.</span>;
+  return <ModelBenchmarkLink node={serve.head} port={serve.port} server={server} serveId={serve.id} />;
 }
 
 const NEAR_BOTTOM_PX = 24;

@@ -11,9 +11,15 @@ import { Switch } from '../../design/components/Switch';
 import '../../design/components/Table.css';
 import { prefersReducedMotion } from '../../design/motion';
 import { api, problemOf } from '../../lib/api';
+import { reading } from '../../lib/llm';
+import { modelServerAtPort } from '../../lib/metrics';
 import type { AlertRule, Problem, Severity } from '../../lib/types';
 import { useQuery } from '../../lib/useQuery';
+import { useLatest } from '../../store/live';
 import { registerDirtyGuard } from '../../store/ui';
+import { useNodeStale } from '../shared/live';
+import { InferenceRulePicker } from './InferenceRulePicker';
+import { inferenceMetric, type InferenceRule } from './inferenceRules';
 import {
   draftChanged,
   fromDraft,
@@ -65,6 +71,7 @@ export function RulesEditor() {
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const mountedRef = useRef(true);
   const tableRef = useRef<HTMLTableElement>(null);
+  const addedRule = useRef<string | null>(null);
   const errorRef = useRef<HTMLDivElement>(null);
   const dirtyRef = useRef(false);
 
@@ -89,9 +96,12 @@ export function RulesEditor() {
   }, [drafts]);
 
   const savedById = useMemo(() => new Map(saved.map((r) => [r.id, r])), [saved]);
-  const errors = useMemo(() => drafts.map(validateDraft), [drafts]);
+  const rules = useMemo(() => drafts.map((d) => d.rule), [drafts]);
+  const errors = useMemo(() => drafts.map((d) => validateDraft(d, savedById.get(d.rule.id))), [drafts, savedById]);
   const changed = useMemo(() => drafts.map((d) => draftChanged(d, savedById.get(d.rule.id))), [drafts, savedById]);
-  const dirty = changed.some(Boolean) || drafts.length !== saved.length;
+  const currentIds = new Set(rules.map((r) => r.id));
+  const removed = saved.filter((r) => !currentIds.has(r.id));
+  const dirty = changed.some(Boolean) || removed.length > 0;
   const invalid = errors.some(hasErrors);
   // After a reset, saving the rules unedited is how the user keeps them.
   const savable = dirty || reset;
@@ -168,11 +178,29 @@ export function RulesEditor() {
     });
   }, [saved, savedById]);
 
-  const revert = () => {
-    const next = saved.map(toDraft);
+  const focusRule = useCallback((id: string) => {
+    const index = rules.findIndex((r) => r.id === id);
+    if (index < 0) return;
+    const row = tableRef.current?.tBodies[0]?.rows[index];
+    row?.scrollIntoView({ block: 'center', behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+    row?.querySelector<HTMLInputElement>('.rules-cond input')?.focus({ preventScroll: true });
+  }, [rules]);
+
+  useEffect(() => {
+    if (!addedRule.current) return;
+    focusRule(addedRule.current);
+    addedRule.current = null;
+  }, [focusRule]);
+
+  const replaceRows = (next: RuleDraft[]) => {
+    setSavedAt(null);
+    setSaveError(null);
     draftsRef.current = next;
     setDraftState({ forSaved: saved, drafts: next });
-    setSaveError(null);
+  };
+
+  const revert = () => {
+    replaceRows(saved.map(toDraft));
   };
 
   const save = async () => {
@@ -210,7 +238,7 @@ export function RulesEditor() {
     }
   };
 
-  const changedCount = changed.filter(Boolean).length;
+  const changedCount = changed.filter(Boolean).length + removed.length;
   const actions = readyData ? (
     <div className="rules-actions">
       <span className="rules-actions__state t-footnote" role="status">
@@ -236,7 +264,7 @@ export function RulesEditor() {
   const loadProblem = query.state === 'error' ? problemOf(query.error, 'load the alert rules') : null;
 
   return (
-    <Panel className="alerts-rules" title="Rules" subtitle="Thresholds that raise alerts. Changes apply to every node as soon as they are saved." flush={readyData !== null} busy={query.state === 'loading'}>
+    <Panel className="alerts-rules" title="Rules" subtitle="Saved rules apply to every node unless a scope is shown." flush={readyData !== null} busy={query.state === 'loading'}>
       {query.state === 'loading' ? (
         <RulesSkeleton />
       ) : loadProblem ? (
@@ -260,6 +288,19 @@ export function RulesEditor() {
               />
             </div>
           ) : null}
+          <InferenceRulePicker
+            rules={rules}
+            saved={saved}
+            saving={saving}
+            onAdd={(rule) => {
+              addedRule.current = rule.id;
+              replaceRows([toDraft(rule), ...drafts]);
+            }}
+            onEdit={focusRule}
+          />
+          {removed.length ? (
+            <p className="rules-note t-footnote">Removed on save — {removed.map((r) => r.name).join(', ')}. Revert to restore.</p>
+          ) : null}
           <div className="table-wrap">
             <table ref={tableRef} className="table rules-table">
               <caption className="visually-hidden">Alert rules. Each row can be edited; save to apply.</caption>
@@ -281,6 +322,8 @@ export function RulesEditor() {
                     changed={changed[i] ?? false}
                     rejected={saveError?.ruleId === d.rule.id}
                     onChange={(patch) => { update(i, patch); }}
+                    saving={saving}
+                    onRemove={() => { replaceRows(drafts.filter((_, j) => j !== i)); }}
                   />
                 ))}
               </tbody>
@@ -303,14 +346,34 @@ interface RowProps {
   changed: boolean;
   rejected: boolean;
   onChange: (patch: Patch) => void;
+  saving: boolean;
+  onRemove: () => void;
 }
 
-function RuleRow({ d, errors, changed, rejected, onChange }: RowProps) {
+/** An enabled rule may be waiting for a metric. Keep that distinction visible after leaving the picker. */
+function InferenceGap({ node, port, field }: { node: string; port: number; field: InferenceRule['field'] }) {
+  const stale = useNodeStale(node);
+  const gap = useLatest(node, (sample) => {
+    const server = modelServerAtPort(sample, port);
+    if (!sample || server === null) return 'Waiting for fresh readings';
+    if (!server) return 'Waiting for this server';
+    const current = reading(server, field);
+    return current.kind === 'value' ? null : current.kind === 'empty' ? current.why : current.gap.label;
+  });
+  const note = stale ? 'Waiting for fresh readings' : gap;
+  return note ? <span className="rules-gap t-footnote">{note}</span> : null;
+}
+
+function RuleRow({ d, errors, changed, rejected, onChange, saving, onRemove }: RowProps) {
   const { rule } = d;
   const name = rule.name.trim() || rule.id;
   // Always highlight errors on any invalid row that blocks Save, even if it arrived invalid from the server.
   const showErrors = changed || hasErrors(errors);
   const meta = metricMeta(rule.metric);
+  const inference = rule.kind === 'threshold' && inferenceMetric(rule.metric);
+  const scope = rule.nodes?.join(', ') ?? 'All nodes';
+  const port = inference && (inference.port === '*' ? 'any port' : `port ${inference.port}`);
+  const scopeLabel = inference ? ` on ${scope} · ${port}` : '';
   const { suffix } = UNITS[unitFor(rule.metric)];
   const knownMetric = RULE_METRICS.some((m) => m.key === rule.metric);
   const reasonsId = `rule-${rule.id}-reasons`;
@@ -321,7 +384,7 @@ function RuleRow({ d, errors, changed, rejected, onChange }: RowProps) {
   return (
     <tr className={`rules-row${rule.enabled ? '' : ' is-disabled'}${changed ? ' is-changed' : ''}${rejected ? ' is-rejected' : ''}`}>
       <td className="rules-col-on">
-        <Switch checked={rule.enabled} onChange={(enabled) => { onChange({ rule: { enabled } }); }} label={`Enable rule: ${name}`} />
+        <Switch checked={rule.enabled} onChange={(enabled) => { onChange({ rule: { enabled } }); }} label={`Enable rule: ${name}${scopeLabel}`} />
       </td>
       <td className="rules-col-name">
         <div className="rules-name">
@@ -335,6 +398,12 @@ function RuleRow({ d, errors, changed, rejected, onChange }: RowProps) {
           />
           {changed ? <span className="rules-dot" title="Edited, not saved yet"><span className="visually-hidden">Edited, not saved yet</span></span> : null}
         </div>
+        {inference ? (
+          <div className="rules-scope t-footnote">
+            <span>{scope} · {port}</span>
+            <Button size="sm" variant="ghost" aria-label={`Remove ${name}${scopeLabel}`} disabled={saving} onClick={onRemove}>Remove</Button>
+          </div>
+        ) : rule.nodes ? <span className="rules-scope t-footnote">{scope}</span> : null}
         {showErrors && errors.name ? <span id={nameErrId} className="ds-error">{errors.name}</span> : null}
         {rejected ? <span id={rejErrId} className="ds-error">The console rejected this rule. See the message above.</span> : null}
       </td>
@@ -343,24 +412,31 @@ function RuleRow({ d, errors, changed, rejected, onChange }: RowProps) {
           <div className="rules-cond">
             <span className="rules-cond__word">When</span>
             <span className="rules-metric">
-              <Select size="sm" aria-label={`${name}: metric`} value={rule.metric ?? ''} onChange={(e) => { onChange({ rule: { metric: e.target.value } }); }}>
-                {!knownMetric && rule.metric ? <option value={rule.metric}>{meta.label}</option> : null}
-                {RULE_METRICS.map((m) => <option key={m.key} value={m.key}>{m.label}</option>)}
-              </Select>
+              {inference && !knownMetric ? (
+                <span className="rules-cond__text">{meta.label}</span>
+              ) : (
+                <Select size="sm" aria-label={`${name}: metric${scopeLabel}`} value={rule.metric ?? ''} onChange={(e) => { onChange({ rule: { metric: e.target.value } }); }}>
+                  {!knownMetric && rule.metric ? <option value={rule.metric}>{meta.label}</option> : null}
+                  {RULE_METRICS.map((m) => <option key={m.key} value={m.key}>{m.label}</option>)}
+                </Select>
+              )}
               <code className="rules-metric__key">{rule.metric}</code>
+              {inference && rule.enabled && inference.port !== '*' && rule.nodes?.length === 1 && rule.nodes[0] ? (
+                <InferenceGap node={rule.nodes[0]} port={Number(inference.port)} field={inference.field} />
+              ) : null}
             </span>
             <span className="rules-cond__word">is</span>
-            <Select size="sm" aria-label={`${name}: comparison`} value={rule.op} onChange={(e) => { onChange({ rule: { op: e.target.value === '<' ? '<' : '>' } }); }}>
+            <Select size="sm" aria-label={`${name}: comparison${scopeLabel}`} value={rule.op} onChange={(e) => { onChange({ rule: { op: e.target.value === '<' ? '<' : '>' } }); }}>
               <option value=">">above</option>
               <option value="<">below</option>
             </Select>
             <NumberField
-              label={`${name}: threshold${suffix ? ` in ${suffix}` : ''}`}
+              label={`${name}: threshold${suffix ? ` in ${suffix}` : ''}${scopeLabel}`}
               unit={suffix}
               value={d.thresholdText}
               onChange={(thresholdText) => { onChange({ thresholdText }); }}
               error={showErrors ? errors.threshold : undefined}
-              width="6.5rem"
+              width={suffix.length > 4 ? '10rem' : '6.5rem'}
             />
           </div>
         ) : rule.kind === 'throttle' ? (
@@ -381,10 +457,12 @@ function RuleRow({ d, errors, changed, rejected, onChange }: RowProps) {
         )}
       </td>
       <td className="rules-col-for">
-        <NumberField label={`${name}: for how many seconds`} unit="s" value={d.forText} onChange={(forText) => { onChange({ forText }); }} error={showErrors ? errors.for_s : undefined} width="5.5rem" />
+        <span className="rules-field-label" aria-hidden="true">For</span>
+        <NumberField label={`${name}: for how many seconds${scopeLabel}`} unit="s" value={d.forText} onChange={(forText) => { onChange({ forText }); }} error={showErrors ? errors.for_s : undefined} width="5.5rem" />
       </td>
       <td className="rules-col-sev">
-        <Select size="sm" aria-label={`${name}: severity`} value={rule.severity} onChange={(e) => { onChange({ rule: { severity: e.target.value as Severity } }); }}>
+        <span className="rules-field-label" aria-hidden="true">Severity</span>
+        <Select size="sm" aria-label={`${name}: severity${scopeLabel}`} value={rule.severity} onChange={(e) => { onChange({ rule: { severity: e.target.value as Severity } }); }}>
           {SEVERITY_OPTIONS.map((s) => <option key={s} value={s}>{SEVERITY_TEXT[s]}</option>)}
         </Select>
       </td>
