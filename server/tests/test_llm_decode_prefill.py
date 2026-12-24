@@ -380,9 +380,8 @@ def test_specs_sort_and_validate_decode_and_prefill_params():
     d = LlmDecodeParams(levels=["4", "1", "2"])
     assert d.levels == ["1", "2", "4"]
     assert d.temperature == 0.7
-    assert d.thinking is True
-    assert LlmDecodeParams(temperature=1.0, thinking=True).temperature == 1.0
-    # thinking is fixed to True and omitted from user-editable BenchSpec params.
+    assert LlmDecodeParams(temperature=1.0).temperature == 1.0
+    # thinking and prompt_type are fixed on the runner and omitted from LlmDecodeParams.
     param_names = {prm.name for prm in bench_params(LlmDecodeParams)}
     assert "thinking" not in param_names and "prompt_type" not in param_names
     for bad in (

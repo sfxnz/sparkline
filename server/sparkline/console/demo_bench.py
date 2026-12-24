@@ -2070,7 +2070,7 @@ class DecodeDemo:
             "prompt_type": "prose",
             "max_tokens": self.p["max_tokens"],
             "temperature": self.p["temperature"],
-            "thinking": self.p["thinking"],
+            "thinking": True,
             "fill_to_max": self.p["fill_to_max"],
             "warmup_done": bool(self.p["warmup"]),
             "simulated": True,

@@ -230,11 +230,6 @@ class LlmDecodeParams(Params):
         ge=0.7,
         le=1.0,
     )
-    thinking: Literal[True] = _param(
-        True,
-        "Thinking",
-        "Always enabled for decode benchmarks (thinking=False is rejected).",
-    )
     fill_to_max: bool = _param(
         False,
         "Fill to output length",
@@ -623,10 +618,7 @@ def bench_params(model: type[Params]) -> list[BenchParam]:
         ann = f.annotation
         choices = None
         if get_origin(ann) is Literal:
-            args = get_args(ann)
-            if len(args) == 1:
-                continue  # fixed constant (enforced by validation, not user-toggleable)
-            kind, choices = "enum", [str(a) for a in args]
+            kind, choices = "enum", [str(a) for a in get_args(ann)]
         elif get_origin(ann) is list:
             kind, choices = "multi", [str(a) for a in get_args(get_args(ann)[0])]
         else:

@@ -22,7 +22,7 @@ const decodeRun = (overrides: Partial<BenchRun> = {}): BenchRun =>
     created_ts: 1797897600, // 2026-12-22T00:00:00Z
     started_ts: 1797897600,
     finished_ts: 1797897620.6,
-    params: { base_url: 'http://192.168.1.50:8000', prompt_type: 'prose', max_tokens: 256 },
+    params: { base_url: 'http://192.0.2.10:8000', prompt_type: 'prose', max_tokens: 256 },
     metadata: {
       telemetry_trust: {
         cluster_label: '2x DGX Spark · GB10',
@@ -74,7 +74,7 @@ const prefillRun = (overrides: Partial<BenchRun> = {}): BenchRun =>
     created_ts: 1797897600,
     started_ts: 1797897600,
     finished_ts: 1797897802,
-    params: { base_url: 'http://192.168.1.50:8000' },
+    params: { base_url: 'http://192.0.2.10:8000' },
     metadata: {
       telemetry_trust: {
         cluster_label: '2x DGX Spark · GB10',
@@ -141,8 +141,8 @@ describe('ladderModel helpers', () => {
     expect(card?.peakText).toBe('170.6');
     expect(card?.peakCaption).toBe('PEAK TOK/S');
     expect(card?.metaLine).toBe(':8000 · vLLM · Prose · 256 tok · t=0.7 · thinking on · 20.6s');
-    expect(card?.metaLine).not.toContain('192.168.1.50');
-    expect(card?.summaryText).not.toContain('192.168.1.50');
+    expect(card?.metaLine).not.toContain('192.0.2.10');
+    expect(card?.summaryText).not.toContain('192.0.2.10');
 
     expect(card?.columns).toEqual(['LOAD', 'AGGREGATE', 'STREAM']);
     expect(card?.sparkPoints).toHaveLength(3);
