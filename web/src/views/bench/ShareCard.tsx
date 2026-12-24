@@ -54,6 +54,70 @@ function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: numbe
   ctx.roundRect(x, y, w, h, r);
 }
 
+const BRAND_ACCENTS = ['#818cf8', '#d6c7b2', '#a5b4fc', '#34d399'] as const;
+
+function drawBrandDarkSurface(ctx: CanvasRenderingContext2D, w: number, h: number) {
+  const bgGrad = ctx.createLinearGradient(0, 0, w, h);
+  bgGrad.addColorStop(0, '#0b0d12');
+  bgGrad.addColorStop(0.52, '#111521');
+  bgGrad.addColorStop(1, '#171422');
+  ctx.fillStyle = bgGrad;
+  ctx.fillRect(0, 0, w, h);
+
+  // Subtle 40x40 obsidian grid.
+  ctx.save();
+  ctx.strokeStyle = 'rgba(231,229,228,0.045)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let gx = 40; gx < w; gx += 40) {
+    ctx.moveTo(gx + 0.5, 0);
+    ctx.lineTo(gx + 0.5, h);
+  }
+  for (let gy = 40; gy < h; gy += 40) {
+    ctx.moveTo(0, gy + 0.5);
+    ctx.lineTo(w, gy + 0.5);
+  }
+  ctx.stroke();
+  ctx.restore();
+
+  // Dual radial glows: indigo top-left, warm stone top-right.
+  const g1 = ctx.createRadialGradient(w * 0.1, -16, 10, w * 0.1, -16, 440);
+  g1.addColorStop(0, 'rgba(99,102,241,0.28)');
+  g1.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = g1;
+  ctx.fillRect(0, 0, w, h);
+
+  const g2 = ctx.createRadialGradient(w * 0.92, -16, 10, w * 0.92, -16, 360);
+  g2.addColorStop(0, 'rgba(214,199,178,0.14)');
+  g2.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = g2;
+  ctx.fillRect(0, 0, w, h);
+
+  // Subtle cubic Bezier telemetry waves in the header/background.
+  ctx.save();
+  ctx.lineCap = 'round';
+  const wave1 = ctx.createLinearGradient(0, 0, w, 0);
+  wave1.addColorStop(0, 'rgba(129,140,248,0.18)');
+  wave1.addColorStop(1, 'rgba(214,199,178,0.18)');
+  ctx.strokeStyle = wave1;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(0, 108);
+  ctx.bezierCurveTo(w * 0.25, 76, w * 0.52, 134, w, 86);
+  ctx.stroke();
+
+  const wave2 = ctx.createLinearGradient(0, 0, w, 0);
+  wave2.addColorStop(0, 'rgba(99,102,241,0.12)');
+  wave2.addColorStop(1, 'rgba(165,180,252,0.12)');
+  ctx.strokeStyle = wave2;
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.moveTo(0, 122);
+  ctx.bezierCurveTo(w * 0.3, 146, w * 0.65, 92, w, 114);
+  ctx.stroke();
+  ctx.restore();
+}
+
 function fit(ctx: CanvasRenderingContext2D, text: string, max: number): string {
   if (ctx.measureText(text).width <= max) return text;
   let t = text;
@@ -87,6 +151,7 @@ function drawLadderShareCard(canvas: HTMLCanvasElement, card: LadderCardData): b
         ink2: '#475569',
         ink3: '#526075',
         accentA: '#4f46e5',
+        accentMid: '#38bdf8',
         accentB: '#0891b2',
         kicker: '#3730a3',
         peakInk: '#0c5e75',
@@ -112,36 +177,37 @@ function drawLadderShareCard(canvas: HTMLCanvasElement, card: LadderCardData): b
         glowB: 'rgba(8,145,178,0.055)',
       }
     : {
-        bg: '#0c0f16',
-        border: 'rgba(255,255,255,0.09)',
-        hairline: 'rgba(255,255,255,0.08)',
+        bg: '#0b0d12',
+        border: 'rgba(165,180,252,0.18)',
+        hairline: 'rgba(165,180,252,0.12)',
         ink: '#f4f7fc',
-        ink2: '#adb6c8',
-        ink3: '#8c96ab',
+        ink2: '#b8c0d4',
+        ink3: '#8e97ad',
         accentA: '#6366f1',
-        accentB: '#22d3ee',
-        kicker: '#93c5fd',
-        peakInk: '#67e8f9',
-        trackBg: 'rgba(255,255,255,0.026)',
-        trackBorder: 'rgba(255,255,255,0.075)',
-        washA: 'rgba(99,102,241,0.11)',
-        washB: 'rgba(34,211,238,0.23)',
-        peakWashA: 'rgba(99,102,241,0.17)',
-        peakWashB: 'rgba(34,211,238,0.30)',
-        peakBorder: 'rgba(56,189,248,0.42)',
-        cursor: '#38bdf8',
-        cursorMid: 'rgba(56,189,248,0.34)',
-        microTop: 'rgba(56,189,248,0.24)',
-        microBot: 'rgba(56,189,248,0)',
-        ok: '#4ade80',
+        accentMid: '#818cf8',
+        accentB: '#d6c7b2',
+        kicker: '#c7d2fe',
+        peakInk: '#d6c7b2',
+        trackBg: 'rgba(17,21,33,0.72)',
+        trackBorder: 'rgba(165,180,252,0.12)',
+        washA: 'rgba(99,102,241,0.12)',
+        washB: 'rgba(214,199,178,0.20)',
+        peakWashA: 'rgba(99,102,241,0.20)',
+        peakWashB: 'rgba(214,199,178,0.30)',
+        peakBorder: 'rgba(129,140,248,0.52)',
+        cursor: '#a5b4fc',
+        cursorMid: 'rgba(165,180,252,0.34)',
+        microTop: 'rgba(129,140,248,0.26)',
+        microBot: 'rgba(129,140,248,0)',
+        ok: '#34d399',
         warn: '#fbbf24',
         warnBg: 'rgba(245,158,11,0.085)',
         warnBorder: 'rgba(251,191,36,0.45)',
         crit: '#f87171',
         critBg: 'rgba(248,113,113,0.08)',
         critBorder: 'rgba(248,113,113,0.4)',
-        glowA: 'rgba(99,102,241,0.13)',
-        glowB: 'rgba(34,211,238,0.10)',
+        glowA: 'rgba(99,102,241,0.28)',
+        glowB: 'rgba(214,199,178,0.14)',
       };
 
   const w = LADDER_CARD_W;
@@ -159,21 +225,25 @@ function drawLadderShareCard(canvas: HTMLCanvasElement, card: LadderCardData): b
   roundRect(ctx, 0, 0, w, h, 16);
   ctx.save();
   ctx.clip();
-  ctx.fillStyle = c.bg;
-  ctx.fillRect(0, 0, w, h);
-  const g1 = ctx.createRadialGradient(w * 0.08, -20, 10, w * 0.08, -20, 420);
-  g1.addColorStop(0, c.glowA);
-  g1.addColorStop(1, 'rgba(0,0,0,0)');
-  ctx.fillStyle = g1;
-  ctx.fillRect(0, 0, w, h);
-  const g2 = ctx.createRadialGradient(w * 0.94, -20, 10, w * 0.94, -20, 340);
-  g2.addColorStop(0, c.glowB);
-  g2.addColorStop(1, 'rgba(0,0,0,0)');
-  ctx.fillStyle = g2;
-  ctx.fillRect(0, 0, w, h);
+  if (light) {
+    ctx.fillStyle = c.bg;
+    ctx.fillRect(0, 0, w, h);
+    const g1 = ctx.createRadialGradient(w * 0.08, -20, 10, w * 0.08, -20, 420);
+    g1.addColorStop(0, c.glowA);
+    g1.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g1;
+    ctx.fillRect(0, 0, w, h);
+    const g2 = ctx.createRadialGradient(w * 0.94, -20, 10, w * 0.94, -20, 340);
+    g2.addColorStop(0, c.glowB);
+    g2.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g2;
+    ctx.fillRect(0, 0, w, h);
+  } else {
+    drawBrandDarkSurface(ctx, w, h);
+  }
   const topGrad = ctx.createLinearGradient(0, 0, w, 0);
   topGrad.addColorStop(0, c.accentA);
-  topGrad.addColorStop(0.55, '#38bdf8');
+  topGrad.addColorStop(0.55, c.accentMid);
   topGrad.addColorStop(1, c.accentB);
   ctx.fillStyle = topGrad;
   ctx.fillRect(0, 0, w, 2.5);
@@ -217,10 +287,26 @@ function drawLadderShareCard(canvas: HTMLCanvasElement, card: LadderCardData): b
   ctx.stroke();
   lx += 10;
 
-  ctx.fillStyle = c.kicker;
-  ctx.font = `650 11px ${mono}`;
-  ctx.fillText(card.categoryLabel, lx, topY + 11);
-  lx += ctx.measureText(card.categoryLabel).width + 10;
+  ctx.font = `650 10.5px ${mono}`;
+  if (light) {
+    ctx.fillStyle = c.kicker;
+    ctx.fillText(card.categoryLabel, lx, topY + 11);
+    lx += ctx.measureText(card.categoryLabel).width + 10;
+  } else {
+    const pillText = card.categoryLabel.toUpperCase();
+    const pillW = ctx.measureText(pillText).width + 16;
+    const pillH = 20;
+    const pillY = topY + 1;
+    roundRect(ctx, lx, pillY, pillW, pillH, 10);
+    ctx.fillStyle = '#1e1b4b';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(99,102,241,0.55)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = '#c7d2fe';
+    ctx.fillText(pillText, lx + 8, topY + 11);
+    lx += pillW + 10;
+  }
 
   if (card.simulated) {
     ctx.fillStyle = c.warn;
@@ -343,7 +429,9 @@ function drawLadderShareCard(canvas: HTMLCanvasElement, card: LadderCardData): b
   const rowH = 60;
   const rowGap = 8;
 
-  for (const row of card.rows) {
+  for (let rowIdx = 0; rowIdx < card.rows.length; rowIdx++) {
+    const row = card.rows[rowIdx];
+    if (!row) continue;
     const pct = Math.max(0, Math.min(1, row.barRatio));
     roundRect(ctx, pad, ry, innerW, rowH, 10);
     ctx.save();
@@ -375,13 +463,16 @@ function drawLadderShareCard(canvas: HTMLCanvasElement, card: LadderCardData): b
       }
     }
 
-    // Peak row left accent bar.
+    // Left accent bar: cycling brand accents in dark mode, peak-only in light mode.
     if (row.isPeak) {
       const pb = ctx.createLinearGradient(0, ry, 0, ry + rowH);
       pb.addColorStop(0, c.accentB);
       pb.addColorStop(1, c.accentA);
       ctx.fillStyle = pb;
       ctx.fillRect(pad, ry, 3.5, rowH);
+    } else if (!light && row.state !== 'excluded' && row.state !== 'failed') {
+      ctx.fillStyle = BRAND_ACCENTS[rowIdx % BRAND_ACCENTS.length] ?? '#818cf8';
+      ctx.fillRect(pad, ry, 3, rowH);
     }
     ctx.restore();
 
@@ -507,21 +598,35 @@ export function drawShareCard(
   const ladder = extractLadderCard(run, spec);
   if (ladder) return drawLadderShareCard(canvas, ladder);
 
+  const light = document.documentElement.dataset.theme === 'light';
   const cs = getComputedStyle(document.documentElement);
   const v = (name: string, fb: string) => cs.getPropertyValue(name).trim() || fb;
   const font = v('--font-sans', 'system-ui, sans-serif');
-  const c = {
-    bg: v('--surface-2', '#18191e'),
-    glow: v('--bg-glow-1', 'rgba(98,116,255,0.16)'),
-    text1: v('--text-1', '#f3f4f6'),
-    text2: v('--text-2', '#a8acb5'),
-    text3: v('--text-3', '#8b8f99'),
-    sep: v('--separator-strong', 'rgba(255,255,255,0.14)'),
-    accent: v('--accent-fill', '#4b5ee4'),
-    ok: v('--ok-text', '#62db9a'),
-    warn: v('--warn-text', '#f6c566'),
-    crit: v('--crit-text', '#ff8c85'),
-  };
+  const c = light
+    ? {
+        bg: v('--surface-2', '#18191e'),
+        glow: v('--bg-glow-1', 'rgba(98,116,255,0.16)'),
+        text1: v('--text-1', '#f3f4f6'),
+        text2: v('--text-2', '#a8acb5'),
+        text3: v('--text-3', '#8b8f99'),
+        sep: v('--separator-strong', 'rgba(255,255,255,0.14)'),
+        accent: v('--accent-fill', '#4b5ee4'),
+        ok: v('--ok-text', '#62db9a'),
+        warn: v('--warn-text', '#f6c566'),
+        crit: v('--crit-text', '#ff8c85'),
+      }
+    : {
+        bg: '#0b0d12',
+        glow: 'rgba(99,102,241,0.28)',
+        text1: '#f4f7fc',
+        text2: '#b8c0d4',
+        text3: '#8e97ad',
+        sep: 'rgba(165,180,252,0.18)',
+        accent: '#6366f1',
+        ok: '#34d399',
+        warn: '#fbbf24',
+        crit: '#f87171',
+      };
   const { source, sub, workload, lines, heads } = summary;
   const offset = panelHeight(lines);
   const height = CARD_H + offset;
@@ -536,13 +641,23 @@ export function drawShareCard(
   roundRect(ctx, 0, 0, CARD_W, height, 24);
   ctx.save();
   ctx.clip();
-  ctx.fillStyle = c.bg;
-  ctx.fillRect(0, 0, CARD_W, height);
-  const g = ctx.createRadialGradient(80, -40, 10, 80, -40, 420);
-  g.addColorStop(0, c.glow);
-  g.addColorStop(1, 'rgba(0,0,0,0)');
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, CARD_W, height);
+  if (light) {
+    ctx.fillStyle = c.bg;
+    ctx.fillRect(0, 0, CARD_W, height);
+    const g = ctx.createRadialGradient(80, -40, 10, 80, -40, 420);
+    g.addColorStop(0, c.glow);
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, CARD_W, height);
+  } else {
+    drawBrandDarkSurface(ctx, CARD_W, height);
+    const topGrad = ctx.createLinearGradient(0, 0, CARD_W, 0);
+    topGrad.addColorStop(0, '#6366f1');
+    topGrad.addColorStop(0.55, '#818cf8');
+    topGrad.addColorStop(1, '#d6c7b2');
+    ctx.fillStyle = topGrad;
+    ctx.fillRect(0, 0, CARD_W, 2.5);
+  }
   ctx.restore();
   ctx.strokeStyle = c.sep;
   ctx.lineWidth = 1;
@@ -614,29 +729,49 @@ export function drawShareCard(
   ctx.translate(0, offset);
   const colW = (CARD_W - pad * 2) / Math.max(1, heads.length);
   heads.forEach((r, i) => {
-    const x = pad + i * colW;
+    const colX = pad + i * colW;
+    const cardInset = light ? 0 : 12;
+    if (!light) {
+      const cardW = colW - 10;
+      const cardY = 148;
+      const cardH = 108;
+      roundRect(ctx, colX, cardY, cardW, cardH, 10);
+      ctx.save();
+      ctx.clip();
+      ctx.fillStyle = 'rgba(17,21,33,0.72)';
+      ctx.fillRect(colX, cardY, cardW, cardH);
+      ctx.fillStyle = BRAND_ACCENTS[i % BRAND_ACCENTS.length] ?? '#818cf8';
+      ctx.fillRect(colX, cardY, 3, cardH);
+      ctx.restore();
+      ctx.strokeStyle = 'rgba(165,180,252,0.14)';
+      ctx.lineWidth = 1;
+      roundRect(ctx, colX + 0.5, cardY + 0.5, cardW - 1, cardH - 1, 10);
+      ctx.stroke();
+    }
+    const x = colX + cardInset;
+    const innerColW = colW - cardInset - (light ? 0 : 10);
     ctx.fillStyle = c.text3;
     ctx.font = `600 11px ${font}`;
-    wrap2(ctx, `${r.label}${r.node_id && run.nodes.length > 1 ? ` · ${r.node_id}` : ''}`.toUpperCase(), colW - 16).forEach((line, j, all) => {
+    wrap2(ctx, `${r.label}${r.node_id && run.nodes.length > 1 ? ` · ${r.node_id}` : ''}`.toUpperCase(), innerColW - 16).forEach((line, j, all) => {
       ctx.fillText(line, x, 172 - (all.length - 1 - j) * 14);
     });
     ctx.fillStyle = c.text1;
     const num = signedFormat(r)(r.value);
     const unit = `${unitText(r.unit)}${modelledOn(r.extras) ? MODELLED_MARK : ''}`;
     ctx.font = `500 15px ${font}`;
-    const maxValueWidth = Math.max(48, colW - 18 - ctx.measureText(unit).width);
+    const maxValueWidth = Math.max(48, innerColW - 18 - ctx.measureText(unit).width);
     ctx.font = `700 ${heads.length > 2 ? 36 : 44}px ${font}`;
     ctx.fillText(num, x, heads.length > 2 ? 214 : 220, maxValueWidth);
     const nw = Math.min(ctx.measureText(num).width, maxValueWidth);
     ctx.fillStyle = c.text2;
     ctx.font = `500 15px ${font}`;
-    ctx.fillText(unit, x + nw + 6, heads.length > 2 ? 214 : 220, colW - nw - 18);
+    ctx.fillText(unit, x + nw + 6, heads.length > 2 ? 214 : 220, innerColW - nw - 18);
     const d = resultDelta(r, regressionPct);
     ctx.font = `600 12px ${font}`;
     if (d) {
       ctx.fillStyle = d.regression ? c.crit : d.tone === 'better' ? c.ok : d.tone === 'worse' ? c.warn : c.text2;
       const word = d.regression ? 'Regression' : d.tone === 'better' ? 'better' : d.tone === 'worse' ? 'worse' : 'same';
-      ctx.fillText(fit(ctx, heads.length > 2 ? `${d.text} · ${word}` : `${d.text} vs baseline · ${word}`, colW - 16), x, 244);
+      ctx.fillText(fit(ctx, heads.length > 2 ? `${d.text} · ${word}` : `${d.text} vs baseline · ${word}`, innerColW - 16), x, 244);
     } else {
       ctx.fillStyle = c.text3;
       ctx.fillText(run.baseline_for ? 'Baseline run' : 'No baseline', x, 244);
@@ -771,7 +906,7 @@ export function ShareCardDialog({ run: original, spec, onClose }: { run: BenchRu
     imgCopied === 'done'
       ? 'Copied to the clipboard'
       : imgCopied === 'failed'
-        ? 'The browser blocked the clipboard — download instead'
+        ? 'The browser blocked the clipboard; download instead'
         : textCopied?.key === 'summary'
           ? textCopied.ok ? 'Copied summary text' : 'The browser blocked the clipboard'
           : '';
