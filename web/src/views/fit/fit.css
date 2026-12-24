@@ -26,6 +26,10 @@
 }
 
 .fit-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr)); gap: var(--space-4) var(--space-6); align-items: start; }
+.fit-source-inputs { grid-template-columns: minmax(0, 2fr) minmax(12rem, 1fr); }
+@media (max-width: 48rem) {
+  .fit-source-inputs { grid-template-columns: minmax(0, 1fr); }
+}
 .fit-wide { grid-column: 1 / -1; min-width: 0; }
 .fit-field { min-width: 0; }
 .fit-field .ds-formfield__control { justify-items: start; }
@@ -38,6 +42,8 @@
 .fit-weights--files { align-items: center; gap: var(--space-3); }
 .fit-note { margin-block-start: var(--space-1); font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--ok-text); }
 .fit-actions { display: flex; justify-content: flex-end; }
+.fit-workload .fit-presets__list { align-items: center; }
+.fit-workload p { margin: var(--space-2) 0 0; font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--text-2); text-wrap: pretty; }
 
 .fit-sums { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(11rem, 100%), 1fr)); gap: var(--space-4) var(--space-6); margin: 0 0 var(--space-5); }
 .fit-sums dt { font-size: var(--fs-footnote); line-height: var(--lh-footnote); color: var(--text-2); }

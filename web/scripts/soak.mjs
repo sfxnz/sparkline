@@ -11,6 +11,7 @@
 //
 //   SOAK_MINUTES=1440 npm run soak            # a true 24 h session (default 60 min)
 //   node scripts/soak.mjs --minutes 75 --speed 8 --port 9712 --dist dist --out perf
+//   node scripts/soak.mjs --inference --cycle 12  # repeat the model, capacity and comparison workflow
 //
 // Writes <out>/soak.csv (one row per sample, flushed as it goes) and <out>/soak.svg.
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -28,6 +29,7 @@ const sampleS = Number(option('sample', 120));
 const warmupMin = Number(option('warmup', Math.min(10, minutes / 4)));
 const HEAP_SLOPE_LIMIT_MB_H = 1;
 const snapshots = !process.argv.includes('--no-snapshots');
+const inference = process.argv.includes('--inference');
 /** Heap snapshot node types that are the app's own data (the rest: V8 code and metadata, browser-native objects). */
 const APP_TYPES = new Set(['object', 'array', 'string', 'concatenated string', 'sliced string', 'closure', 'number', 'regexp', 'bigint']);
 
@@ -36,7 +38,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 mkdirSync(out, { recursive: true });
 const csvPath = join(out, 'soak.csv');
-writeFileSync(csvPath, 'wall_min,demo_h,heap_mb,heap_total_mb,dom_nodes,listeners,documents,uplot,route_changes\n');
+writeFileSync(csvPath, 'wall_min,demo_h,heap_mb,heap_total_mb,dom_nodes,listeners,documents,uplot,route_changes,tree_nodes\n');
 
 const demo = await startDemo({ port, speed, ...(dist ? { dist } : {}) });
 const browser = await chromium.launch();
@@ -53,7 +55,19 @@ try {
   await page.goto(demo.url);
   await waitLive(page);
   const nodes = ((await (await fetch(`${demo.url}/api/v1/cluster`)).json()).nodes ?? []).map((n) => n.node_id);
-  const routes = ['/', ...nodes.flatMap((id) => TABS.map((t) => `/node/${id}${t}`)), '/alerts', '/benchmarks', '/settings', '/wall'];
+  let routes = ['/', ...nodes.flatMap((id) => TABS.map((t) => `/node/${id}${t}`)), '/alerts', '/benchmarks', '/settings', '/wall'];
+  if (inference) {
+    const response = await fetch(`${demo.url}/api/v1/bench/runs?bench_id=llm-inference`);
+    if (!response.ok) throw new Error(`Load demo inference history: HTTP ${response.status}`);
+    const runs = (await response.json()).filter((r) => r.status === 'succeeded');
+    const sweep = runs.find((r) => r.params.sweep);
+    const single = runs.find((r) => !r.params.sweep);
+    if (!sweep || !single) throw new Error('Missing seeded demo inference runs');
+    routes = [
+      '/node/spark1#model-servers', '/benchmarks', `/benchmarks/runs/${sweep.id}`,
+      `/benchmarks/compare?ids=${sweep.id},${single.id}`, '/alerts?alertNode=spark1&alertPort=8000',
+    ];
+  }
 
   const t0 = Date.now();
   const elapsedMin = () => (Date.now() - t0) / 60_000;
@@ -64,11 +78,19 @@ try {
   const sample = async () => {
     await navigate(page, '/');
     await sleep(5000);
+    if (inference) await waitLive(page);
     await cdp.send('HeapProfiler.collectGarbage');
     await cdp.send('HeapProfiler.collectGarbage');
     const m = Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map((x) => [x.name, x.value]));
     const dom = await cdp.send('Memory.getDOMCounters');
-    const uplot = await page.evaluate(() => document.querySelectorAll('.uplot').length);
+    // CDP includes retained nodes outside the document. Count the current page too, so a
+    // changing status banner can be distinguished from a detached page or dialog.
+    const { uplot, treeNodes } = await page.evaluate(() => {
+      const nodes = document.createNodeIterator(document, NodeFilter.SHOW_ALL);
+      let count = 0;
+      while (nodes.nextNode()) count++;
+      return { uplot: document.querySelectorAll('.uplot').length, treeNodes: count };
+    });
     const wall = elapsedMin();
     const row = {
       wall_min: +wall.toFixed(2),
@@ -80,6 +102,7 @@ try {
       documents: dom.documents,
       uplot,
       route_changes: step,
+      tree_nodes: treeNodes,
     };
     rows.push(row);
     appendFileSync(csvPath, `${Object.values(row).join(',')}\n`);
@@ -112,13 +135,30 @@ try {
       nextSample += sampleS / 60;
       if (snapshots && !snaps.length && now >= warmupMin) snaps.push(await snapshotByType());
     }
+    const scheduledRoute = routes[step % routes.length] ?? '/';
+    let route = scheduledRoute;
     if (now >= nextBench) {
       // A short simulated run (the demo never touches hardware): exercises bench messages and the bench store.
-      await startBench(demo.url, 'gpu-matmul', [nodes[step % nodes.length] ?? 'spark1'], { iterations: 10, warmup: 1, sizes: ['4096'], dtypes: ['bf16'] }).catch((e) => console.warn(String(e)));
+      if (inference) {
+        const id = await startBench(demo.url, 'llm-inference', ['spark1'], { sweep: true, concurrency: 8 });
+        route = `/benchmarks/runs/${id}`;
+      } else {
+        await startBench(demo.url, 'gpu-matmul', [nodes[step % nodes.length] ?? 'spark1'], { iterations: 10, warmup: 1, sizes: ['4096'], dtypes: ['bf16'] }).catch((e) => console.warn(String(e)));
+      }
       nextBench += 10;
     }
-    const route = routes[step % routes.length] ?? '/';
     await navigate(page, route);
+    if (inference) {
+      // A page that fails to render its data can otherwise look like a memory improvement.
+      if (route.startsWith('/node/')) await page.getByRole('region', { name: 'Model server on port 8000' }).waitFor();
+      if (route === '/benchmarks') await page.getByRole('table', { name: 'Benchmark runs' }).waitFor();
+      if (route.startsWith('/benchmarks/runs/')) {
+        const name = route === scheduledRoute ? 'Capacity planner' : 'Concurrency streams';
+        await page.getByRole('region', { name }).waitFor();
+      }
+      if (route.startsWith('/benchmarks/compare')) await page.getByRole('row', { name: /Highest match/ }).waitFor();
+      if (route.startsWith('/alerts')) await page.getByRole('group', { name: 'Model server alerts' }).waitFor();
+    }
     step++;
     // Exercise dialogs and the history loader too: the palette every few steps, a fixed range on some charts.
     if (step % 5 === 0) {
@@ -139,6 +179,7 @@ try {
   await sample();
   if (snapshots && snaps.length) snaps.push(await snapshotByType());
   if (errors.length) console.warn(`page errors (${errors.length}):\n${errors.slice(0, 5).join('\n')}`);
+  if (inference && errors.length) throw new Error('Inference navigation produced page errors');
 } finally {
   await browser.close();
   await demo.stop();

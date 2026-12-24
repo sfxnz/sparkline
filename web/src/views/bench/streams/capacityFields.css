@@ -1,0 +1,3 @@
+.strm-capacity__fields { display: grid; gap: var(--space-3); grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
+.strm-capacity__field { display: grid; align-content: start; gap: var(--space-1); min-width: 0; }
+.strm-capacity__field label { font-size: var(--fs-footnote); line-height: var(--lh-footnote); font-weight: 600; color: var(--text-2); }

@@ -5,6 +5,23 @@ export type ThemePref = 'system' | 'dark' | 'light';
 export type TimeRange = 'live' | '5m' | '1h' | '24h' | '7d';
 export type TextDir = 'ltr' | 'rtl';
 
+export interface CapacityTargets {
+  firstTokenMs: number;
+  decodeRate: number;
+  failurePct: number;
+}
+
+export const CAPACITY_LIMITS = {
+  firstTokenMs: [1, 600_000],
+  decodeRate: [0, 1_000_000],
+  failurePct: [0, 100],
+} as const;
+
+export function validCapacityValue(key: keyof CapacityTargets, value: unknown): value is number {
+  const [min, max] = CAPACITY_LIMITS[key];
+  return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
+}
+
 export interface Prefs {
   theme: ThemePref;
   reduceTransparency: boolean;
@@ -15,6 +32,8 @@ export interface Prefs {
   /** Getting started on the overview: true shows every row, false one line. null follows how far the person is
    *  (the console's Onboarding): every row on a first visit, one line once they have opened something. */
   guideOpen: boolean | null;
+  /** Shared across sweep results and new model-server alert suggestions in this browser. */
+  capacityTargets?: CapacityTargets;
   /** Optional explicit text direction override for RTL testing/switching. */
   dir?: TextDir;
 }
@@ -62,6 +81,12 @@ export function loadPrefs(): Prefs {
     guideOpen: typeof p.guideOpen === 'boolean' ? p.guideOpen : null,
   };
   if (p.dir === 'ltr' || p.dir === 'rtl') out.dir = p.dir;
+  if (p.capacityTargets && typeof p.capacityTargets === 'object') {
+    const { firstTokenMs, decodeRate, failurePct } = p.capacityTargets as Partial<CapacityTargets>;
+    if (validCapacityValue('firstTokenMs', firstTokenMs) && validCapacityValue('decodeRate', decodeRate) && validCapacityValue('failurePct', failurePct)) {
+      out.capacityTargets = { firstTokenMs, decodeRate, failurePct };
+    }
+  }
   return out;
 }
 

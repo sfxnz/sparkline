@@ -104,6 +104,40 @@ def test_a_manifest_larger_than_the_cap_is_refused_as_too_large(console, hub):
     assert huge.servable.message == "sparkline.toml is too large"
 
 
+def test_capacity_follows_the_pinned_head_even_when_the_list_is_cached(console, hub):
+    repo = "Profiled-2x-dgx-spark"
+    plain = manifest(nodes=2, min_available_gib=100)
+    body = (
+        plain
+        + """
+[capacity]
+ranks = 2
+bytes_per_rank = 103079215104
+context_tokens = 262144
+max_sequences = 8
+pool_tokens = 1179648
+partitions = 2
+block_tokens = 512
+"""
+    )
+    hub.add(repo, body)
+    [listed] = recipes(console).recipes
+    assert listed.capacity.max_sequences == 8
+    assert (listed.capacity.partitions, listed.capacity.block_tokens) == (2, 512)
+    path = f"/api/v1/recipes/{repo}/preflight"
+    sha = hub.push(repo, body.replace("max_sequences = 8", "max_sequences = 4"))
+    preflight = console.get(path).json()
+    assert preflight["sha"] == sha
+    assert preflight["recipe"]["capacity"] == listed.capacity.model_dump() | {"max_sequences": 4}
+    hub.push(repo, plain)
+    assert console.get(path).json()["recipe"]["capacity"] is None
+    hub.push(repo, body.replace("ranks = 2", "ranks = 1"))
+    response = console.get(path)
+    assert response.status_code == 409 and "capacity" in response.json()["problem"]["message"]
+    [invalid] = recipes(console, refresh=True).recipes
+    assert invalid.servable is not None and invalid.capacity is None
+
+
 def test_the_list_stops_at_300_repositories(console, hub):
     for i in range(350):
         hub.add(f"r{i:03d}-dgx-spark")

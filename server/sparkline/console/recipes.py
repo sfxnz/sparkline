@@ -135,6 +135,7 @@ def described(recipe: Recipe, raw: bytes | None) -> tuple[Recipe, Manifest | Non
         "min_available_gib": m.min_available_gib,
         "models": [x.repo for x in m.models],
         "image": m.image.ref or m.image.build[-1].tag,
+        "capacity": m.capacity,
     }
     return recipe.model_copy(update=summary), m
 

@@ -272,6 +272,30 @@ async def test_run_discards_warmup_tick():
     assert s.ring.rows()[0][1]["gpu0.util"] == 2.0
 
 
+@pytest.mark.parametrize("interval_ms", [250, 1000, 5000])
+async def test_first_two_samples_are_one_interval_apart(monkeypatch, interval_ms):
+    """Exercise the real loop with a virtual clock so executor scheduling cannot affect the assertion."""
+    s = Sampler("n1", [FakeMem(), FakeCpu()], interval_ms=interval_ms)
+    now = asyncio.get_running_loop().time()
+    waits = []
+
+    async def advance(delay):
+        nonlocal now
+        waits.append(delay)
+        now += delay
+        if len(waits) == 2:
+            raise asyncio.CancelledError
+
+    try:
+        with monkeypatch.context() as clock, pytest.raises(asyncio.CancelledError):
+            clock.setattr(asyncio.get_running_loop(), "time", lambda: now)
+            clock.setattr(asyncio, "sleep", advance)
+            await s.run()
+        assert waits == pytest.approx([interval_ms / 1000] * 2)
+    finally:
+        await s.stop()
+
+
 def test_procs_ts_marks_the_last_process_refresh():
     class Procs:
         name = "procs"

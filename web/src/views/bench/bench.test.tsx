@@ -197,13 +197,15 @@ describe('M10 landmarks, URL deep-linking, and ConfigureDialog dirty guard', () 
   });
 
   it('opens ConfigureDialog from ?configure=1&node=spark2 and opens RunView from ?run=<id>', async () => {
+    const r = run({ id: 'r-deep', bench_id: 'gpu-matmul', status: 'succeeded' });
     vi.stubGlobal(
       'fetch',
       vi.fn((url: string) => {
         if (url.includes('/catalog')) {
-          return Promise.resolve(new Response(JSON.stringify([MATMUL]), { status: 200, headers: { 'content-type': 'application/json' } }));
+          return Promise.resolve(Response.json([MATMUL]));
         }
-        return Promise.resolve(new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } }));
+        if (url.endsWith('/bench/runs/r-deep')) return Promise.resolve(Response.json({ ...r, baseline_for: true }));
+        return Promise.resolve(Response.json([]));
       }),
     );
     window.history.replaceState(null, '', '/benchmarks?configure=1&node=spark2');
@@ -212,11 +214,11 @@ describe('M10 landmarks, URL deep-linking, and ConfigureDialog dirty guard', () 
     expect(screen.getByRole('checkbox', { name: /spark2/ })).toBeChecked();
     view.unmount();
 
-    const r = run({ id: 'r-deep', bench_id: 'gpu-matmul', status: 'succeeded' });
     useBench.setState({ runs: { 'r-deep': r } });
     window.history.replaceState(null, '', '/benchmarks?run=r-deep');
     render(<Benchmarks />);
     expect(screen.getByRole('heading', { level: 1, name: /GPU matmul|gpu-matmul/ })).toBeInTheDocument();
+    await waitFor(() => { expect(useBench.getState().runs['r-deep']?.baseline_for).toBe(true); });
   });
 
   it('warns before discarding modified or step-2 edits and shows visible validation without .is-soft-disabled', () => {

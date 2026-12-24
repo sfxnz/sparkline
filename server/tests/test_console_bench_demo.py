@@ -14,8 +14,16 @@ from test_agent_bench_runner import amd_info, mac_info
 
 from sparkline.agent.bench.runner import DETAIL_MAX_BYTES, LIVE_MAX_BYTES
 from sparkline.agent.bench.specs import REGISTRY as AGENT_REGISTRY
-from sparkline.common.schema import BenchRun, BenchSpec, BenchStartRequest, Event, NodeBenchState
-from sparkline.console import demo_bench
+from sparkline.common.schema import (
+    BenchRun,
+    BenchSpec,
+    BenchStartRequest,
+    Event,
+    LoadedModel,
+    ModelServerSample,
+    NodeBenchState,
+)
+from sparkline.console import demo_bench, demo_serve
 from sparkline.console.app import create_app
 from sparkline.console.bench import REGISTRY, BenchError, params_key, validate_params
 from sparkline.console.bench_store import BenchStore
@@ -98,7 +106,7 @@ def test_ws1_offers_its_four_gpus_to_the_gpu_benchmarks_and_spark1_offers_none()
 
 
 ON_GB10_RATES = {"gpu-matmul", "mem-bandwidth", "nccl-allreduce", "storage-fio"}
-ON_GB10_RATES |= {"llm-inference", "llm-showcase", "tool-eval"}
+ON_GB10_RATES |= {"llm-decode", "llm-prefill", "llm-inference", "llm-showcase", "tool-eval"}
 
 
 def test_only_ws1_says_it_has_no_estimate_for_benchmarks_timed_on_gb10_rates(mixed):
@@ -236,6 +244,8 @@ def test_demo_durations_are_compressed():
             assert 6 <= demo_duration(b, p) <= real / 4
         elif b == "llm-showcase":  # likewise: the streams play at double speed, 4 s at least
             assert 4.6 <= demo_duration(b, p) <= real / 3
+        elif b in ("llm-decode", "llm-prefill"):
+            assert 4.0 <= demo_duration(b, p) <= real
         else:
             assert demo_duration(b, p) == max(4.0, real / 10)
     assert demo_duration("thermal-soak", validate("thermal-soak", {"minutes": 30})) == 90
@@ -310,6 +320,8 @@ def test_demo_storage_run_loads_the_disk_and_says_runs_are_compressed():
     assert m.sample_at(t + 1.5).disk[0].read_bps > 5e9  # then sequential read
     assert after.write_bps < 1e8
     desc = {s.id: s.description for s in demo_catalog("spark1", m.info)}
+    assert desc.pop("llm-decode").endswith(demo_bench.DECODE_NOTE)
+    assert desc.pop("llm-prefill").endswith(demo_bench.PREFILL_NOTE)
     assert desc.pop("llm-inference").endswith(demo_bench.LLM_NOTE)  # compressed less: streams to watch
     assert desc.pop("llm-showcase").endswith(demo_bench.SHOWCASE_NOTE)
     assert desc["tool-eval"].endswith(demo_bench.TE_NOTE)  # trials compressed more: still watchable
@@ -376,7 +388,15 @@ def test_demo_history_is_seeded_with_a_baseline_and_a_regression(demo):
     runs = [BenchRun.model_validate(r) for r in demo.get("/api/v1/bench/runs").json()]
     assert len(runs) == len(demo_bench._SEED) and {r.bench_id for r in runs} == set(REGISTRY)
     assert {r.status for r in runs} == {"succeeded", "failed", "cancelled"}
-    assert all(r.params_key == params_key(r.bench_id, r.params) for r in runs)  # as the console keys runs
+    for run in runs:
+        expected = json.loads(params_key(run.bench_id, run.params))
+        if run.bench_id == "llm-inference":
+            expected["model"] = run.results[0].extras["model"]
+            expected["@engine"] = run.results[0].extras["engine"].casefold()
+            expected["@node"] = run.nodes[0]
+            assert "baseline_issue" not in run.metadata
+            assert run.metadata["inference_coverage"]["successful"] > 0
+        assert json.loads(run.params_key) == expected
     latest = runs[0]
     assert latest.bench_id == "gpu-matmul" and latest.baseline_run_id is not None
     bf16 = next(x for x in latest.results if x.metric == "bf16_tflops")
@@ -425,6 +445,9 @@ def test_demo_llm_streams_are_plausible_and_within_the_agents_limits():
         assert len(snap["streams"]) == 32 and _compact(snap) <= LIVE_MAX_BYTES
     assert "decode" in {s["state"] for s in mid["streams"]} and any(s["think"] for s in mid["streams"])
     assert [s["state"] for s in end["streams"]] == ["done"] * 32 and end["completed_levels"] == levels
+    timeline = qwen.detail(6)["timeline"]["32"]
+    rate = timeline["cols"].index("decode_tok_s")
+    assert [row[rate] for row in timeline["rows"]] == [round(r.rate, 2) for r in qwen.plan[5]]
     times = [qwen.duration(0) * f for f in (0.1, 0.3, 0.6, 1.0)]  # one stream, request after request
     chars = [qwen.snapshot(0, t)["streams"][0]["chars"] for t in times]
     assert chars == sorted(chars) and chars[-1] > chars[0]
@@ -437,6 +460,8 @@ def test_demo_llm_streams_are_plausible_and_within_the_agents_limits():
     val = {r.metric: r.value for r in results}
     for lv in levels:  # the sweep table shows exactly the results' numbers, as the payload's does
         n = lv["level"]
+        assert lv["completion_tokens_source"] == "simulated" and lv["decode_samples"] == lv["ok"]
+        assert val[f"decode_tok_s_p10_c{n}"] == lv["decode_tok_s_p10"]
         assert (val[f"decode_tok_s_total_c{n}"], val[f"decode_tok_s_c{n}"]) == (
             lv["out_tok_s"],
             lv["decode_tok_s_p50"],
@@ -450,6 +475,7 @@ def test_demo_llm_streams_are_plausible_and_within_the_agents_limits():
         "prefill_tok_s",
         "ttft_p95_ms",
         "decode_tok_s_total",
+        "decode_tok_s_p10",
         "serving_gpu_mem_gib",
         "mem_used_delta_gib",
     ]
@@ -458,6 +484,270 @@ def test_demo_llm_streams_are_plausible_and_within_the_agents_limits():
     assert _compact(most.snapshot(5, most.duration(5) / 3)) <= LIVE_MAX_BYTES
     detail = most.detail(6)
     assert _compact(detail) <= DETAIL_MAX_BYTES and all(t["truncated"] for t in detail["timeline"].values())
+
+
+@pytest.mark.parametrize(("api", "template"), [("chat", 14), ("completions", 0)])
+@pytest.mark.parametrize(("node", "port", "limit"), [("spark1", 8000, 262_144), ("spark3", 8001, 40_960)])
+def test_demo_context_counts_the_template_and_reserved_output_for_each_request(
+    node, port, limit, api, template
+):
+    servers = DemoModel(node, T0).sample_at(T0).llm
+    params = {
+        "base_url": f"http://127.0.0.1:{port}/v1",
+        "api": api,
+        "prompt_tokens": limit - 128 - template,
+        "max_tokens": 128,
+        "concurrency": 2,
+        "requests": 2,
+    }
+    p = validate("llm-inference", params)
+    llm = demo_bench.LlmDemo(p, node, random.Random(0), servers)
+    level = llm.summary(0)
+    assert not llm.error and level["ok"] == 2
+    assert level["served_context_tokens"] == limit
+    assert level["prompt_tokens_min"] == level["prompt_tokens_max"] == limit - 128
+    assert level["prompt_tokens"] == 2 * (limit - 128) and level["prompt_tokens_source"] == "simulated"
+    extras = [r.extras for r in llm.results()]
+    assert all(ex["served_context_tokens"] == limit and ex["simulated"] for ex in extras)
+    assert all(ex["prompt_tokens_source"] == "simulated" for ex in extras if "prompt_tokens" in ex)
+
+    # No successful request to measure once even one more token is requested.
+    p["prompt_tokens"] += 1
+    too_long = demo_bench.LlmDemo(p, node, random.Random(0), servers)
+    failed = too_long.summary(0)
+    assert too_long.error and not too_long.results()
+    assert failed["failed"] == 2 and failed["prompt_tokens"] == failed["ok"] == failed["decode_samples"] == 0
+    assert failed["overlap_streams"] == 0
+    assert failed["prompt_tokens_min"] is failed["prompt_tokens_max"] is failed["ttft_p95_ms"] is None
+
+
+def test_demo_does_not_borrow_another_models_served_window():
+    [server] = DemoModel("spark1", T0).sample_at(T0).llm
+    model = server.models[0]
+    for params, servers in [
+        ({"model": "a/different-model"}, [server]),
+        ({"base_url": "http://127.0.0.1:8010"}, [server]),
+        ({"base_url": "http://192.168.1.5:8000"}, [server]),
+        ({}, [server, server]),
+        ({}, [server.model_copy(update={"state": "down"})]),
+        ({}, [server.model_copy(update={"values": {"up": 0}})]),
+        ({}, [server.model_copy(update={"connect_host": None})]),
+        ({}, [server.model_copy(update={"models": [model.model_copy(update={"id_shortened": True})]})]),
+    ]:
+        p = validate("llm-inference", params)
+        llm = demo_bench.LlmDemo(p, "spark1", random.Random(0), servers)
+        assert "served_context_tokens" not in llm.summary(0)
+        assert all("served_context_tokens" not in r.extras for r in llm.results())
+
+
+def test_demo_long_context_sweeps_compress_playback_and_keep_the_simulated_timings():
+    sweeps = []
+    for context in (128, 192, 256):
+        p = validate(
+            "llm-inference",
+            {"concurrency": 8, "requests": 1, "sweep": True, "prompt_tokens": (context - 8) * 1024},
+        )
+        llm = demo_bench.LlmDemo(p, "spark1", random.Random(3))
+        assert demo_duration("llm-inference", p) == sum(llm.walls()) == 16.6
+        assert llm.sizes == [1, 2, 4, 8] and llm.counts == [1, 2, 4, 8]
+        sweeps.append(llm.detail(4)["levels"])
+    for short, medium, long in zip(*sweeps, strict=True):
+        assert short["ttft_p95_ms"] < medium["ttft_p95_ms"] < long["ttft_p95_ms"]
+        assert short["decode_tok_s_p10"] > medium["decode_tok_s_p10"] > long["decode_tok_s_p10"]
+        assert 4 < short["wall_s"] < medium["wall_s"] < long["wall_s"]
+
+
+def test_demo_duo_coding_sweeps_measure_all_35_requests_from_their_decode_intervals():
+    model = "demo-models/Duo-90B-EXL3"
+    server = ModelServerSample(
+        port=8020,
+        adapter="prometheus",
+        container="sparkline-serve-demo-r0",
+        values={"up": 1.0},
+        models=[LoadedModel(name=model, id_shortened=False, served_context_tokens=262_144)],
+    )
+    requests = 0
+    for context, agents in [(128, 8), (192, 6), (256, 4)]:
+        params = {
+            "base_url": "http://127.0.0.1:8020",
+            "model": model,
+            "prompt_tokens": (context - 8 - 2) * 1024,  # reply reserve and tokenizer margin
+            "max_tokens": 128,
+            "concurrency": agents,
+            "requests": 1,
+            "sweep": True,
+        }
+        llm = demo_bench.LlmDemo(validate("llm-inference", params), "spark1", random.Random(3), [server])
+        assert llm.target.profile and llm.active_limit == agents
+        detail = llm.detail(len(llm.sizes))
+        for level in detail["levels"]:
+            rows = detail["timeline"][str(level["level"])]["rows"]
+            requests += len(rows)
+            assert max(r[3] for r in rows) < min(r[4] for r in rows)  # latest first before earliest last
+            assert level["overlap_streams"] == level["level"] == len(rows)
+        assert all(
+            r.extras["overlap_streams"] == r.extras["level"] for r in llm.results() if "level" in r.extras
+        )
+    assert requests == 35
+
+
+@pytest.mark.parametrize(("tokens", "overlap"), [(1, 0), (2, 1), (128, 2)])
+def test_demo_overlapping_prefill_alone_does_not_establish_concurrent_decode(tokens, overlap):
+    params = {"prompt_tokens": 120_832, "max_tokens": tokens, "concurrency": 2, "requests": 2}
+    llm = demo_bench.LlmDemo(validate("llm-inference", params), "spark1", random.Random(0))
+    a, b = llm.plan[0]
+    assert a.sent == b.sent == 0 and a.first < b.first
+    if tokens == 2:
+        assert a.first < a.end < b.first < b.end
+    level = llm.snapshot(0, llm.duration(0))["completed_levels"][0]
+    assert level["ok"] == 2 and level["overlap_streams"] == overlap
+    assert llm.results()[0].extras["overlap_streams"] == overlap
+
+
+@pytest.mark.parametrize(("advance", "overlap"), [(0, 1), (0.00001, 2)])
+def test_demo_overlap_uses_unrounded_intervals_including_requests_beyond_the_timeline(
+    monkeypatch, advance, overlap
+):
+    # Alternate slots that start decoding just when the previous slot finishes. In the second
+    # case only the last pair overlaps, and by less than the timeline's timestamp precision.
+    def schedule(self, size, n, *_):
+        rows = []
+        for i in range(n):
+            sent = 0 if i < size else rows[i - size].end
+            first = i + 1 - (advance if i == n - 1 else 0)
+            rows.append(demo_bench._LlmReq(i % size, i + 1, sent, first, first + 1, 2, 1, 0, 0))
+        return rows
+
+    monkeypatch.setattr(demo_bench.LlmDemo, "_plan", schedule)
+    p = validate("llm-inference", {"concurrency": 2, "requests": 258, "max_tokens": 2})
+    detail = demo_bench.LlmDemo(p, "spark1", random.Random(0)).detail(1)
+    assert detail["timeline"]["2"]["truncated"] and len(detail["timeline"]["2"]["rows"]) == 256
+    assert detail["levels"][0]["overlap_streams"] == overlap
+
+
+def test_demo_sweep_over_the_selected_window_fails_without_fabricating_rates(demo):
+    body = {
+        "bench_id": "llm-inference",
+        "nodes": ["spark3"],
+        "params": {
+            "model": "Qwen/Qwen3-32B",
+            "base_url": "http://127.0.0.1:8001",
+            "prompt_tokens": 128 * 1024,
+            "requests": 1,
+            "sweep": True,
+            "concurrency": 4,
+        },
+    }
+    r = demo.post("/api/v1/bench/runs", json={**body, "confirm": True})
+    assert r.status_code == 201, r.json()
+    run = BenchRun.model_validate(_wait(demo, r.json()["id"]))
+    st = run.node_states["spark3"]
+    assert run.status == st.status == "failed" and not run.results
+    assert st.error and "40,960" in st.error.cause and "131,086" in st.error.cause
+    assert st.live["done"] == st.live["failed"] == 4
+    assert all(s["state"] == "error" and s["ttft_ms"] is None and s["error"] for s in st.live["streams"])
+    levels = st.detail["llm"]["levels"]
+    assert levels == st.live["completed_levels"] and [lv["failed"] for lv in levels] == [1, 2, 4]
+    assert all(lv["served_context_tokens"] == 40_960 and lv["decode_tok_s_p10"] is None for lv in levels)
+    assert all(
+        row[3] is None and row[5:] == [0, 0, None] for row in st.detail["llm"]["timeline"]["4"]["rows"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("repo", "port", "model", "slots", "gib"),
+    [
+        ("Demo-Pico-4B-NVFP4-dgx-spark", 8010, "demo-models/Pico-4B-NVFP4", 2, 12),
+        ("Demo-Duo-90B-EXL3-2x-dgx-spark", 8020, "demo-models/Duo-90B-EXL3", 4, 20),
+    ],
+)
+def test_demo_recipe_sweep_obeys_the_active_cache_allocation(
+    demo, monkeypatch, repo, port, model, slots, gib
+):
+    monkeypatch.setattr(demo_serve, "PHASES", [(phase, 0.01) for phase, _ in demo_serve.PHASES])
+    sources = _wait_for_infos(demo)
+    deadline = time.time() + 10
+    while any(s.state.status != "online" for s in sources.values()):
+        assert time.time() < deadline
+        time.sleep(0.05)
+    pre = demo.get(f"/api/v1/recipes/{repo}/preflight").json()
+    assert pre["ok"], pre
+    body = {"repo": repo, "sha": pre["sha"], "assignments": pre["assignments"], "confirm": True}
+    r = demo.post("/api/v1/serves", json=body)
+    assert r.status_code == 201, r.json()
+    serve = r.json()
+    head = serve["head"]
+    deadline = time.time() + 10
+    while not sources[head].model.serving:
+        assert time.time() < deadline
+        time.sleep(0.05)
+    for node, rank in pre["assignments"].items():
+        sample = sources[node].model.sample_at(time.time(), procs=True)
+        [proc] = [p for p in sample.procs if p.model == model]
+        assert proc.gpu_mem == gib * 2**30 and proc.container.endswith(f"-r{rank}")
+    # Eight clients ask for 248K at once. Only the first batch fits, even though the per-request
+    # window is 256K. The next group can produce its first token only after a slot frees.
+    params = {
+        "base_url": f"http://127.0.0.1:{port}",
+        "model": model if port == 8010 else "",
+        "concurrency": 8,
+        "requests": 1,
+        "prompt_tokens": 248 * 1024 - 128 - 14,
+        "max_tokens": 128,
+        "sweep": True,
+    }
+    # One extra token needs another whole cache block. At these exact boundaries a client
+    # consequently moves from the first batch into the queue.
+    full, admitted = (160 * 1024, 4) if port == 8010 else (192 * 1024, 6)
+    active = sources[head].model.sample_at(time.time()).llm
+    for extra in (0, 1):
+        p = validate("llm-inference", {**params, "prompt_tokens": full + extra - 128 - 14})
+        assert demo_bench.LlmDemo(p, head, random.Random(0), active).active_limit == admitted - extra
+    asked = {"bench_id": "llm-inference", "nodes": [head], "params": params, "confirm": True}
+    r = demo.post("/api/v1/bench/runs", json=asked)
+    assert r.status_code == 201, r.json()
+    run = BenchRun.model_validate(_wait(demo, r.json()["id"]))
+    assert run.status == "succeeded", run.error
+    state = run.node_states[head]
+    rows = state.detail["llm"]["timeline"]["8"]["rows"]
+    assert len(rows) == 8 and all(r[2] == 0 for r in rows)
+    assert min(r[3] for r in rows[slots:]) > min(r[4] for r in rows[:slots])
+    assert any(f"up to {slots} streams" in line for line in state.log_tail)
+    assert all(lv["served_context_tokens"] == 262_144 for lv in state.detail["llm"]["levels"])
+    for level in state.detail["llm"]["levels"]:
+        assert level["overlap_streams"] == min(level["level"], slots)
+    assert all(
+        r.extras["model"] == model and r.extras["served_context_tokens"] == 262_144 for r in run.results
+    )
+    values = {result.metric: result.value for result in run.results}
+    assert values["serving_gpu_mem_gib"] == gib and values["mem_used_delta_gib"] == 0
+
+    # The same recipe stopping during a later sweep leaves no successful capacity result behind.
+    monkeypatch.setattr(demo_bench, "demo_duration", lambda bench, p: 10.0)
+    r = demo.post("/api/v1/bench/runs", json=asked)
+    assert r.status_code == 201, r.json()
+    rid = r.json()["id"]
+    deadline = time.time() + 8
+    while not demo.get(f"/api/v1/bench/runs/{rid}").json()["node_states"].get(head, {}).get("live"):
+        assert time.time() < deadline
+        time.sleep(0.05)
+    assert demo.post(f"/api/v1/serves/{serve['id']}/stop").status_code == 202
+    stopped = BenchRun.model_validate(_wait(demo, rid))
+    assert stopped.status == "failed" and not stopped.results
+    assert "recipe stopped" in stopped.node_states[head].error.message
+    deadline = time.time() + 10
+    while any(
+        p.model == model
+        for node in pre["assignments"]
+        for p in sources[node].model.sample_at(time.time(), procs=True).procs
+    ):
+        assert time.time() < deadline
+        time.sleep(0.05)
+    after = sources[head].model.sample_at(time.time()).llm
+    retry = demo_bench.LlmDemo(
+        validate("llm-inference", {**params, "model": model}), head, random.Random(0), after
+    )
+    assert "served_context_tokens" not in retry.summary(0) and retry.active_limit == 8
 
 
 def test_runs_are_keyed_on_the_requests_they_send(demo):
@@ -482,7 +772,13 @@ def test_demo_llm_sweep_streams_live_and_leaves_detail_and_results(demo):
         time.sleep(0.1)
     done = BenchRun.model_validate(run)
     assert done.status == "succeeded" and '"sweep":true' in done.params_key
-    assert done.params_key == params_key("llm-inference", done.params)
+    assert json.loads(done.params_key) == {
+        **done.params,
+        "@node": "spark3",
+        "@engine": demo_bench.LLM_ENGINE.casefold(),
+        "model": demo_bench.SERVED_MODEL["spark3"],
+    }
+    assert done.metadata["inference_coverage"] == {"successful": 24, "planned": 24}
     assert {x["level"] for x in seen if x} >= {1, 2}  # streams were live while it ran
     st = done.node_states["spark3"]
     assert st.live["level"] == 4 and [s["state"] for s in st.live["streams"]] == ["done"] * 4

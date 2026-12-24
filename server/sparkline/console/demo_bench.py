@@ -2,13 +2,12 @@
 
 The catalog, parameter validation, duration estimates and availability notes come from the agent's own
 registry (sparkline.agent.bench), so the demo offers exactly what a real node offers; results use the agent's
-metric names and units. Runs are time-compressed (the agent's estimate / 10; the thermal soak takes 60-90 s;
-LLM inference plays its requests at double speed, 4-60 s per level, the LLM showcase its streams likewise),
-which the catalog says, and report
-plausible GB10 numbers with small run-to-run noise. While a run is going,
-the node's demo telemetry carries the load (DemoNode.bench_windows for the GPU, disk_windows for the storage
-profiles), so the telemetry overlay is alive. fio is "not
-installed" on the demo nodes (built-in runner, noted), and spark3 has no ConnectX-7 peer, so 2-node
+metric names and units. Most runs take a tenth of the agent's estimate. The thermal soak takes 60-90 s.
+LLM inference and showcase usually play at double speed, 4-60 s per level. Long inference prompts take 4 s
+per level. The catalog labels these simulations, which report plausible GB10 numbers with small run-to-run
+noise. The node's telemetry carries the load during the run (DemoNode.bench_windows for the GPU,
+disk_windows for storage). The demo uses its built-in runner for storage since the demo nodes have no fio
+installation. The node spark3 has no ConnectX-7 peer, so 2-node
 benchmarks are unavailable there. On other hardware, the GPU, memory, CPU and storage benchmarks
 (GB10_RESULTS) are unavailable, and the thermal soak reports only the node's own clock, temperature and
 throttle telemetry, with no throughput.
@@ -29,6 +28,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from itertools import accumulate
 from typing import TYPE_CHECKING, Any, Literal, cast
+from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
@@ -37,8 +37,16 @@ if TYPE_CHECKING:  # imported at run time only by demo tool-eval runs
 
 from ..agent.bench import metadata, probes
 from ..agent.bench.jobs import soak_keys
+from ..agent.bench.specs import (
+    PREFILL_CONTEXT_TOKENS,
+    is_gb10,
+    levels,
+    mem_growth_label,
+    nccl_sizes,
+    validation_message,
+)
 from ..agent.bench.specs import REGISTRY as AGENT_REGISTRY
-from ..agent.bench.specs import is_gb10, levels, mem_growth_label, nccl_sizes, validation_message
+from ..bench.payloads.llm_common import peak_overlap
 from ..common.schema import (
     BenchResult,
     BenchRun,
@@ -46,9 +54,11 @@ from ..common.schema import (
     BenchStartRequest,
     Event,
     GpuSample,
+    ModelServerSample,
     NodeBenchState,
     NodeInfo,
     Problem,
+    ServingProfile,
 )
 from ..common.throttle import LIMITING_MASK, POWER_CAP_BIT
 from .bench import (
@@ -62,12 +72,14 @@ from .bench import (
     params_key,
     rail_ip,
     regression_title,
+    telemetry_trust,
     threshold_text,
     uses_gpu,
 )
 from .bench_store import BenchStore
 from .cluster import Cluster
-from .demo import GIB, BenchWindow, DemoNode, DemoSource
+from .demo import GIB, SPARK_ENDPOINTS, BenchWindow, DemoNode, DemoSource
+from .demo_serve import demo_capacity
 
 log = logging.getLogger("sparkline.console.demo_bench")
 SUITE_GIT = "demo"  # the real agent reports the suite's git hash
@@ -76,6 +88,8 @@ GPU_LOAD = {
     "gpu-matmul": 1.0,
     "mem-bandwidth": 0.75,
     "nccl-allreduce": 0.55,
+    "llm-decode": 0.9,
+    "llm-prefill": 0.9,
     "llm-inference": 0.9,
     "llm-showcase": 0.9,
     "tool-eval": 0.6,
@@ -90,8 +104,8 @@ STORAGE_LABEL = {
     "rand_write": "Random write 4 KiB",
 }
 SERVED_MODEL = {
-    "spark1": "DeepSeek-V4.1-Flash-EXL3",
-    "spark2": "DeepSeek-V4.1-Flash-EXL3",
+    "spark1": SPARK_ENDPOINTS["spark1"][1],
+    "spark2": SPARK_ENDPOINTS["spark2"][1],
     "spark3": "Qwen3-32B",
     "ws1": "nvidia/Llama-3.3-70B-Instruct-FP8",
 }
@@ -120,7 +134,11 @@ COMPRESSED_NOTE = "Demo: runs are time-compressed to about a tenth of the estima
 # Several tool-eval trials are compressed more (demo_duration), so they stay watchable
 TE_NOTE = f"{COMPRESSED_NOTE} Several trials are compressed more: K trials play in √K times one trial's time."
 # LLM inference is compressed less, so its streams can be watched (LLM_SPEED, LLM_LEVEL_S below)
-LLM_NOTE = "Demo: the simulated requests play at double speed, and each concurrency level takes 4 to 60 s."
+LONG_PROMPT = 64 * 1024
+LLM_NOTE = (
+    "The demo plays simulated requests at double speed within 4 to 60 s per level. "
+    f"Above {LONG_PROMPT:,} prompt tokens each level takes 4 s."
+)
 # Disk load of each storage profile in the demo (read B/s, write B/s): the built-in runner's results below.
 DISK_LOAD = {
     "seq_write": (0.0, 6.9e9),
@@ -145,7 +163,7 @@ def _not_gb10(node: str, info: NodeInfo | None) -> Problem | None:
 
 
 MODELLED_ON = "GB10"
-GB10_SPEEDS = ("llm-inference", "llm-showcase", "tool-eval")
+GB10_SPEEDS = ("llm-decode", "llm-prefill", "llm-inference", "llm-showcase", "tool-eval")
 # tool-eval rows that follow the demo's GB10 turn latency; its scores describe the model, not the node
 TE_SPEED = {"median_turn_ms", "responsiveness", "deployability"}
 
@@ -193,8 +211,8 @@ def _llm_memory(
     gb10: tuple[float, float],
     ex: dict[str, Any],
 ) -> list[BenchResult]:
-    """The agent's memory rows. On GB10, spark1's recorded footprint. Elsewhere, read off the node's own model
-    over the span as the agent reads its samples: the GPU memory of the served model's process and the rest
+    """On GB10, use the recipe reservation or spark1's recorded footprint for the agent's memory rows.
+    Elsewhere, sample the node's model for the GPU memory of the served model's process and the rest
     of its container at the end, and system memory's peak during the run less its use at the start, from at
     most 61 samples (the demo's memory moves over tens of minutes). No such process: no serving row, as on a
     real node."""
@@ -233,7 +251,13 @@ def demo_catalog(node: str, info: NodeInfo | None) -> list[BenchSpec]:
         problem, note = probes.availability(b.id, env)
         if b.id in GB10_RESULTS and not (b.gpu and env.gpu):
             problem = not_gb10 or problem
-        notes = {"llm-inference": LLM_NOTE, "llm-showcase": SHOWCASE_NOTE, "tool-eval": TE_NOTE}
+        notes = {
+            "llm-decode": DECODE_NOTE,
+            "llm-prefill": PREFILL_NOTE,
+            "llm-inference": LLM_NOTE,
+            "llm-showcase": SHOWCASE_NOTE,
+            "tool-eval": TE_NOTE,
+        }
         demo = notes.get(b.id, COMPRESSED_NOTE)
         no_estimate = [] if b.grounded_on(info) else [node]
         out.append(b.spec({node: problem}, f"{note} {demo}".strip(), options, no_estimate))
@@ -279,6 +303,10 @@ def demo_duration(bench: str, p: dict[str, Any]) -> float:
         return sum(LlmDemo(p, "", random.Random(0)).walls())
     if bench == "llm-showcase":  # likewise
         return sum(ShowcaseDemo(p, "", random.Random(0)).walls())
+    if bench == "llm-decode":
+        return max(4.0, 1.5 + 1.4 * len(p["levels"]))
+    if bench == "llm-prefill":
+        return max(4.0, 1.5 + 1.2 * len(p["contexts"]))
     if bench == "tool-eval":  # K trials take √K times one trial (97 scenarios x 8 trials: 13 min, not 36)
         return max(4.0, real_duration(bench, {**p, "trials": 1}) / 10 * math.sqrt(p["trials"]))
     return max(4.0, real_duration(bench, p) / 10)
@@ -528,21 +556,7 @@ def make_results(
             out.append(_r(f"{prof}_p99_us", f"{label} p99 latency", p99 / k, "us", "lower", **ex))
         return out, {}
     if bench == "llm-inference":
-        c, model = p["concurrency"], p["model"] or SERVED_MODEL.get(node, "model")
-        ex = {"engine": "OpenAI-compatible", "model": model, "simulated": True}  # labels stay short
-        head = {**ex, "headline": True}
-        ttft = (150 + p["prompt_tokens"] / 1024 * 170) * n(0.06) * (1 + 0.15 * (c - 1))
-        decode = 46.0 * n(0.03) / (1 + 0.09 * (c - 1))
-        prefill = p["prompt_tokens"] / ttft * 1000 * 0.92
-        rates = [
-            _r("decode_tok_s", "Decode tokens/s per request", decode, "tok/s", **head),
-            _r("ttft_p50_ms", "Time to first token p50", ttft, "ms", "lower", **head),
-            _r("prefill_tok_s", "Prefill tokens/s", prefill, "tok/s", **head),
-            _r("ttft_p95_ms", "Time to first token p95", ttft * 1.28 * n(0.04), "ms", "lower", **ex),
-            _r("decode_tok_s_total", "Output tokens/s, all requests", decode * c * 0.97, "tok/s", **ex),
-        ]
-        mem = (80.1 * n(0.002), 0.35 * n(0.2))
-        return [*_gb10_modelled(info, rates), *_llm_memory(info, span, model, mem, ex)], {}
+        return LlmDemo(p, node, rng).results(info, span), {}
     if bench == "tool-eval":
         return _gb10_modelled(info, ToolEvalDemo(p, node, rng).bench_results(), TE_SPEED), {}
     return [], {}
@@ -719,24 +733,105 @@ def _streams(n: int) -> str:
     return f"{n} stream" if n == 1 else f"{n} streams"
 
 
+@dataclass(frozen=True)
+class _InferenceTarget:
+    name: str
+    limit: int | None = None
+    profile: ServingProfile | None = None
+    container: str | None = None
+
+
+def _inference_target(
+    p: dict[str, Any], node: str, servers: list[ModelServerSample] | None
+) -> _InferenceTarget:
+    """Mirror /v1/models. Only the selected server and an unambiguous ID can supply a limit."""
+    endpoint = urlsplit(p["base_url"])
+    fallback = _InferenceTarget(p["model"] or SERVED_MODEL.get(node, "model"))
+    if endpoint.path or endpoint.scheme != "http":
+        return fallback
+    loopback = ("localhost", "127.0.0.1", "::1")
+    if servers is None:  # seeded runs have no live sample
+        if endpoint.hostname in loopback and node in SPARK_ENDPOINTS:
+            port, name, limit = SPARK_ENDPOINTS[node]
+            if endpoint.port == port and p["model"] in ("", name):
+                return _InferenceTarget(name, limit)
+        return fallback
+    candidates = [
+        s
+        for s in servers
+        if s.port == endpoint.port
+        and (
+            endpoint.hostname == s.connect_host
+            or (endpoint.hostname in loopback and s.connect_host in loopback)
+        )
+    ]
+    if len(candidates) != 1:
+        return fallback
+    server = candidates[0]
+    if server.state != "ready" or server.values.get("up") != 1 or not server.models:
+        return fallback
+    name = p["model"] or server.models[0].name
+    matches = [m for m in server.models if m.name == name]
+    if len(matches) != 1 or matches[0].id_shortened is not False:
+        return _InferenceTarget(name)
+    cap = matches[0].served_context_tokens
+    if (server.container or "").startswith("sparkline-serve-"):
+        profile = demo_capacity(server.port, name)
+        if profile and cap == profile.context_tokens:
+            return _InferenceTarget(name, cap, profile, server.container)
+    return _InferenceTarget(name, cap)
+
+
 class LlmDemo:
     """A simulated llm-inference run on one node with every request planned up front (simulated seconds from
     its level's start), so its live snapshots, detail and results describe the same requests. GB10-like
-    rates, which the results say on other hardware: about 46 tok/s for one stream and 1 / (1 + 0.09 (L - 1))
-    of that per stream with L streams, TTFT 15% longer per extra stream, a slower straggler now and then;
-    spark3's Qwen reasons for the first ~15% of its tokens."""
+    rates, which the results say on other hardware. Short prompts run at about 46 tok/s for one stream.
+    Each stream gets 1 / (1 + 0.09 (L - 1)) of that with L streams. TTFT rises 15% per extra stream. Long
+    prompts slow decode too. A slower straggler turns up now and then, and spark3's Qwen reasons for the
+    first ~15% of its tokens."""
 
-    def __init__(self, p: dict[str, Any], node: str, rng: random.Random) -> None:
+    def __init__(
+        self, p: dict[str, Any], node: str, rng: random.Random, servers: list[ModelServerSample] | None = None
+    ) -> None:
         self.p = p
-        self.model = p["model"] or SERVED_MODEL.get(node, "model")
+        self.target = _inference_target(p, node, servers)
+        self.model, limit, profile = self.target.name, self.target.limit, self.target.profile
+        self.context = {"served_context_tokens": limit} if limit is not None else {}
         self.sizes = levels(p["concurrency"], p["sweep"])
         self.counts = [max(p["requests"], size) for size in self.sizes]
         self.prompt_tokens = p["prompt_tokens"] + (14 if p["api"] == "chat" else 0)  # as usage reports them
-        think = 0.15 if SERVED_MODEL.get(node, "").startswith("Qwen") else 0.0
+        self.active_limit = p["concurrency"]
+        self.error = None
+        needed = self.prompt_tokens + p["max_tokens"]
+        if limit is not None and needed > limit:
+            self.error = Problem(
+                message="Every request failed",
+                cause=(
+                    f"Simulated {self.model} serves {limit:,} tokens per request. "
+                    f"The prompt needs {self.prompt_tokens:,} plus up to {p['max_tokens']:,} reply tokens."
+                ),
+                fix="Reduce the prompt or reply length, or choose a server with a larger context window",
+            )
+        elif profile:
+            # The scheduler can admit only as many simultaneous requests as the profile's sequence
+            # slots and cache blocks allow. Extra clients stay in the queue, which adds to their TTFT.
+            while self.active_limit and profile.window(self.active_limit) < needed:
+                self.active_limit -= 1
+            if not self.active_limit:
+                self.error = Problem(
+                    message="Every request failed",
+                    cause=f"A {needed:,}-token request exceeds this simulated recipe's cache capacity",
+                    fix="Reduce the prompt or reply length, or choose a recipe with a larger cache",
+                )
+        think = 0.15 if self.model.split("/")[-1].startswith("Qwen") else 0.0
         # run-to-run noise of decode speed and TTFT
         noise = (1 + rng.gauss(0, 0.03) - (0.006 if node == "spark2" else 0.0), 1 + rng.gauss(0, 0.06))
         self.plan = [
             self._plan(size, n, noise, think, rng) for size, n in zip(self.sizes, self.counts, strict=True)
+        ]
+        # The simulated final token arrives at r.end. Count the full level before truncating its timeline.
+        self.overlap = [
+            peak_overlap([(r.first, r.end, r.slot) for r in rs if r.tokens > 1]) for rs in self.plan
         ]
         # per level and slot: its requests, when each was sent, and the tokens of the ones before it
         self.slots = [
@@ -744,31 +839,51 @@ class LlmDemo:
             for k in range(len(self.sizes))
         ]
         self.first_token = [min(r.first for r in rs) for rs in self.plan]
-        self.mem = (80.1 * (1 + rng.gauss(0, 0.002)), 0.35 * (1 + rng.gauss(0, 0.2)))
+        # A recipe reserves the entire cache before the benchmark. Accepting more requests consumes
+        # blocks from that reservation without allocating the cache a second time.
+        if profile:
+            self.mem = (profile.bytes_per_rank / GIB, 0.0)
+        else:
+            self.mem = (80.1 * (1 + rng.gauss(0, 0.002)), 0.35 * (1 + rng.gauss(0, 0.2)))
 
     def _plan(
         self, size: int, n: int, noise: tuple[float, float], think: float, rng: random.Random
     ) -> list[_LlmReq]:
         """A closed loop: each request goes to the slot that frees first, as the payload's workers do."""
         p = self.p
-        rate = 46.0 * noise[0] / (1 + 0.09 * (size - 1))
+        # Synthetic long-context slowdown. Reading a larger cache also costs time during decode.
+        penalty = 1 + max(0, p["prompt_tokens"] - LONG_PROMPT) / (3 * LONG_PROMPT)
+        active = min(size, self.active_limit or size)
+        rate = 46.0 * noise[0] / (1 + 0.09 * (active - 1)) / penalty
         alone = (150 + p["prompt_tokens"] / 1024 * 170) / 1000  # TTFT of one request on its own
-        ttft = alone * (1 + 0.15 * (size - 1)) * noise[1]
-        spread = 0.05 + 0.25 * (1 - 1 / size)  # waiting behind other prefills: wider with more streams
+        ttft = alone * (1 + 0.15 * (active - 1)) * noise[1]
+        # Equal-length prompts admitted together prefill as one batch. Its duration varies per run,
+        # but scheduling jitter within a batch stays below half a second even for long prompts.
+        jitter = min(0.5, ttft * (0.05 + 0.25 * (1 - 1 / active)))
         free = [0.0] * size
+        lanes = [0.0] * active if active < size else []
         out = []
         for i in range(n):
             slot = min(range(size), key=free.__getitem__)
+            if self.error:
+                end = free[slot] + 0.05  # server rejects the request before the first token
+                out.append(_LlmReq(slot, i + 1, free[slot], end, end, 0, 0, 0, 0))
+                free[slot] = end
+                continue
             tokens = p["max_tokens"]
             if rng.random() < 0.15:  # an answer that ends before max_tokens
                 tokens = max(1, round(tokens * rng.uniform(0.55, 0.95)))
             straggler = rng.uniform(0.6, 0.75) if rng.random() < 0.07 else 1.0
             r = rate * (1 + rng.gauss(0, 0.03)) * straggler
-            first = free[slot] + ttft * rng.uniform(1 - spread, 1 + spread)  # staggered first tokens
+            lane = min(range(active), key=lanes.__getitem__) if lanes else None
+            admitted = max(free[slot], lanes[lane]) if lane is not None else free[slot]
+            first = admitted + ttft + rng.uniform(-jitter, jitter)
             end, start = first + (tokens - 1) / r, rng.randrange(len(LLM_ANSWER))
             req = _LlmReq(slot, i + 1, free[slot], first, end, tokens, r, round(tokens * think), start)
             out.append(req)
             free[slot] = req.end
+            if lane is not None:
+                lanes[lane] = req.end
         return out
 
     def _by_slot(self, k: int) -> list[list[_LlmReq]]:
@@ -780,6 +895,8 @@ class LlmDemo:
     def walls(self) -> list[float]:
         """Wall seconds of a demo run: querying the endpoint, then each level (LLM_SPEED, LLM_LEVEL_S)."""
         lo, hi = LLM_LEVEL_S
+        if self.p["prompt_tokens"] > LONG_PROMPT:
+            return [LLM_START_S] + [lo] * len(self.sizes)
         return [LLM_START_S] + [
             min(hi, max(lo, self.duration(k) / LLM_SPEED)) for k in range(len(self.sizes))
         ]
@@ -795,7 +912,7 @@ class LlmDemo:
 
     def _agg(self, k: int, t: float) -> float | None:
         """Aggregate output tok/s over the last 2 s, from just before the level's first token at most."""
-        if t <= self.first_token[k]:
+        if self.error or t <= self.first_token[k]:
             return None
         a = max(t - 2.0, self.first_token[k] - 0.125)
         return (self._total(k, t) - self._total(k, a)) / (t - a)
@@ -807,6 +924,8 @@ class LlmDemo:
         tokens = _llm_tokens(r, t)
         thought, answered = _llm_chars(min(tokens, r.think)), _llm_chars(max(0, tokens - r.think))
         state = "wait" if t < r.first else "decode" if t < r.end else "done"
+        if state == "done" and self.error:
+            state = "error"
         rate = None
         if state == "decode" and tokens >= 2 and t - r.first >= 0.5:  # the payload's minimum rate window
             rate = r.rate * (1 + 0.03 * math.sin(2.1 * t + s))
@@ -820,7 +939,7 @@ class LlmDemo:
             "state": state,
             "tokens": tokens,
             "max": self.p["max_tokens"],
-            "ttft_ms": round((r.first - r.sent) * 1000, 1) if t >= r.first else None,
+            "ttft_ms": round((r.first - r.sent) * 1000, 1) if tokens else None,
             "tok_s": round(rate, 1) if rate is not None else None,
             "peak_tok_s": round(max(seen), 1) if seen else None,
             "elapsed_ms": round((min(t, r.end) - r.sent) * 1000, 1),
@@ -828,14 +947,15 @@ class LlmDemo:
             "chars": sum(_llm_chars(q.tokens - q.think) for q in rs[:j]) + answered,
             "think": _llm_text(LLM_THINKING, r.start, thought, 160),
             "think_chars": sum(_llm_chars(q.think) for q in rs[:j]) + thought,
-            "error": None,
+            "error": self.error.cause if self.error and state == "error" else None,
         }
 
     def snapshot(self, k: int, t: float) -> dict:
         """Level k's live snapshot at simulated time t (seconds since the level started)."""
         rs, end = self.plan[k], self.duration(k)
         t = min(t, end)
-        ttft = [r.first - r.sent for r in rs if r.first <= t]
+        done = sum(1 for r in rs if r.end <= t)
+        ttft = [r.first - r.sent for r in rs if r.tokens and r.first <= t]
         n = int(t / 0.5) + 1  # tok_s_hist: every 0.5 s, the last 240
         agg = self._agg(k, t)
         return {
@@ -845,8 +965,8 @@ class LlmDemo:
             "levels": self.sizes,
             "level_index": k,
             "requests": len(rs),
-            "done": sum(1 for r in rs if r.end <= t),
-            "failed": 0,
+            "done": done,
+            "failed": done if self.error else 0,
             "t": round(t, 3),
             "tok_s": round(agg, 1) if agg is not None else None,
             "tok_s_hist": [round(self._agg(k, j * 0.5) or 0.0, 1) for j in range(max(0, n - 240), n)],
@@ -858,7 +978,7 @@ class LlmDemo:
     def _stats(self, k: int) -> tuple[list[float], list[float], list[float], int, float]:
         """TTFT (s), prefill tok/s, decode tok/s, completion tokens and wall time of level k."""
         rs = self.plan[k]
-        ttft = [r.first - r.sent for r in rs]
+        ttft = [r.first - r.sent for r in rs if r.tokens]
         decode = [r.rate for r in rs if r.tokens > 1]
         return (
             ttft,
@@ -872,28 +992,44 @@ class LlmDemo:
         ttft, prefill, decode, out, wall = self._stats(k)
         return {
             "level": self.sizes[k],
-            "requests": len(ttft),
+            **self.context,
+            "requests": self.counts[k],
             "ok": len(ttft),
-            "failed": 0,
+            "failed": self.counts[k] - len(ttft),
             "wall_s": round(wall, 3),
-            "out_tok_s": round(out / wall, 2),  # as its result
+            "out_tok_s": round(out / wall, 2) if ttft else None,  # as its result
             "decode_tok_s_p50": round(statistics.median(decode), 2) if decode else None,
             "decode_tok_s_p10": round(_pct(decode, 10), 1) if decode else None,
+            "decode_samples": len(decode),
+            "overlap_streams": self.overlap[k],
+            "completion_tokens_source": "simulated",
             "itl_p50_ms": round(statistics.median(1000 / d for d in decode), 1) if decode else None,
-            "ttft_p50_ms": round(_pct(ttft, 50) * 1000, 1),
-            "ttft_p95_ms": round(_pct(ttft, 95) * 1000, 1),
-            "prefill_tok_s_p50": round(statistics.median(prefill), 1),
+            "ttft_p50_ms": round(_pct(ttft, 50) * 1000, 1) if ttft else None,
+            "ttft_p95_ms": round(_pct(ttft, 95) * 1000, 1) if ttft else None,
+            "prefill_tok_s_p50": round(statistics.median(prefill), 1) if prefill else None,
             "prompt_tokens": self.prompt_tokens * len(ttft),
+            "prompt_tokens_min": self.prompt_tokens if ttft else None,
+            "prompt_tokens_max": self.prompt_tokens if ttft else None,
+            "prompt_tokens_source": "simulated",
             "completion_tokens": out,
         }
 
     def detail(self, upto: int) -> dict:
         """detail.llm once the first `upto` levels have finished."""
-        cols = ["slot", "req", "sent", "first", "end", "tokens", "ok"]
+        cols = ["slot", "req", "sent", "first", "end", "tokens", "ok", "decode_tok_s"]
         timeline = {}
         for k in range(upto):
             rows = [
-                [r.slot, r.req, round(r.sent, 4), round(r.first, 4), round(r.end, 4), r.tokens, 1]
+                [
+                    r.slot,
+                    r.req,
+                    round(r.sent, 4),
+                    round(r.first, 4) if r.tokens else None,
+                    round(r.end, 4),
+                    r.tokens,
+                    int(r.tokens > 0),
+                    round(r.rate, 2) if r.tokens > 1 else None,
+                ]
                 for r in self.plan[k][:256]
             ]
             timeline[str(self.sizes[k])] = {"cols": cols, "rows": rows, "truncated": len(self.plan[k]) > 256}
@@ -901,13 +1037,17 @@ class LlmDemo:
 
     def results(self, info: NodeInfo | None = None, span: RunSpan | None = None) -> list[BenchResult]:
         """The payload's results for these requests (sweep or not), then the agent's memory results."""
+        if self.error:
+            return []
         p = self.p
-        base: dict[str, Any] = {"engine": LLM_ENGINE, "model": self.model, "simulated": True}
+        base: dict[str, Any] = {"engine": LLM_ENGINE, "model": self.model, "simulated": True, **self.context}
         per = []
         for k, size in enumerate(self.sizes):
             ttft, prefill, decode, tokens, wall = self._stats(k)
             ex: dict[str, Any] = {**base, "requests": len(ttft), "failed": 0, "concurrency": size}
-            ex |= {"prompt_tokens": self.prompt_tokens, "prompt_tokens_source": "usage"}
+            ex |= {"prompt_tokens": self.prompt_tokens, "prompt_tokens_source": "simulated"}
+            ex |= {"completion_tokens_source": "simulated", "decode_samples": len(decode)}
+            ex["overlap_streams"] = self.overlap[k]
             ex |= {"max_tokens": p["max_tokens"], "api": p["api"]}
             dec = round(statistics.median(decode), 2) if decode else None
             p50, p95 = round(_pct(ttft, 50) * 1000, 1), round(_pct(ttft, 95) * 1000, 1)
@@ -924,12 +1064,15 @@ class LlmDemo:
             out.append(_r("prefill_tok_s", "Prefill tokens/s", pre, "tok/s", **head))
             out.append(_r("ttft_p95_ms", "Time to first token p95", p95, "ms", "lower", **ex))
             out.append(_r("decode_tok_s_total", "Output tokens/s, all requests", total, "tok/s", **ex))
+            if dec is not None:
+                slow = self.summary(0)["decode_tok_s_p10"]
+                out.append(_r("decode_tok_s_p10", "Decode tokens/s p10", slow, "tok/s", **ex))
         else:
             peak = max(per, key=lambda x: x[6])
             first = next((x[0] for x in per if x[2] is not None), None)  # the first level with a decode rate
             peak_ex = {**peak[1], "level": peak[0], "sweep": True, "headline": True}
             out.append(_r("peak_output_tok_s", "Peak output tokens/s", peak[6], "tok/s", **peak_ex))
-            for size, ex, dec, p50, p95, _, total in per:
+            for k, (size, ex, dec, p50, p95, _, total) in enumerate(per):
                 ex = {**ex, "level": size, "sweep": True}
                 head, at = {**ex, "headline": True}, _streams(size)
                 out.append(_r(f"decode_tok_s_total_c{size}", f"Output tokens/s · {at}", total, "tok/s", **ex))
@@ -943,6 +1086,10 @@ class LlmDemo:
                             "tok/s",
                             **flags,
                         )
+                    )
+                    slow = self.summary(k)["decode_tok_s_p10"]
+                    out.append(
+                        _r(f"decode_tok_s_p10_c{size}", f"Decode tokens/s p10 · {at}", slow, "tok/s", **ex)
                     )
                 flags = head if size == self.sizes[-1] else ex
                 out.append(
@@ -1867,6 +2014,256 @@ def _log_failure(t: asyncio.Task) -> None:
         log.error("demo benchmark failed", exc_info=t.exception())
 
 
+DECODE_NOTE = "Demo: simulated concurrent decode sweep playing at compressed speed."
+PREFILL_NOTE = "Demo: simulated context-ladder prefill sweep playing at compressed speed."
+
+
+class DecodeDemo:
+    """Simulated llm-decode run: realistic GB10 concurrent decode scaling with spec acceptance."""
+
+    def __init__(self, p: dict[str, Any], node: str, rng: random.Random) -> None:
+        self.p = p
+        self.model = p["model"] or SERVED_MODEL.get(node, "Qwen/Qwen3-32B-FP8")
+        self.engine = LLM_ENGINE
+        u = urlsplit(p["base_url"])
+        self.port = u.port or (443 if u.scheme == "https" else 80)
+        host = (u.hostname or "").strip()
+        self.exposure = "Loopback" if host in ("127.0.0.1", "::1", "localhost") else "LAN"
+        self.levels_int = [int(x) for x in p["levels"]]
+        noise = rng.uniform(0.97, 1.03)
+        base_x1 = 70.6 * noise
+        self.rows: list[dict[str, Any]] = []
+        total_wall = 0.0
+        for c in self.levels_int:
+            # Realistic sub-linear GB10 batch scaling matching 1..32 streams.
+            per_stream = base_x1 / (1.0 + 0.25 * (c - 1) ** 0.85)
+            agg = per_stream * c * (0.985 if c > 1 else 1.0)
+            ttft_ms = round((52.0 + 55.0 * math.sqrt(c - 1) + 18.0 * (c - 1)) * rng.uniform(0.94, 1.06), 1)
+            comp = int(p["max_tokens"] * c * (1.0 if p["fill_to_max"] else rng.uniform(0.92, 1.0)))
+            wall = round(max(1.2, comp / max(agg, 1.0) + ttft_ms / 1000.0), 2)
+            total_wall += wall
+            self.rows.append(
+                {
+                    "level": c,
+                    "streams_ok": c,
+                    "streams_total": c,
+                    "aggregate_tok_s": round(agg, 1),
+                    "stream_tok_s": round(per_stream, 1),
+                    "ttft_ms": ttft_ms,
+                    "ttft_p95_ms": round(ttft_ms * (1.0 if c == 1 else 1.12), 1),
+                    "completion_tokens": comp,
+                    "completion_tokens_source": "simulated",
+                    "spec_acceptance": round(rng.uniform(2.15, 2.55), 2),
+                    "wall_s": wall,
+                }
+            )
+        self.duration_s = round(total_wall + (1.2 if p["warmup"] else 0.0), 2)
+
+    def meta(self) -> dict[str, Any]:
+        return {
+            "model": self.model,
+            "requested_model": self.p["model"],
+            "engine": self.engine,
+            "port": self.port,
+            "exposure": self.exposure,
+            "tags": [self.engine],
+            "prompt_type": "prose",
+            "max_tokens": self.p["max_tokens"],
+            "temperature": self.p["temperature"],
+            "thinking": self.p["thinking"],
+            "fill_to_max": self.p["fill_to_max"],
+            "warmup_done": bool(self.p["warmup"]),
+            "simulated": True,
+        }
+
+    def detail(self, upto: int | None = None) -> dict[str, Any]:
+        rows = self.rows if upto is None else self.rows[:upto]
+        return {**self.meta(), "duration_s": self.duration_s, "levels": rows}
+
+    def results(self, info: NodeInfo | None) -> list[BenchResult]:
+        ex = {"model": self.model, "engine": self.engine, "prompt_type": "prose"}
+        best = max(self.rows, key=lambda r: float(r["aggregate_tok_s"]))
+        x1 = next((r for r in self.rows if r["level"] == 1), self.rows[0])
+        out = [
+            _r(
+                "agg_decode_tok_s",
+                f"Peak aggregate decode (x{best['level']})",
+                float(best["aggregate_tok_s"]),
+                "tok/s",
+                "higher",
+                level=best["level"],
+                **ex,
+            ),
+            _r(
+                "stream_decode_tok_s",
+                f"Single-stream decode (x{x1['level']})"
+                if x1["level"] == 1
+                else f"Per-stream decode (x{x1['level']})",
+                float(x1["stream_tok_s"]),
+                "tok/s",
+                "higher",
+                level=x1["level"],
+                **ex,
+            ),
+            _r(
+                "ttft_ms",
+                f"Time to first token (x{x1['level']})",
+                float(x1["ttft_ms"]),
+                "ms",
+                "lower",
+                level=x1["level"],
+                **ex,
+            ),
+        ]
+        for row in self.rows:
+            lv = row["level"]
+            out.append(
+                _r(
+                    f"decode_c{lv}_agg_tok_s",
+                    f"x{lv} aggregate decode",
+                    float(row["aggregate_tok_s"]),
+                    "tok/s",
+                    "higher",
+                    level=lv,
+                    **ex,
+                )
+            )
+            out.append(
+                _r(
+                    f"decode_c{lv}_stream_tok_s",
+                    f"x{lv} per-stream decode",
+                    float(row["stream_tok_s"]),
+                    "tok/s",
+                    "higher",
+                    level=lv,
+                    **ex,
+                )
+            )
+        return _gb10_modelled(info, out)
+
+
+class PrefillDemo:
+    """Simulated llm-prefill run: realistic GB10 context-length prefill ladder (4k..256k)."""
+
+    def __init__(self, p: dict[str, Any], node: str, rng: random.Random) -> None:
+        self.p = p
+        self.model = p["model"] or SERVED_MODEL.get(node, "Qwen/Qwen3-32B-FP8")
+        self.engine = LLM_ENGINE
+        u = urlsplit(p["base_url"])
+        self.port = u.port or (443 if u.scheme == "https" else 80)
+        host = (u.hostname or "").strip()
+        self.exposure = "Loopback" if host in ("127.0.0.1", "::1", "localhost") else "LAN"
+        self.max_model_len = 262144
+        self.overhead_ms = round(rng.uniform(16.0, 24.0), 1)
+        noise = rng.uniform(0.97, 1.03)
+        base_rates = {
+            "4k": 5390.0,
+            "8k": 5338.0,
+            "16k": 5262.0,
+            "32k": 5119.0,
+            "64k": 4821.0,
+            "128k": 4338.0,
+            "256k": 3600.0,
+        }
+        self.rows: list[dict[str, Any]] = []
+        total_s = 0.0
+        for ctx in p["contexts"]:
+            target = PREFILL_CONTEXT_TOKENS[ctx]
+            prompt_tokens = target + min(173, max(48, target // 24))
+            rate = round(base_rates[ctx] * noise * rng.uniform(0.99, 1.01), 1)
+            ttft_ms = round(prompt_tokens / rate * 1000.0 + self.overhead_ms, 1)
+            total_s += ttft_ms / 1000.0
+            self.rows.append(
+                {
+                    "context": ctx,
+                    "target_tokens": target,
+                    "prompt_tokens": prompt_tokens,
+                    "cached_tokens": 0,
+                    "cache_hit": False,
+                    "prefill_tok_s": rate,
+                    "ttft_ms": ttft_ms,
+                    "timing_source": "simulated",
+                    "ok": True,
+                    "error": None,
+                }
+            )
+        self.duration_s = round(total_s + (1.5 if p["warmup"] else 0.0), 2)
+
+    def meta(self) -> dict[str, Any]:
+        return {
+            "model": self.model,
+            "requested_model": self.p["model"],
+            "engine": self.engine,
+            "port": self.port,
+            "exposure": self.exposure,
+            "tags": [self.engine],
+            "max_model_len": self.max_model_len,
+            "overhead_ms": self.overhead_ms,
+            "warmup_done": bool(self.p["warmup"]),
+            "timing_source": "simulated",
+            "skipped_contexts": [],
+            "simulated": True,
+        }
+
+    def detail(self, upto: int | None = None) -> dict[str, Any]:
+        rows = self.rows if upto is None else self.rows[:upto]
+        return {**self.meta(), "duration_s": self.duration_s, "levels": rows}
+
+    def results(self, info: NodeInfo | None) -> list[BenchResult]:
+        ex = {"model": self.model, "engine": self.engine, "timing_source": "simulated"}
+        peak = max(self.rows, key=lambda r: float(r["prefill_tok_s"]))
+        first = self.rows[0]
+        out = [
+            _r(
+                "prefill_peak_tok_s",
+                f"Peak prefill ({peak['context']})",
+                float(peak["prefill_tok_s"]),
+                "tok/s",
+                "higher",
+                context=peak["context"],
+                prompt_tokens=peak["prompt_tokens"],
+                **ex,
+            ),
+            _r(
+                "ttft_min_ms",
+                f"TTFT ({first['context']})",
+                float(first["ttft_ms"]),
+                "ms",
+                "lower",
+                context=first["context"],
+                prompt_tokens=first["prompt_tokens"],
+                **ex,
+            ),
+        ]
+        for row in self.rows:
+            ctx = row["context"]
+            out.append(
+                _r(
+                    f"prefill_{ctx}_tok_s",
+                    f"{ctx} prefill",
+                    float(row["prefill_tok_s"]),
+                    "tok/s",
+                    "higher",
+                    context=ctx,
+                    prompt_tokens=row["prompt_tokens"],
+                    **ex,
+                )
+            )
+            out.append(
+                _r(
+                    f"ttft_{ctx}_ms",
+                    f"{ctx} TTFT",
+                    float(row["ttft_ms"]),
+                    "ms",
+                    "lower",
+                    context=ctx,
+                    prompt_tokens=row["prompt_tokens"],
+                    **ex,
+                )
+            )
+        return _gb10_modelled(info, out)
+
+
 @dataclass
 class _Sim:
     node: str
@@ -1879,6 +2276,8 @@ class _Sim:
     task: asyncio.Task | None = None
     llm: LlmDemo | None = None  # llm-inference: the planned requests its live view plays
     showcase: ShowcaseDemo | None = None  # llm-showcase: likewise
+    decode: DecodeDemo | None = None
+    prefill: PrefillDemo | None = None
 
 
 class DemoBench:
@@ -2004,9 +2403,18 @@ class DemoBench:
             if req.bench_id == "thermal-soak":
                 st.results = soak_results(st.series, metadata.gpu_index(sim.gpu))
             elif sim.llm is not None:  # the requests the live view showed
+                if sim.llm.error:
+                    st.status, st.finished_ts, st.phase = "failed", time.time(), "Failed"
+                    st.error = sim.llm.error
+                    st.log_tail.append(st.error.cause)
+                    return
                 st.results = sim.llm.results(info, RunSpan(model, st.started_ts or t0, time.time()))
             elif sim.showcase is not None:
                 st.results = sim.showcase.results(info)
+            elif sim.decode is not None:
+                st.results = sim.decode.results(info)
+            elif sim.prefill is not None:
+                st.results = sim.prefill.results(info)
             else:
                 role = f"rank{req.rank}" if req.role == "rank" else req.role
                 st.results, series = make_results(req.bench_id, p, sim.node, rng, role, info)
@@ -2048,6 +2456,12 @@ class DemoBench:
         if sim.req.bench_id == "llm-showcase":
             await self._showcase_timeline(sim, rng, t0)
             return
+        if sim.req.bench_id == "llm-decode":
+            await self._decode_timeline(sim, rng, t0)
+            return
+        if sim.req.bench_id == "llm-prefill":
+            await self._prefill_timeline(sim, rng, t0)
+            return
         req, st, p = sim.req, sim.state, sim.req.params
         steps = phases(req.bench_id, p, req.peer_ip)
         total = sum(w for _, w in steps)
@@ -2080,12 +2494,26 @@ class DemoBench:
         """llm-inference plays a planned run (LlmDemo) in demo time: a live snapshot every tick, each level's
         detail once it has ended, and phases and progress as the payload reports them."""
         st, p = sim.state, sim.req.params
-        llm = sim.llm = LlmDemo(p, sim.node, rng)
+        model = cast(DemoSource, self.cluster.sources[sim.node]).model
+        llm = sim.llm = LlmDemo(p, sim.node, rng, model.sample_at(t0).llm or [])
         walls = llm.walls()
         ends = list(accumulate(w * sim.duration / sum(walls) for w in walls))  # querying, then each level
         total, shown = sum(llm.counts), 0
         st.log_tail = [f"model {llm.model}, engine {LLM_ENGINE}"]
-        while True:
+        if 0 < llm.active_limit < max(llm.sizes):
+            st.log_tail.append(
+                f"Simulated recipe runs up to {_streams(llm.active_limit)} at this prompt length. "
+                "Extra requests wait in the queue."
+            )
+        while not llm.error:
+            if llm.target.container and _inference_target(p, sim.node, model.serving) != llm.target:
+                # A replacement on the same port must not finish a run for the old recipe.
+                llm.error = Problem(
+                    message="The demo recipe stopped during the benchmark",
+                    cause=f"The original simulated endpoint for {llm.model} is no longer active",
+                    fix="Start the recipe and repeat the benchmark",
+                )
+                return
             el = time.time() - t0
             i = bisect_right(ends, el)  # 0: querying the endpoint, k + 1: level k, past the last: done
             if i > len(llm.sizes):
@@ -2133,6 +2561,83 @@ class DemoBench:
             raise
         st.live, st.detail = show.snapshot(show.duration), {"showcase": show.detail()}
 
+    async def _decode_timeline(self, sim: _Sim, rng: random.Random, t0: float) -> None:
+        st = sim.state
+        dec = sim.decode = DecodeDemo(sim.req.params, sim.node, rng)
+        st.log_tail = [f"model {dec.model}, engine {dec.engine}"]
+        n = len(dec.rows)
+        step = max(0.5, sim.duration / (n + 1))
+        if sim.req.params["warmup"]:
+            st.phase, st.progress = "Warming up model", 0.05
+            st.live = {
+                "decode": {**dec.meta(), "current_level": None, "phase": "Warming up model", "levels": []}
+            }
+            self._emit(sim)
+            await asyncio.sleep(min(step, 0.8))
+        for i, row in enumerate(dec.rows):
+            c = row["level"]
+            st.phase = f"x{c} ({_streams(c)})"
+            st.progress = round(min(0.95, 0.1 + 0.85 * (i / max(1, n))), 3)
+            st.live = {
+                "decode": {**dec.meta(), "current_level": c, "phase": st.phase, "levels": dec.rows[:i]}
+            }
+            self._emit(sim)
+            await asyncio.sleep(step)
+            st.detail = {"decode": dec.detail(i + 1)}
+            st.live = {
+                "decode": {
+                    **dec.meta(),
+                    "current_level": c,
+                    "phase": f"Completed x{c}",
+                    "levels": dec.rows[: i + 1],
+                }
+            }
+            st.log_tail.append(
+                f"x{c}: agg={row['aggregate_tok_s']} tok/s, stream={row['stream_tok_s']} tok/s"
+            )
+            self._emit(sim)
+        st.detail = {"decode": dec.detail()}
+
+    async def _prefill_timeline(self, sim: _Sim, rng: random.Random, t0: float) -> None:
+        st = sim.state
+        pf = sim.prefill = PrefillDemo(sim.req.params, sim.node, rng)
+        st.log_tail = [f"model {pf.model}, engine {pf.engine}"]
+        n = len(pf.rows)
+        step = max(0.4, sim.duration / (n + 1))
+        if sim.req.params["warmup"]:
+            st.phase, st.progress = "Warming up model", 0.05
+            st.live = {
+                "prefill": {**pf.meta(), "current_context": None, "phase": "Warming up model", "levels": []}
+            }
+            self._emit(sim)
+            await asyncio.sleep(min(step, 0.6))
+        for i, row in enumerate(pf.rows):
+            ctx = row["context"]
+            st.phase = f"Prefill {ctx}"
+            st.progress = round(min(0.95, 0.1 + 0.85 * (i / max(1, n))), 3)
+            st.live = {
+                "prefill": {
+                    **pf.meta(),
+                    "current_context": ctx,
+                    "phase": f"Measuring {ctx} prefill",
+                    "levels": pf.rows[:i],
+                }
+            }
+            self._emit(sim)
+            await asyncio.sleep(step)
+            st.detail = {"prefill": pf.detail(i + 1)}
+            st.live = {
+                "prefill": {
+                    **pf.meta(),
+                    "current_context": ctx,
+                    "phase": f"Completed {ctx}",
+                    "levels": pf.rows[: i + 1],
+                }
+            }
+            st.log_tail.append(f"{ctx}: {row['prefill_tok_s']} tok/s, TTFT {row['ttft_ms']} ms")
+            self._emit(sim)
+        st.detail = {"prefill": pf.detail()}
+
 
 # ---------------------------------------------------------------------------------------------------------
 # Seeded history
@@ -2148,6 +2653,8 @@ _SEED: list[tuple[str, list[str], dict, float, str, bool]] = [
     ("storage-fio", ["spark2"], {}, 3 * 24 + 5, "succeeded", False),
     ("rdma-bw-lat", ["spark1", "spark2"], {"rail": "B"}, 2 * 24 + 6, "failed", False),
     ("thermal-soak", ["spark1"], {}, 2 * 24, "succeeded", False),
+    ("llm-decode", ["spark1"], {}, 27, "succeeded", False),
+    ("llm-prefill", ["spark1"], {}, 26.5, "succeeded", False),
     ("llm-inference", ["spark1"], {}, 26, "succeeded", False),
     ("llm-inference", ["spark1"], {"concurrency": 32, "sweep": True}, 25, "succeeded", False),
     ("llm-showcase", ["spark1"], {"streams": 8, "prompt_type": "mixed"}, 24, "succeeded", False),
@@ -2179,12 +2686,18 @@ def seed_history(
         rng = random.Random(f"seed{i}")
         started = now - hours * 3600
         dur = real_duration(bench, params) * (0.35 if outcome == "cancelled" else 1.0)
-        llm = LlmDemo(params, nodes[0], rng) if bench == "llm-inference" and params["sweep"] else None
+        llm = LlmDemo(params, nodes[0], rng) if bench == "llm-inference" else None
         if llm is not None:  # as long as its planned requests took, plus querying /v1/models
             dur = LLM_START_S + sum(llm.duration(k) for k in range(len(llm.sizes)))
         show = ShowcaseDemo(params, nodes[0], rng) if bench == "llm-showcase" else None
         if show is not None:  # likewise
             dur = LLM_START_S + show.duration
+        dec = DecodeDemo(params, nodes[0], rng) if bench == "llm-decode" else None
+        if dec is not None:
+            dur = dec.duration_s
+        pf = PrefillDemo(params, nodes[0], rng) if bench == "llm-prefill" else None
+        if pf is not None:
+            dur = pf.duration_s
         run = BenchRun(
             id=new_run_id(started - 2),
             bench_id=bench,
@@ -2222,7 +2735,7 @@ def seed_history(
                 te = ToolEvalDemo(params, n, rng)
                 results = _gb10_modelled(m.info, te.bench_results(), TE_SPEED)
                 run.node_states[n] = te.node_state(run.id, n, started, started + dur)
-            elif llm is not None:  # a finished sweep: its final streams, every level and the request timeline
+            elif llm is not None:  # final streams, every level and the request timeline
                 results = llm.results(m.info, RunSpan(m, started, started + dur))
                 last = len(llm.sizes) - 1
                 lines = [f"model {llm.model}, engine {LLM_ENGINE}", f"{bench}: {len(results)} results"]
@@ -2242,6 +2755,34 @@ def seed_history(
             elif show is not None:  # finished streams: their last snapshot and every full answer
                 results = show.results(m.info)
                 run.node_states[n] = show.node_state(run.id, n, started, started + dur)
+            elif dec is not None:
+                results = dec.results(m.info)
+                run.node_states[n] = NodeBenchState(
+                    run_id=run.id,
+                    bench_id=bench,
+                    node_id=n,
+                    status="succeeded",
+                    progress=1.0,
+                    phase="Done",
+                    started_ts=started,
+                    finished_ts=started + dur,
+                    log_tail=[f"model {dec.model}, engine {dec.engine}", f"{bench}: {len(results)} results"],
+                    detail={"decode": dec.detail()},
+                )
+            elif pf is not None:
+                results = pf.results(m.info)
+                run.node_states[n] = NodeBenchState(
+                    run_id=run.id,
+                    bench_id=bench,
+                    node_id=n,
+                    status="succeeded",
+                    progress=1.0,
+                    phase="Done",
+                    started_ts=started,
+                    finished_ts=started + dur,
+                    log_tail=[f"model {pf.model}, engine {pf.engine}", f"{bench}: {len(results)} results"],
+                    detail={"prefill": pf.detail()},
+                )
             else:
                 span = RunSpan(m, started, started + dur)
                 results, series = make_results(bench, params, n, rng, role.get(bench, "single"), m.info, span)
@@ -2259,6 +2800,16 @@ def seed_history(
             extra = {"params": params, **_extra(bench, m.info)}
             run.metadata["nodes"][n] = node_metadata(m.info, m, started, started + dur, extra, None)
             _telemetry(run, n, m, started, started + dur)
+
+        # Seed telemetry_trust from the synthetic demo nodes + series just like live runs.
+        class _DemoSrcView:
+            def __init__(self, dm: DemoNode, ts: float) -> None:
+                self.state = type("_S", (), {"info": dm.info})()
+                self.latest = dm.sample_at(ts)
+
+        run.metadata["telemetry_trust"] = telemetry_trust(
+            run, {nid: _DemoSrcView(dm, started + dur) for nid, dm in models.items()}
+        )
         if outcome == "failed":
             run.error = Problem(
                 message=f"Lost contact with {nodes[1]} during the run",

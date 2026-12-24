@@ -72,6 +72,7 @@ export function takeReturnPath(): string | null {
 /** The benchmark suite is its own chunk. So are the pages the first paint never needs (the startup bundle stays
  *  lean: overview, node shell and the stream plumbing). */
 export const Benchmarks = lazy(() => import('../views/Benchmarks'));
+export const BenchmarkCard = lazy(() => import('../views/bench/BenchmarkCardPage'));
 export const Recommendations = lazy(() => import('../views/Recommendations'));
 export const Recipes = lazy(() => import('../views/Recipes'));
 export const Alerts = lazy(() => import('../views/Alerts'));

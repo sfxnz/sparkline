@@ -1,4 +1,5 @@
 // Parameter defaults, form conversion, validation, duration estimates and GPU selection.
+import { isLanHost, MODEL_RE } from '../../../lib/modelEndpoint';
 import type { BenchParam, BenchRun, BenchSpec, GpuOption } from '../../../lib/types';
 import { formatValue, listNodes } from './format';
 import { nodeMeta } from './meta';
@@ -8,8 +9,6 @@ export type ParamValues = Record<string, ParamValue>;
 /** What the form holds: numbers as typed text, so a half-typed value is never coerced. */
 export type FormValue = string | boolean | string[];
 export type FormValues = Record<string, FormValue>;
-
-export const MODEL_RE = /^[\w.\-/:]{1,200}$/;
 
 function defaultOf(p: BenchParam): ParamValue {
   const d = p.default;
@@ -43,20 +42,7 @@ export function toForm(spec: BenchSpec, values: ParamValues = defaultParams(spec
 
 const isUrlParam = (p: BenchParam) => /url/i.test(p.name);
 
-/** Mirrors the agent's check: an IP literal on the LAN (RFC 1918, IPv6 ULA) or loopback, or "localhost". Link-local,
- * CGNAT/Tailscale (100.64/10), public addresses and DNS names are refused. */
-export function isLanHost(hostname: string): boolean {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (h === 'localhost') return true;
-  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
-  if (v4) {
-    const [a, b] = [Number(v4[1]), Number(v4[2])];
-    if (v4.slice(1).some((x) => Number(x) > 255)) return false;
-    return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
-  }
-  if (h.includes(':')) return h === '::1' || /^f[cd][0-9a-f]{2}:/.test(h); // loopback, ULA fc00::/7
-  return false;
-}
+export { isLanHost };
 
 export const isModelParam = (p: BenchParam) => /^model(_name)?$/i.test(p.name);
 
@@ -151,7 +137,7 @@ export function validateParams(
         } else if (isModelParam(p) && text && !MODEL_RE.test(text)) { // empty: the agent picks the first served model
           errors[p.name] = 'Letters, digits and . _ - / : only (up to 200)';
           partial[p.name] = fallback;
-        } else if (text.length > 200) {
+        } else if (!isModelParam(p) && text.length > 200) {
           errors[p.name] = 'At most 200 characters';
           partial[p.name] = fallback;
         } else {
@@ -185,16 +171,19 @@ export function llmLevels(concurrency: number, sweep: boolean): number[] {
   return [...below, c];
 }
 
-/** The agent's llm-inference estimate (est_llm), term for term: 5 s, plus for every request wave (each level runs
- * max(requests, level) requests, `level` at a time) 0.5 s, the prompt at 2000 tokens/s and the output at 20 tokens/s. */
+/** Match the agent's est_llm. Beyond 64K, the 2000 tokens/s prefill budget is shared by all prompts.
+ * Decode still runs in waves of up to `level` requests at a time. */
 function llmSeconds(v: Partial<ParamValues>): number {
   const n = (k: string, d: number) => {
     const x = v[k];
     return typeof x === 'number' ? x : d;
   };
   const requests = n('requests', 8);
-  const waves = llmLevels(n('concurrency', 1), v.sweep === true).reduce((sum, l) => sum + Math.ceil(Math.max(requests, l) / l), 0);
-  return 5 + waves * (0.5 + n('prompt_tokens', 512) / 2000 + n('max_tokens', 128) / 20);
+  const levels = llmLevels(n('concurrency', 1), v.sweep === true);
+  const waves = levels.reduce((sum, l) => sum + Math.ceil(Math.max(requests, l) / l), 0);
+  const tokens = n('prompt_tokens', 512);
+  const prompts = tokens > 65536 ? levels.reduce((sum, l) => sum + Math.max(requests, l), 0) : waves;
+  return 5 + prompts * tokens / 2000 + waves * (0.5 + n('max_tokens', 128) / 20);
 }
 
 /** The agent's llm-showcase estimate (est_showcase), term for term: 5 s, plus the output at 20 tokens/s for every
@@ -270,6 +259,7 @@ const CHOICE_TEXT: Record<string, string> = {
   all: 'All 97',
   text: 'Text',
   structural: 'Structural',
+  prose: 'Prose',
   mixed: 'Mixed',
 };
 

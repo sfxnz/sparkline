@@ -212,7 +212,14 @@ export type ServerState = (typeof SERVER_STATES)[number];
 
 export interface LoadedModel {
   name: string;
+  /** Only false confirms an exact ID. Older agents may shorten labels without reporting it. */
+  id_shortened?: boolean | null;
+  /** Display hint, possibly the training length. */
   context_len: number | null;
+  /** Advertised per-request limit when verified. This is not a shared KV budget. */
+  served_context_tokens?: number | null;
+  /** One engine's cache capacity at the served limit. Shorter requests can use a different mix of blocks. */
+  cache_tokens_at_limit?: number | null;
   size_bytes: number | null;
   vram_bytes: number | null;
   /** When the server unloads the model if it stays idle. */
@@ -222,6 +229,8 @@ export interface LoadedModel {
 /** One model server listening on a node. Read a field through `reading()` in lib/llm.ts, never from `values`. */
 export interface ModelServerSample {
   port: number;
+  /** Host the agent actually reached for this port. Older agents omit it. */
+  connect_host?: string | null;
   adapter: string;
   software: string | null;
   version: string | null;
@@ -299,6 +308,14 @@ export interface NodeState {
   /** When this console first received a sample from the node. null: it has never answered (a new node). Absent
    *  from consoles before 0.3.0, whose nodes all count as seen. */
   first_seen?: number | null;
+}
+
+/** GET /api/v1/onboarding/facts. A visit to a page cannot change these outcomes. */
+export interface GuideFacts {
+  notify_channels: number;
+  tested_channels: number;
+  success_id: string | null;
+  baseline_id: string | null;
 }
 
 /** First-run state, one per console (kv row "onboarding"). */
@@ -455,6 +472,8 @@ export interface BenchSpec {
   gpu_options?: Record<string, GpuOption[]>;
   /** Nodes whose agent gives no duration estimate (its rates are GB10's and the node is not one). Absent from older consoles. */
   no_estimate?: string[];
+  /** Per-client llm-inference input limit. Older consoles only supply the shared parameter range. */
+  prompt_tokens_max?: Record<string, number>;
 }
 
 export type RunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
@@ -544,6 +563,10 @@ export interface BenchCompareMetric {
 export interface BenchCompare {
   runs: BenchRun[];
   metrics: BenchCompareMetric[];
+  /** Reasons the console cannot make a regression judgement. Absent on older consoles. */
+  comparison_issues?: string[];
+  /** Compact inference summaries by run ID and client node. Validate levels before checking capacity. */
+  inference_levels?: Record<string, Record<string, unknown[]>>;
 }
 
 // --- Recommendations (GET /api/v1/recommendations) ----------------------------------------------
@@ -644,6 +667,18 @@ export interface NodeServeState {
   log_tail: string[];
 }
 
+/** One specific serving configuration. The token pool is shared across its ranks. */
+export interface ServingProfile {
+  ranks: number;
+  bytes_per_rank: number;
+  context_tokens: number;
+  max_sequences: number;
+  pool_tokens: number;
+  partitions: number;
+  block_tokens: number;
+  whole_windows?: boolean;
+}
+
 /** One per repository that looks like a recipe. */
 export interface Recipe {
   owner: string;
@@ -660,6 +695,7 @@ export interface Recipe {
   min_available_gib: number | null;
   models: string[];
   image: string | null;
+  capacity?: ServingProfile | null;
 }
 
 /** GET /api/v1/recipes */
@@ -724,6 +760,8 @@ export interface Serve {
   finished_ts: number | null;
   nodes: Record<string, NodeServeState>;
   error: Problem | null;
+  /** Capacity of the manifest at launch. Older and adopted serves have no profile. */
+  capacity?: ServingProfile | null;
 }
 
 // --- WebSocket messages (console -> browser) ---------------------------------------------------
@@ -777,6 +815,7 @@ export type WsMessage =
   | ServeMessage
   | SettingsMessage
   | OnboardingMessage
+  | { type: 'guide_changed' }
   | PingMessage;
 
 // --- Will it fit (server/sparkline/console/fit.py) --------------------------------------------
@@ -786,6 +825,8 @@ export type KvDtype = 'fp16' | 'bf16' | 'fp8';
 /** What sizes the KV cache. A lookup reads it from config.json. */
 export interface ModelShape {
   num_layers: number;
+  /** Mixed attention and recurrent text layers. State is fixed per sequence, independent of KV dtype. */
+  hybrid?: { attention_layers: number; state_bytes_per_stream: number } | null;
   num_kv_heads: number;
   head_dim: number;
   max_context: number | null;
@@ -810,6 +851,7 @@ export interface LookupFailure {
 }
 
 export interface FitEstimate {
+  state_bytes?: number;
   weights_bytes: number;
   kv_bytes_per_token: number;
   kv_bytes: number;
@@ -833,11 +875,71 @@ export interface NodeFit {
 
 export interface FitRequest {
   facts: ModelFacts;
+  /** Total prompt and reply tokens per stream. */
   context_tokens: number;
+  /** Concurrent streams sharing the weights. Defaults to one. */
+  streams?: number;
   kv_dtype: KvDtype;
 }
 
 export interface FitResponse {
   estimate: FitEstimate;
   nodes: NodeFit[];
+}
+
+export type Placement = 'single' | 'replicas' | 'tp2';
+export interface CodingGoals {
+  min_context: number;
+  goal_context: number;
+  reply_tokens: number;
+  max_agents: number;
+}
+export type CacheMode = '6g-8192' | '6g-4096' | '5g-4096' | '4g-4096';
+export interface DeepSeekLaunch {
+  model: 'sfxnz/DeepSeek-V4.1-Flash-1214-EXL3';
+  engine: 'vllm-e23-1214';
+  scheduler_slots?: 4 | 16;
+  configuration: 'auto' | CacheMode;
+}
+export interface LaunchEstimate {
+  scheduler_slots: 4 | 16;
+  configuration: CacheMode;
+  prefill_tokens: number;
+  cache_bytes: number;
+  rank_bytes: number;
+  equivalent_at_limit: number;
+  /** Maximum raw window for each count, starting at one stream. */
+  windows: number[];
+  agents: number | null;
+  context_tokens: number | null;
+  fits_memory: boolean;
+  short_bytes: number | null;
+}
+export type CapacitySource =
+  | { launch: DeepSeekLaunch }
+  | { facts: ModelFacts; kv_dtype: KvDtype }
+  | { profile: ServingProfile; recipe_min_bytes?: number };
+export type CapacityRequest = CapacitySource & CodingGoals & {
+  placement: 'auto' | Placement;
+  node_ids?: string[];
+};
+export interface CapacityOption {
+  placement: Placement;
+  agents: number;
+  context_tokens: number;
+  input_tokens: number;
+  allocations: { node_id: string; agents: number; required_bytes: number; spare_bytes: number }[];
+}
+export interface CodingPlan {
+  launch_options?: LaunchEstimate[] | null;
+  selected_configuration?: CacheMode | null;
+  devices: { node_id: string; budget: NodeBudget; excluded: string | null }[];
+  context_limit: number | null;
+  kv_bytes_per_token: number | null;
+  single_min_bytes: number | null;
+  tp2_min_bytes: number | null;
+  tp2_issue: string | null;
+  options: CapacityOption[];
+  recommended: CapacityOption | null;
+  issue: string | null;
 }

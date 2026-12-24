@@ -37,7 +37,7 @@ import { cabledRails, peakWindow, spanPhrase } from '../shared/live';
 import { sameGap, useTotalFrom, useTotalGap } from '../shared/totalGap';
 import { useNodeGpuGap } from '../node/parts/useGpuGap';
 import { gpuProcessesGap, nodeGpuKey } from '../../lib/gpu';
-import { gpuKey } from '../../lib/metrics';
+import { currentModelServers, gpuKey } from '../../lib/metrics';
 
 interface CardCtx {
   id: string;
@@ -480,15 +480,13 @@ function GpuMemory({ gpus }: { gpus: readonly GpuInfo[] }) {
   );
 }
 
-const NO_SERVERS: readonly ModelServerSample[] = [];
-const selectServers = (s: Sample | null) => s?.llm ?? NO_SERVERS;
 const sameServers = (a: readonly ModelServerSample[], b: readonly ModelServerSample[]) =>
   a.length === b.length && a.every((x, i) => x.port === b[i]?.port && serverTitle(x) === serverTitle(b[i]) && serverLine(x) === serverLine(b[i]));
 const SERVER_LINES = 2;
 
 function ModelServers() {
   const { id } = useContext(Ctx);
-  const servers = useLatest(id, selectServers, sameServers);
+  const servers = useLatest(id, currentModelServers, sameServers);
   if (!servers.length) return null;
   const more = servers.length - SERVER_LINES;
   return (

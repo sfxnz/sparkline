@@ -71,7 +71,12 @@ export default function Recipes() {
         <p className="recipes-intro__text">
           A recipe is a tested way to run one model on DGX Spark: the image, the weights and the arguments, published
           as a GitHub repository. Serve starts it on your Sparks. Before anything starts, Sparkline shows the commit
-          and the exact commands each node will run, and it never runs a script from the recipe.
+          and the exact commands each node will run, and it never runs a script from the recipe. Browse the public
+          DGX Spark recipe catalog at{' '}
+          <a href="https://github.com/sfxnz/spark-recipes" target="_blank" rel="noreferrer">
+            github.com/sfxnz/spark-recipes
+          </a>
+          .
         </p>
       </header>
 

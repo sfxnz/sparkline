@@ -266,6 +266,7 @@ LlmField = Literal[
     "gen_tps",  # generated tokens/s over the last ~10 s
     "prompt_tps",  # prompt tokens/s over the last ~10 s
     "preempt_per_s",
+    "failures_per_s",  # requests finished with a server error per second over the last ~10 s
     "ttft_p50_s",  # over requests whose first token came in the last ~60 s
     "ttft_p95_s",
     "mem_bytes",  # memory the server holds: its own gauge, else its process's GPU memory (mem_source)
@@ -274,15 +275,31 @@ LLM_FIELDS: tuple[str, ...] = get_args(LlmField)
 
 
 class LoadedModel(BaseModel):
-    name: str  # as clients address it
-    context_len: int | None = None  # tokens
+    name: str  # display name, with local paths removed
+    # Older agents strip paths and truncate labels without reporting it. Only an
+    # explicit False identifies a label that can be reused as a request ID.
+    id_shortened: bool | None = None
+    context_len: int | None = None  # display hint, possibly only the training length
+    served_context_tokens: int | None = None  # advertised per request, not a shared KV budget
+    cache_tokens_at_limit: int | None = None  # one engine's capacity for full-window requests
     size_bytes: int | None = None
     vram_bytes: int | None = None
     expires_ts: float | None = None  # when the server unloads it if idle
 
+    @field_validator("served_context_tokens", "cache_tokens_at_limit", mode="before")
+    @classmethod
+    def _token_count(cls, v: object) -> int | None:
+        # Avoid coercing booleans into token limits or dropping the whole sample over an
+        # optional hint. A usable count must survive the round trip through JavaScript.
+        return v if type(v) is int and 0 < v < 2**53 else None
+
 
 class ModelServerSample(BaseModel):
     port: int  # the series key: llm.<port>.<field>
+    # Suggested benchmark host on the serving agent. A 0.5 agent omits the field, so
+    # preserve the old loopback default across console serialization. Explicit null
+    # from a 0.6 agent means this listener cannot be used as a benchmark endpoint.
+    connect_host: str | None = "127.0.0.1"
     adapter: str  # how the agent reads it: "prometheus"
     software: str | None = None  # "vLLM", "llama.cpp", or the name the server gives itself
     version: str | None = None
@@ -533,6 +550,8 @@ class BenchSpec(BaseModel):
     gpu_options: dict[str, list[GpuOption]] = Field(default_factory=dict)  # node_id -> GPUs to choose from
     # Nodes whose agent gives no duration estimate: its rates are GB10 figures and the node is not a GB10.
     no_estimate: list[str] = Field(default_factory=list)
+    # Merged catalog only. Agent input limits can differ even when all clients target the same model.
+    prompt_tokens_max: dict[str, int] = Field(default_factory=dict)
 
 
 RunStatus = Literal["queued", "running", "succeeded", "failed", "cancelled"]
@@ -785,6 +804,48 @@ class NodeServeInfo(BaseModel):
     port_in_use: bool | None = None  # whether something listens on port N; None when no port was asked
 
 
+MAX_SERVING_CONTEXT = 16 * 1024 * 1024
+UNIFIED_HEADROOM_BYTES = 4 * 2**30  # leave room for the OS on each shared-memory node
+
+
+class ServingProfile(BaseModel):
+    """Limits for one specific model, quantization, engine and launch configuration.
+
+    A fixed reservation includes weights, runtime and the entire allocated cache on each rank.
+    The engine's total pool is per instance, even when sharded across two ranks. One request
+    must fit in one of its equally sized partitions, including any partially used final block.
+    """
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    ranks: int = Field(ge=1, le=2)
+    bytes_per_rank: int = Field(gt=0, le=2**53 - 1)
+    context_tokens: int = Field(gt=0, le=MAX_SERVING_CONTEXT)
+    max_sequences: int = Field(gt=0, le=65536)
+    pool_tokens: int = Field(gt=0, le=2**40)
+    partitions: int = Field(default=1, gt=0, le=65536)
+    block_tokens: int = Field(default=1, gt=0, le=65536)
+    # An equivalent token count reported at the configured context (e.g. vLLM cache groups)
+    # may include a fixed cost per request. It cannot be divided into arbitrary smaller slots.
+    whole_windows: bool = False
+
+    @model_validator(mode="after")
+    def _cache_layout(self) -> Self:
+        if self.whole_windows and (self.partitions != 1 or self.block_tokens != 1):
+            raise ValueError("whole_windows requires the unpartitioned engine count and block_tokens = 1")
+        return self
+
+    def window(self, agents: int) -> int:
+        """Largest common context when whole requests are balanced across the partitions."""
+        if not 1 <= agents <= self.max_sequences:
+            return 0
+        if self.whole_windows:
+            return self.context_tokens if agents * self.context_tokens <= self.pool_tokens else 0
+        busiest = (agents + self.partitions - 1) // self.partitions
+        blocks = self.pool_tokens // self.partitions // self.block_tokens
+        return min(self.context_tokens, blocks // busiest * self.block_tokens)
+
+
 class Recipe(BaseModel):
     """Console -> browser: one per repository that looks like a recipe."""
 
@@ -801,6 +862,7 @@ class Recipe(BaseModel):
     min_available_gib: int | None = None
     models: list[str] = Field(default_factory=list)
     image: str | None = None
+    capacity: ServingProfile | None = None  # applies to this complete recipe, including any draft model
 
 
 class RecipesView(BaseModel):
@@ -861,3 +923,4 @@ class Serve(BaseModel):
     finished_ts: float | None = None
     nodes: dict[str, NodeServeState] = Field(default_factory=dict)
     error: Problem | None = None
+    capacity: ServingProfile | None = None  # pinned at launch, unknown for older or adopted serves

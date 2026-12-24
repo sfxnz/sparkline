@@ -16,17 +16,29 @@ import pytest
 from platforms import gb10
 
 from sparkline.agent import sources
-from sparkline.agent.collectors.llm import ADAPTERS, FIND_EVERY_S, FORGET_AFTER_S, ModelServerCollector
+from sparkline.agent.collectors.llm import (
+    ADAPTERS,
+    FIND_EVERY_S,
+    FORGET_AFTER_S,
+    MODELS_REFRESH_S,
+    ModelServerCollector,
+)
+from sparkline.agent.collectors.llm_find import Listener
 from sparkline.agent.config import AgentConfig, Target, load_config
 from sparkline.agent.info import Collectors
 from sparkline.agent.sampler import Sampler
 from sparkline.agent.sources import HttpReply, RootFs, live_http
-from sparkline.common.metrics import flatten
-from sparkline.common.schema import ProcSample
+from sparkline.common.metrics import LLM_MAX_AGE_S, flatten
+from sparkline.common.schema import ModelServerSample, ProcSample
 
 FIXTURES = Path(__file__).parent / "fixtures" / "agent" / "llm"
 ACMESERVE = (FIXTURES / "acmeserve_metrics.txt").read_text()
 VLLM = (FIXTURES / "vllm_metrics.txt").read_text()
+VLLM_MODEL = "Qwen/Qwen3-32B"
+VLLM_INFO = (
+    'vllm:cache_config_info{engine="0",num_gpu_blocks="2000",block_size="16",'
+    'kv_cache_size_tokens="9557",kv_cache_max_concurrency="2.3333333333333335"} 1.0\n'
+)
 KEY = "sk-local-0123456789abcdef"
 BASE = "http://127.0.0.1:8000"
 
@@ -116,7 +128,10 @@ def test_a_server_on_a_default_port_is_found_with_no_configuration(tmp_path):
         "acmeserve:",
     )
     assert (s.state, s.problem, s.mem_source, s.started_ts) == ("ready", None, "server", 1700000000)
+    assert s.connect_host == "127.0.0.1"
     assert [(m.name, m.context_len) for m in s.models] == [("example-model", 1048576)]
+    assert s.models[0].served_context_tokens == 1048576
+    assert s.models[0].id_shortened is False
     assert s.values == {
         "up": 1,
         "running": 2,
@@ -126,10 +141,101 @@ def test_a_server_on_a_default_port_is_found_with_no_configuration(tmp_path):
         "gen_tps": 0,
         "prompt_tps": 0,
         "preempt_per_s": 0,
+        "failures_per_s": 0,
     }
     assert set(s.reports) - set(s.values) == {"ttft_p50_s", "ttft_p95_s"}
     assert http.asked()[0] == "/v1/models"
     assert all(url.startswith(BASE + "/") for url, _ in http.calls), "port 22 is named by nothing"
+
+
+def test_console_preserves_legacy_loopback_fallback_and_explicit_unavailable_host():
+    old = {"port": 8000, "adapter": "prometheus", "state": "ready"}
+    for wire, expected in [(old, "127.0.0.1"), ({**old, "connect_host": None}, None)]:
+        sample = ModelServerSample.model_validate_json(json.dumps(wire))
+        assert json.loads(sample.model_dump_json())["connect_host"] == expected
+
+
+@pytest.mark.parametrize("model_id", ["a" * 129, "lab/name/", "lab/name\n"])
+def test_cleaned_display_names_are_never_advertised_as_exact_request_ids(tmp_path, model_id):
+    listen(tmp_path, {8000: 41})
+    http = acmeserve(**{f"{BASE}/v1/models": models("acmeserve", model_id)})
+    c = collector(tmp_path, http)
+    c.poll_round(0.0)
+    [sample] = servers(c)
+    [model] = sample.models
+    assert model.id_shortened and model.name != model_id
+
+
+@pytest.mark.parametrize(
+    ("host", "port", "allowed"),
+    [
+        ("::1", 8000, True),
+        ("fd00::5", 8000, True),
+        ("192.168.1.5", 8080, True),
+        ("127.0.0.1", 9750, False),
+        ("198.51.100.4", 8000, False),
+        ("169.254.1.1", 8000, False),
+        ("100.64.0.113", 8000, False),
+        ("localhost", 8000, False),
+    ],
+)
+def test_discovered_benchmark_host_matches_the_listener_if_permitted(
+    tmp_path, monkeypatch, host, port, allowed
+):
+    endpoint = f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
+    http = FakeHttp({f"{endpoint}/v1/models": models("vllm"), f"{endpoint}/metrics": text(VLLM)})
+    c = collector(tmp_path, http, targets=(Target(port),))
+    monkeypatch.setattr(c, "_listeners", lambda: [Listener(host, port, 41)])
+    c.poll_round(0.0)
+    [sample] = servers(c)
+    assert sample.state == "ready"
+    assert sample.connect_host == (host if allowed else None)
+
+
+@pytest.mark.parametrize(
+    "interruption", [text("Reloading", 503), text("Unavailable", 500), TimeoutError(), text("")]
+)
+def test_error_rates_restart_after_an_interrupted_scrape(tmp_path, interruption):
+    listen(tmp_path, {8000: 41})
+    http = FakeHttp({f"{BASE}/v1/models": models("vllm"), f"{BASE}/metrics": text(VLLM)})
+    c = collector(tmp_path, http)
+    key = "llm.8000.failures_per_s"
+    sampler = Sampler("n", [c])
+    c.poll_round(0.0)
+    assert "failures_per_s" in servers(c)[0].reports
+    assert key not in flatten(sampler.tick())
+    c.poll_round(2.0)
+    assert flatten(sampler.tick())[key] == 0
+    http.routes[f"{BASE}/metrics"] = interruption
+    c.poll_round(4.0)
+    assert key not in flatten(sampler.tick())
+    http.routes[f"{BASE}/metrics"] = text(VLLM)
+    c.poll_round(6.0)
+    assert key not in flatten(sampler.tick())
+    http.routes[f"{BASE}/metrics"] = text(
+        VLLM.replace(
+            'finished_reason="error",model_name="Qwen/Qwen3-32B"} 0.0',
+            'finished_reason="error",model_name="Qwen/Qwen3-32B"} 1.0',
+        )
+    )
+    c.poll_round(8.0)
+    assert flatten(sampler.tick())[key] == 0.5
+
+
+def test_switching_models_on_the_same_listener_resets_even_unlabelled_counters(tmp_path):
+    listen(tmp_path, {8000: 41})
+    http = acmeserve()
+    c = collector(tmp_path, http)
+    for t in (0, 56, 58):
+        c.poll_round(t)
+    assert servers(c)[0].values["failures_per_s"] == 0
+    http.routes[f"{BASE}/v1/models"] = models("acmeserve", "replacement")
+    c.poll_round(60)
+    [sample] = servers(c)
+    assert sample.models[0].name == "replacement"
+    assert "failures_per_s" in sample.reports and "failures_per_s" not in sample.values
+    c.poll_round(62)
+    assert servers(c)[0].values["failures_per_s"] == 0
 
 
 def test_a_listening_socket_is_identified_once_and_only_with_safe_requests(tmp_path):
@@ -276,6 +382,9 @@ def test_llamacpp_without_metrics_is_listed_with_the_flag_that_turns_them_on(tmp
     [s] = servers(c)
     assert (s.software, s.state, s.values, s.reports) == ("llama.cpp", "ready", {"up": 1}, [])
     assert [(m.name, m.context_len) for m in s.models] == [("Qwen3-8B-Q4_K_M.gguf", 40960)]
+    assert s.models[0].served_context_tokens is None
+    assert s.models[0].id_shortened
+    assert "/models/" not in s.model_dump_json()
     assert "--metrics" in s.problem
     assert not {"/props", "/slots", "/models"} & set(http.asked(base))
     http.routes[f"{base}/health"] = text("loading", 503)
@@ -283,15 +392,268 @@ def test_llamacpp_without_metrics_is_listed_with_the_flag_that_turns_them_on(tmp
     assert (servers(c)[0].state, servers(c)[0].values) == ("loading", {"up": 0})
 
 
+@pytest.mark.parametrize("status", [500, 502, 504])
+def test_failed_health_check_blocks_benchmarks_until_the_server_recovers(tmp_path, status):
+    listen(tmp_path, {8000: 41})
+    health = f"{BASE}/health"
+    http = FakeHttp({f"{BASE}/v1/models": models("llamacpp")})
+    c = collector(tmp_path, http)
+    sampler = Sampler("n", [c])
+    for t in (0.0, 4.0):
+        http.routes[health] = text("private detail", status)
+        c.poll_round(t)
+        [down] = servers(c)
+        assert (down.state, down.values, down.connect_host) == ("down", {"up": 0}, None)
+        assert f"/health answered HTTP {status}" in down.problem and "private detail" not in down.problem
+        assert flatten(sampler.tick())["llm.8000.up"] == 0
+        http.routes[health] = text("{}")
+        c.poll_round(t + 2)
+        [ready] = servers(c)
+        assert (ready.state, ready.connect_host) == ("ready", "127.0.0.1")
+        assert "--metrics" in ready.problem
+        assert flatten(sampler.tick())["llm.8000.up"] == 1
+
+
+def test_long_health_outage_reprobes_the_same_socket_after_forgetting_it(tmp_path):
+    listen(tmp_path, {8000: 41})
+    health = f"{BASE}/health"
+    http = FakeHttp({f"{BASE}/v1/models": models("llamacpp"), health: text("Unavailable", 500)})
+    c = collector(tmp_path, http)
+    c.poll_round(0.0)
+    c.poll_round(FORGET_AFTER_S + 1)
+    assert not servers(c)
+    http.routes[health] = text("{}")
+    c.poll_round(FORGET_AFTER_S + 1 + FIND_EVERY_S)
+    assert [s.state for s in servers(c)] == ["ready"]
+
+
 def test_llamacpp_shows_the_context_a_request_can_use_not_the_one_the_model_was_trained_with(tmp_path):
     listen(tmp_path, {9931: 41})
     base = "http://127.0.0.1:9931"
-    listed = models("llamacpp", "/models/stories260K.gguf", meta={"n_ctx": 512, "n_ctx_train": 2048})
+    listed = models(
+        "llamacpp", "/models/stories260K.gguf", context_length=2048, meta={"n_ctx": 512, "n_ctx_train": 2048}
+    )
     metrics = text("llamacpp:requests_processing 0\n")
     http = FakeHttp({f"{base}/v1/models": listed, f"{base}/metrics": metrics})
     c = collector(tmp_path, http)
     c.poll_round(0.0)
     assert [(m.name, m.context_len) for m in servers(c)[0].models] == [("stories260K.gguf", 512)]
+    assert servers(c)[0].models[0].served_context_tokens == 512
+
+
+def test_ambiguous_and_unverified_windows_are_not_treated_as_served_limits(tmp_path):
+    listen(tmp_path, {8000: 41})
+    entries = [
+        {"id": "one", "owned_by": "vllm", "max_model_len": 8192, "context_length": 16384},
+        {"id": "two", "context_length": 131072},
+        {"id": "three", "max_model_len": 8192, "meta": {"n_ctx": 4096}},
+        {"id": "four", "max_model_len": 4096},
+        {"id": "four", "max_model_len": 8192},
+    ]
+    http = acmeserve(**{f"{BASE}/v1/models": text(json.dumps({"data": entries}))})
+    c = collector(tmp_path, http)
+    c.poll_round(0.0)
+    [sample] = servers(c)
+    assert [(m.context_len, m.served_context_tokens) for m in sample.models] == [
+        (8192, 8192),
+        (131072, None),
+        (None, None),
+        (None, None),
+        (None, None),
+    ]
+    legacy = ModelServerSample.model_validate(
+        {"port": 8000, "adapter": "prometheus", "models": [{"name": "one", "context_len": 8192}]}
+    )
+    assert legacy.models[0].served_context_tokens is None
+    assert legacy.models[0].cache_tokens_at_limit is None
+
+
+@pytest.mark.parametrize("field", ["served_context_tokens", "cache_tokens_at_limit"])
+def test_invalid_token_count_does_not_discard_the_model_or_other_readings(field):
+    invalid = [True, "4096", 0, -1, 0.5, 2**53, [], None]
+    models = [
+        {"name": str(i), "served_context_tokens": 4096, field: v} for i, v in enumerate([*invalid, 8192])
+    ]
+    sample = ModelServerSample.model_validate_json(
+        json.dumps({"port": 8000, "adapter": "prometheus", "models": models, "values": {"up": 1}})
+    )
+    assert sample.values["up"] == 1
+    assert [getattr(m, field) for m in sample.models] == [None] * len(invalid) + [8192]
+
+
+def vllm_http() -> FakeHttp:
+    return FakeHttp(
+        {
+            f"{BASE}/v1/models": models("vllm", VLLM_MODEL, max_model_len=4096),
+            f"{BASE}/metrics": text(VLLM_INFO + VLLM),
+        }
+    )
+
+
+def test_vllm_cache_uses_only_full_window_capacity_and_never_publishes_config(tmp_path, caplog):
+    listen(tmp_path, {8000: 41})
+    http = vllm_http()
+    http.routes[f"{BASE}/metrics"] = text(VLLM_INFO.replace("{", f'{{private="{KEY}",') + VLLM)
+    c = collector(tmp_path, http)
+    c.poll_round(0)
+    c.poll_round(2)
+    [sample] = servers(c)
+    [model] = sample.models
+    # vLLM truncates concurrency * max_model_len. Raw blocks * block size would give 32,000.
+    assert (model.served_context_tokens, model.cache_tokens_at_limit) == (4096, 9557)
+    assert KEY not in sample.model_dump_json() + repr(c._tracked) + caplog.text
+    assert "num_gpu_blocks" not in sample.model_dump_json()
+    assert http.asked() == ["/v1/models", "/metrics", "/metrics", "/metrics"]
+
+
+@pytest.mark.parametrize(
+    "metrics",
+    [
+        VLLM,
+        'vllm:cache_config_info{engine="0",num_gpu_blocks="2000",block_size="16"} 1\n' + VLLM,
+        VLLM_INFO.replace("9557", "9558") + VLLM,
+        VLLM_INFO.replace("9557", "1.5") + VLLM,
+        VLLM_INFO.replace("9557", str(2**53)) + VLLM,
+        VLLM_INFO.replace("2.3333333333333335", "nan") + VLLM,
+        VLLM_INFO.replace("2.3333333333333335", "None") + VLLM,
+        VLLM_INFO.replace('engine="0",', "") + VLLM,
+        VLLM_INFO.replace("{", '{engine="0",') + VLLM,
+        VLLM_INFO.replace("{", '{max_model_len="8192",') + VLLM,
+        VLLM_INFO.replace("{", '{data_parallel_size="2",') + VLLM,
+        VLLM_INFO.replace("} 1.0", "} 0.0") + VLLM,
+        VLLM_INFO * 2 + VLLM,
+        VLLM_INFO + VLLM_INFO.replace('engine="0"', 'engine="1"') + VLLM,
+        VLLM_INFO + VLLM + 'vllm:num_requests_running{engine="1"} 0\n',
+        VLLM_INFO + VLLM + 'vllm:num_requests_waiting{engine="0",model_name="other"} 0\n',
+        VLLM_INFO + VLLM + "sglang:num_running_reqs 1\n",
+        VLLM_INFO + "vllm:num_requests_running 0\n",
+        VLLM_INFO + VLLM.replace(VLLM_MODEL, "different"),
+    ],
+    ids=[
+        "legacy",
+        "raw-blocks",
+        "inconsistent-count",
+        "fractional",
+        "unsafe",
+        "nan",
+        "none",
+        "no-engine",
+        "duplicate-label",
+        "conflicting-window",
+        "multiple-ranks",
+        "disabled",
+        "duplicate",
+        "two-engines",
+        "other-engine",
+        "other-model",
+        "mixed-servers",
+        "unlabelled",
+        "renamed",
+    ],
+)
+def test_vllm_cache_requires_exact_unambiguous_metrics(tmp_path, metrics):
+    listen(tmp_path, {8000: 41})
+    http = vllm_http()
+    http.routes[f"{BASE}/metrics"] = text(metrics)
+    c = collector(tmp_path, http)
+    c.poll_round(0)
+    [sample] = servers(c)
+    assert sample.models[0].cache_tokens_at_limit is None and sample.values["up"] == 1
+
+
+@pytest.mark.parametrize(
+    "listing",
+    [
+        models("vllm", VLLM_MODEL, context_length=4096),
+        models("vllm", VLLM_MODEL, meta={"n_ctx": 4096}),
+        models("vllm", VLLM_MODEL, max_model_len=8192),
+        models("vllm", VLLM_MODEL, max_model_len=4096, meta={"n_ctx": 8192}),
+        models("vllm", VLLM_MODEL + "/", max_model_len=4096),
+        models("sglang", VLLM_MODEL, max_model_len=4096),
+        text(
+            json.dumps(
+                {
+                    "data": [
+                        {"id": mid, "owned_by": "vllm", "max_model_len": 4096}
+                        for mid in (VLLM_MODEL, "also-listed")
+                    ]
+                }
+            )
+        ),
+    ],
+)
+def test_vllm_cache_requires_one_explicit_matching_vllm_limit(tmp_path, listing):
+    listen(tmp_path, {8000: 41})
+    http = vllm_http()
+    http.routes[f"{BASE}/v1/models"] = listing
+    c = collector(tmp_path, http)
+    c.poll_round(0)
+    assert all(m.cache_tokens_at_limit is None for m in servers(c)[0].models)
+
+
+@pytest.mark.parametrize(
+    "interruption",
+    [
+        text("Reloading", 503),
+        text("Unavailable", 500),
+        TimeoutError(),
+        text(VLLM),
+        text(VLLM_INFO + VLLM.replace('sleep_state="awake"} 1.0', 'sleep_state="awake"} 0.0')),
+    ],
+)
+def test_vllm_cache_is_live_only(tmp_path, interruption):
+    listen(tmp_path, {8000: 41})
+    http = vllm_http()
+    c = collector(tmp_path, http)
+    c.poll_round(0)
+    assert servers(c)[0].models[0].cache_tokens_at_limit == 9557
+    http.routes[f"{BASE}/metrics"] = interruption
+    c.poll_round(2)
+    assert servers(c)[0].models[0].cache_tokens_at_limit is None
+    http.routes[f"{BASE}/metrics"] = text(VLLM_INFO + VLLM)
+    c.poll_round(4)
+    assert servers(c)[0].models[0].cache_tokens_at_limit == 9557
+    listen(tmp_path, {})
+    c.poll_round(4 + FIND_EVERY_S)
+    assert servers(c)[0].models[0].cache_tokens_at_limit is None
+
+
+def test_vllm_cache_expires_even_if_the_poller_is_stuck(tmp_path, monkeypatch):
+    listen(tmp_path, {8000: 41})
+    c = collector(tmp_path, vllm_http())
+    c.poll_round(0)
+    [sample] = servers(c)
+    assert sample.models[0].cache_tokens_at_limit == 9557
+    c._error = "polling failed"
+    assert servers(c)[0].models[0].cache_tokens_at_limit is None
+    c._error = None
+    monkeypatch.setattr(time, "time", lambda: sample.scraped_ts + LLM_MAX_AGE_S + 1)
+    assert servers(c)[0].models[0].cache_tokens_at_limit is None
+
+
+def test_vllm_cache_is_unknown_when_a_truncated_scrape_could_hide_more_engines(tmp_path, monkeypatch):
+    listen(tmp_path, {8000: 41})
+    monkeypatch.setattr("sparkline.agent.collectors.llm.HTTP_MAX_BYTES", len(VLLM_INFO + VLLM))
+    c = collector(tmp_path, vllm_http())
+    c.poll_round(0)
+    [sample] = servers(c)
+    assert sample.models[0].cache_tokens_at_limit is None and sample.values["up"] == 1
+
+
+@pytest.mark.parametrize("failure", [text("Denied", 403), text("bad data"), TimeoutError()])
+def test_vllm_cache_requires_successful_model_refresh(tmp_path, failure):
+    listen(tmp_path, {8000: 41})
+    http = vllm_http()
+    c = collector(tmp_path, http)
+    c.poll_round(0)
+    assert servers(c)[0].models[0].cache_tokens_at_limit == 9557
+    http.routes[f"{BASE}/v1/models"] = failure
+    c.poll_round(MODELS_REFRESH_S)
+    c.poll_round(MODELS_REFRESH_S + 2)
+    assert servers(c)[0].models[0].cache_tokens_at_limit is None
+    http.routes[f"{BASE}/v1/models"] = models("vllm", VLLM_MODEL, max_model_len=4096)
+    c.poll_round(2 * MODELS_REFRESH_S)
+    assert servers(c)[0].models[0].cache_tokens_at_limit == 9557
 
 
 def test_a_server_that_lists_models_and_has_no_metrics_or_known_owner_is_left_out(tmp_path):
@@ -334,6 +696,7 @@ def test_a_server_that_vanishes_reads_down_with_up_zero_then_leaves_the_list(tmp
     c.poll_round(2.0 + FIND_EVERY_S)
     [s] = servers(c)
     assert (s.state, s.values) == ("down", {"up": 0})
+    assert s.connect_host is None
     assert [m.name for m in s.models] == ["example-model"] and "stopped listening" in s.problem
     sample = Sampler("n", [c]).tick()
     assert {k: v for k, v in flatten(sample).items() if k.startswith("llm.")} == {"llm.8000.up": 0.0}

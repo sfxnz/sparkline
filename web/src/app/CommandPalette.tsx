@@ -160,6 +160,12 @@ export function CommandPalette() {
 }
 
 function PaletteBody({ close, inputRef }: { close: () => void; inputRef: RefObject<HTMLInputElement | null> }) {
+  // The global shortcut can close the palette too. Blur before React removes the input so
+  // focusout reaches the root and React's selection tracking releases the detached list.
+  useEffect(() => useUi.subscribe(({ paletteOpen }) => {
+    if (!paletteOpen) inputRef.current?.blur();
+  }), [inputRef]);
+
   const [query, setQuery] = useState('');
   const commands = useCommands(query);
   const singleKeys = usePrefs((s) => s.singleKeyShortcuts); // every hint is a single-key shortcut

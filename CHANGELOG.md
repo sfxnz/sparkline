@@ -7,6 +7,77 @@ version. [docs/RELEASING.md](docs/RELEASING.md) says how to cut a release.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-20
+
+### Upgrading
+
+Upgrade the console first, then the agents. Once 0.6.0 is published, run `sudo sparkline update` on
+the console host. Agents on 0.5.0 can still report telemetry. Update them to get failure counters,
+benchmark token sources, decode sample counts and long coding prompts. Recipes with a new
+`[capacity]` table require 0.6.0 on all participating nodes. Check existing inference baselines and save a fresh
+one if Sparkline cannot verify the model or request coverage.
+
+To roll back, remove any new inference alert rules first. Run
+`sudo sparkline update --version 0.5.0 --allow-downgrade --this-host` on each agent and then the console.
+After rolling back, run each inference workload on 0.5.0 and select that new result as its baseline.
+Saved 0.6.0 results can still show a baseline badge, but 0.5.0 cannot match their updated keys to
+new runs.
+
+### Added
+
+- **Inference performance.** Launch a concurrency sweep from a running model or recipe. Choose a
+  workload preset, check the request count and review a quick estimate or a longer validation run.
+- **[Coding agent plans](docs/coding-agents.md).** Compare up to eight agents with at least 128K
+  each and a 256K target. Check live memory for a single GPU, replicas or a linked pair of Sparks.
+  Read local GGUF or safetensors metadata, use Qwen hybrid layouts, import startup limits or compare
+  the DeepSeek V4.1 Flash 1214 EXL3 vLLM configurations.
+- **Coding tests.** Review long-prompt loads at one or several window sizes. See actual prompt usage,
+  overlapping decodes and the best tested balance under adjustable speed requirements.
+- **Capacity planning.** Evaluate recorded levels against p95 first-token latency, p10 decode speed
+  and failed-request targets. Compare each client's highest match and see its share of peak output.
+- **Inference alerts.** Configure first-token, queue and failure rules for model servers. Supported
+  agents also report server failures per second in history and Prometheus.
+- **Efficiency.** Eligible single-node GB10 recipe runs estimate output tokens per joule of GPU rail energy.
+- **Decode and prefill benchmarks (`llm-decode`, `llm-prefill`).** Measure non-greedy prose decode across a
+  concurrency ladder (temperature 0.7 to 1.0, thinking always on) and salted context-ladder prefill from 4k
+  to 256k with unmeasured warm-up, request-overhead adjustment and cache-hit exclusion. Includes oscilloscope
+  meter cards, 2x PNG share cards and a chromeless `/benchmarks/runs/<id>/card?theme=dark|light` screenshot route.
+- **Scoped benchmark token (`bench_token`).** Grant local CLI tooling and screenshot runners benchmark and
+  telemetry access via `Authorization: Bearer` or session cookie without exposing the full console token.
+
+### Changed
+
+- History and comparisons identify the served model and measured workload. The getting-started
+  guide checks for a successful benchmark, a saved baseline and a successful notification test.
+- Inference share cards show the selected client, saved targets and capacity result. They label
+  simulated measurements and estimated token counts and leave out the endpoint address.
+- The installation guide starts with the prebuilt release, which includes the web app.
+- Live rates and counts update together with the stream cards. Grids above eight streams update
+  at the server's reporting rate. Open a stream to follow its text in detail. Telemetry charts
+  pause drawing while offscreen.
+
+### Fixed
+
+- A model card can no longer select an unrelated benchmark. Regression checks distinguish resolved
+  models sharing an endpoint or alias and reject incomplete inference measurements as baselines.
+- Inference requests that report a streaming error or close prematurely after sending text count as
+  failures. Model-server rates and latency readings reset after gaps or a change of model.
+- Buffered replies, multi-token first updates and late stream terminators no longer inflate decode rates. The request
+  timeline uses the same measured rates as the sweep. Estimates are labelled.
+- If the response model changes during a sweep, the affected client keeps its measurements and
+  receives no capacity recommendation. A failed model health check no longer advertises a ready server.
+- The agent now waits one sampling interval between its first two readings. Repeated copies of a
+  model-server poll no longer advance sustained alerts.
+- Live charts keep receiving data when a node recovers or reduced motion changes. Closing the
+  command palette and changing pages release the previous controls and chart containers.
+- Open alerts remain visible after 500 newer events or 30 days. Editing one alert preserves
+  custom model-server rules saved in 0.5.0. Gaps between polls break a pending alert.
+- Model names from older agents no longer get mistaken for full IDs. A saved comparison
+  respects regression thresholds below 0.5%.
+- Direct links to saved results stay usable after 200 newer runs have filled the browser history.
+- Restoring a short window keeps linked sections clear of the toolbar. Loading live data on a
+  phone no longer causes a WebKit resize loop in the toolbar.
+
 ## [0.5.0] - 2026-12-06
 
 ### Upgrading
@@ -545,7 +616,8 @@ gives the upgrade commands.
 - The web tests' copy of undici, which jsdom pulls in, moves from 8.11.2 to 8.12.3 and gets the security fixes
   of undici 8.12.2. The built web app does not include undici (#73).
 
-[Unreleased]: https://github.com/sfxnz/sparkline/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/sfxnz/sparkline/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/sfxnz/sparkline/releases/tag/v0.6.0
 [0.5.0]: https://github.com/sfxnz/sparkline/releases/tag/v0.5.0
 [0.4.0]: https://github.com/sfxnz/sparkline/releases/tag/v0.4.0
 [0.3.0]: https://github.com/sfxnz/sparkline/releases/tag/v0.3.0

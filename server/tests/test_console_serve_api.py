@@ -606,6 +606,7 @@ def test_after_a_restart_the_console_follows_adopts_or_fails_what_the_agents_rep
         console = boot()
         adopted = wait_for(lambda: serves(http), 10, "the serve the agent reports")[0]
         assert adopted["id"] == kept["id"] and (adopted["repo"], adopted["head"]) == (ONE, "n4")
+        assert adopted["capacity"] is None
         until(http, kept["id"], "serving")
         assert http.post(f"/api/v1/serves/{kept['id']}/stop").status_code == 202
         until(http, kept["id"], "stopped")

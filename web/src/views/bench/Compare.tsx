@@ -1,6 +1,5 @@
 // /benchmarks/compare?ids=a,b,c — runs side by side: a column per run (date, driver, params), a row per metric with
-// its value and delta against the first run. Runs with different parameters are flagged as not directly comparable
-// (deltas, never a regression flag); runs of different benchmarks get no deltas at all.
+// its value and delta against the first run. Only comparable measurements get regression flags.
 import { GitCompareArrows } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useSearch } from 'wouter';
@@ -9,12 +8,27 @@ import { EmptyState } from '../../design/components/EmptyState';
 import { Panel } from '../../design/components/Panel';
 import { ProblemState } from '../../design/components/ProblemState';
 import { ApiError, benchApi, problemOf } from '../../lib/api';
+import { andList } from '../../lib/format';
 import type { BenchCompare, BenchSpec } from '../../lib/types';
 import { useCluster } from '../../store/cluster';
 import { RowsSkeleton } from '../placeholders';
+import { ComparisonCapacity, ComparisonContext, ComparisonTargets } from './CompareCapacity';
 import { runPath, useCatalog, type Load } from './hooks';
-import { compareMatrix, differingParams, formatDateTime, paramText, parseCompareIds, runFacts, valueWithUnit } from './model';
+import { InferenceIdentity } from './InferenceIdentity';
+import { runModeFor, workloadFor } from './llmWorkload';
+import {
+  compareMatrix,
+  comparisonContext,
+  formatDateTime,
+  inferenceClients,
+  inferenceCoverageText,
+  paramText,
+  parseCompareIds,
+  runFacts,
+  valueWithUnit,
+} from './model';
 import { BackLink, BetterHint, DeltaBadge, RunStatusPill } from './parts';
+import { useCapacityEditor } from './streams/capacityTargets';
 
 export function Compare() {
   const search = useSearch();
@@ -104,56 +118,78 @@ export function Compare() {
 }
 
 function Matrix({ data, specs, regressionPct }: { data: BenchCompare; specs: readonly BenchSpec[]; regressionPct: number }) {
-  const rows = compareMatrix(data, regressionPct);
-  const differ = differingParams(data.runs);
+  const editor = useCapacityEditor();
+  const context = comparisonContext(data);
+  const rows = compareMatrix(data, regressionPct, context);
+  const { mixed, differ, issues, comparable } = context;
+  const sweep = !mixed && data.runs.some((r) => r.bench_id === 'llm-inference' && r.params.sweep === true && r.params.concurrency !== 1);
   const specOf = (id: string) => specs.find((s) => s.id === id);
   const multiNode = new Set(rows.map((r) => r.node_id)).size > 1;
-  const mixed = new Set(data.runs.map((r) => r.bench_id)).size > 1;
   // Each parameter's label from whichever run's own benchmark has it.
   const labelOf = (name: string) => data.runs.map((r) => specOf(r.bench_id)?.params.find((p) => p.name === name)?.label).find(Boolean) ?? name.replaceAll('_', ' ');
   const names = [...new Set(data.runs.map((r) => specOf(r.bench_id)?.name ?? r.bench_id))];
+  const changes = differ.filter((key) => key !== 'parameters').map(labelOf);
+  const explanation = changes.length
+    ? `Settings that changed include ${andList(changes)}.`
+    : differ.length && !issues.length ? 'These runs used different configurations.' : '';
 
   return (
     <>
       {mixed ? (
         <Banner
           tone="warn"
-          title="Different benchmarks — not comparable"
-          text={`These runs are of ${names.join(', ')}. Values are shown side by side without deltas; compare runs of one benchmark to see changes.`}
+          title="Different benchmarks"
+          text={`These runs cover ${names.join(', ')}. Compare runs of one benchmark to see changes.`}
         />
-      ) : differ.length ? (
+      ) : !comparable ? (
         <Banner
-          tone="warn"
-          title="Different parameters — not directly comparable"
-          text={`These runs differ in ${differ.map((d) => (d === 'parameters' ? 'parameters' : labelOf(d))).join(', ')}. Deltas are shown for reference, but no result is flagged as a regression: they mix the effect of the change with the parameters.`}
+          tone="stale"
+          title="Compare results without regression flags"
+          text={[...issues, explanation, 'For regression checks, repeat the same workload and configuration with complete results.'].filter(Boolean).join(' ')}
         />
       ) : null}
-      <Panel title="Side by side" subtitle={mixed ? 'Values only: different benchmarks' : differ.length ? 'Deltas are against the first run · no regression flags: parameters differ' : `Deltas are against the first run · regression beyond ${regressionPct}%`} flush>
+      <Panel title="Side by side" subtitle={mixed ? 'Values only' : !comparable ? 'Changes relative to the first run · for reference only' : `Deltas are against the first run · regression beyond ${regressionPct}%`} flush>
+        {sweep && data.runs.some((run) => run.params.sweep === true && data.inference_levels?.[run.id]) ? <ComparisonTargets editor={editor} /> : null}
         {/* Focusable so keyboard users can scroll a wide comparison sideways. */}
         {/* eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex */}
         <div className="table-wrap bench-cmp__wrap" role="region" aria-label="Comparison table, scrolls sideways" tabIndex={0}>
           <table className="table bench-cmp">
-            <caption className="visually-hidden">Benchmark results compared across {data.runs.length} runs, deltas against the first run</caption>
+            <caption className="visually-hidden">Benchmark results compared across {data.runs.length} runs{mixed ? '' : ', deltas against the first run'}</caption>
             <thead>
               <tr>
                 <th scope="col" className="bench-cmp__corner">Metric</th>
                 {data.runs.map((r, i) => {
                   const spec = specOf(r.bench_id);
                   const f = runFacts(r);
+                  const inference = r.bench_id === 'llm-inference';
+                  const coverage = inferenceCoverageText(r);
+                  const setup = inference ? [workloadFor(r.params)?.label, runModeFor(r.params.requests)].filter(Boolean).join(' · ') : '';
+                  const keys = spec ? spec.params.map((p) => p.name) : Object.keys(r.params);
                   return (
                     <th key={r.id} scope="col" className="bench-cmp__run">
                       <span className="bench-cmp__ref">{i === 0 ? 'Reference' : `Run ${i + 1}`}</span>
                       <Link href={runPath(r.id)} className="bench-cmp__name">{spec?.name ?? r.bench_id}</Link>
+                      {inference ? (
+                        <>
+                          <InferenceIdentity run={r} />
+                          {setup ? <span className="bench-cmp__meta">{setup}</span> : null}
+                          <span className="bench-cmp__meta num">{coverage ?? 'Request coverage unavailable'}</span>
+                          {r.results.some((m) => m.extras.completion_tokens_source === 'estimate') ? <span className="bench-cmp__meta">Estimated output token counts</span> : null}
+                        </>
+                      ) : null}
                       <span className="bench-cmp__meta num">{formatDateTime(r.started_ts ?? r.created_ts)}</span>
                       <span className="bench-cmp__meta">{r.nodes.join(', ')}{f.driver ? ` · driver ${f.driver}` : ''}{f.cuda ? ` · CUDA ${f.cuda}` : ''}</span>
                       <span className="bench-cmp__params">
-                        {spec
-                          ? spec.params.map((p) => (
-                              <span key={p.name} className={!mixed && differ.includes(p.name) ? 'is-diff' : undefined}>
-                                {p.label} {paramText(p, r.params[p.name])}
-                              </span>
-                            ))
-                          : Object.entries(r.params).map(([k, v]) => <span key={k}>{k} {paramText(undefined, v)}</span>)}
+                        {keys.map((key) => {
+                          // Keep a requested model only when it differs from what the endpoints reported.
+                          if (inference && key === 'model' && (!r.params.model || inferenceClients(r).every((c) => c.model === r.params.model))) return null;
+                          const p = spec?.params.find((item) => item.name === key);
+                          return (
+                            <span key={key} className={!mixed && differ.includes(key) ? 'is-diff' : undefined}>
+                              {p?.label ?? key} {paramText(p, r.params[key])}
+                            </span>
+                          );
+                        })}
                       </span>
                       {r.status !== 'succeeded' ? <RunStatusPill status={r.status} size="sm" variant="inline" /> : null}
                     </th>
@@ -162,6 +198,8 @@ function Matrix({ data, specs, regressionPct }: { data: BenchCompare; specs: rea
               </tr>
             </thead>
             <tbody>
+              {sweep ? <ComparisonCapacity data={data} targets={editor.targets} /> : null}
+              {!mixed ? <ComparisonContext data={data} /> : null}
               {rows.length ? (
                 rows.map((row) => (
                   <tr key={row.key}>
@@ -172,7 +210,9 @@ function Matrix({ data, specs, regressionPct }: { data: BenchCompare; specs: rea
                     {row.cells.map((cell) => (
                       <td key={cell.runId} className="bench-cmp__cell">
                         <span className="num bench-cmp__value">{valueWithUnit(cell.value, row.unit)}</span>
-                        {cell.delta ? <DeltaBadge delta={cell.delta} /> : null}
+                        {cell.delta ? comparable
+                          ? <DeltaBadge delta={cell.delta} />
+                          : <span className="bench-delta num">{cell.delta.text}</span> : null}
                       </td>
                     ))}
                   </tr>

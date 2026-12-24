@@ -17,11 +17,14 @@ from ..common.schema import Event
 SESSION_TTL_S = 30 * 86400
 EVENT_RETENTION_S = 30 * 86400
 TOKEN_FP_KEY = "session_token_fp"  # every release writes it on its first start with a store
+BENCH_TOKEN_FP_KEY = "session_bench_token_fp"
 
 log = logging.getLogger("sparkline.console.store")
 
 _SCHEMA = """
-CREATE TABLE IF NOT EXISTS sessions (id_hash TEXT PRIMARY KEY, created REAL NOT NULL, expires REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (
+  id_hash TEXT PRIMARY KEY, created REAL NOT NULL, expires REAL NOT NULL, scope TEXT NOT NULL DEFAULT 'full'
+);
 CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS events (
@@ -63,20 +66,31 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")  # durable with WAL; FULL fsyncs every event on the loop
         self.db.executescript(_SCHEMA)
+        cols = {row[1] for row in self.db.execute("PRAGMA table_info(sessions)")}
+        if "scope" not in cols:
+            self.db.execute("ALTER TABLE sessions ADD COLUMN scope TEXT NOT NULL DEFAULT 'full'")
 
     def close(self) -> None:
         self.db.close()
 
     # -- sessions ---------------------------------------------------------------------------------
-    def create_session(self) -> str:
+    def create_session(self, scope: str = "full") -> str:
         sid = secrets.token_urlsafe(32)
         now = time.time()
-        self.db.execute("INSERT INTO sessions VALUES (?,?,?)", (_hash(sid), now, now + SESSION_TTL_S))
+        self.db.execute(
+            "INSERT INTO sessions (id_hash, created, expires, scope) VALUES (?,?,?,?)",
+            (_hash(sid), now, now + SESSION_TTL_S, scope),
+        )
         return sid
 
+    def session_scope(self, sid: str) -> str | None:
+        row = self.db.execute("SELECT expires, scope FROM sessions WHERE id_hash=?", (_hash(sid),)).fetchone()
+        if not row or row[0] <= time.time():
+            return None
+        return str(row[1]) if row[1] in ("full", "bench") else "full"
+
     def session_valid(self, sid: str) -> bool:
-        row = self.db.execute("SELECT expires FROM sessions WHERE id_hash=?", (_hash(sid),)).fetchone()
-        return bool(row) and row[0] > time.time()
+        return self.session_scope(sid) is not None
 
     def delete_session(self, sid: str) -> None:
         self.db.execute("DELETE FROM sessions WHERE id_hash=?", (_hash(sid),))
@@ -90,6 +104,16 @@ class Store:
             return False
         self.db.execute("DELETE FROM sessions")
         self.kv_set(TOKEN_FP_KEY, fp)
+        return old is not None
+
+    def bind_sessions_to_bench_token(self, bench_token: str) -> bool:
+        """Bench-scoped sessions belong to bench_token: rotating or removing it clears bench sessions only."""
+        fp = hashlib.sha256(b"sparkline-bench-token\0" + bench_token.encode()).hexdigest()
+        old = self.kv_get(BENCH_TOKEN_FP_KEY)
+        if old == fp:
+            return False
+        self.db.execute("DELETE FROM sessions WHERE scope='bench'")
+        self.kv_set(BENCH_TOKEN_FP_KEY, fp)
         return old is not None
 
     # -- kv -------------------------------------------------------------------------------------
@@ -166,6 +190,8 @@ class Store:
         limit: int = 200,
         node: str | None = None,
         severity: str | None = None,
+        *,
+        include_open: bool = False,
     ) -> list[Event]:
         where: list[str] = []
         args: list[object] = []
@@ -178,11 +204,22 @@ class Store:
         if severity:
             where.append("severity = ?")
             args.append(severity)
-        sql = f"SELECT {','.join(_EVENT_COLS)} FROM events"
+        select = f"SELECT {','.join(_EVENT_COLS)} FROM events"
+        sql = select
         if where:
             sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY ts DESC, id DESC LIMIT ?"
-        rows = self.db.execute(sql, [*args, limit]).fetchall()
+        params = [*args, limit]
+        if include_open:
+            # Read both sets in one SQLite snapshot. The timeline stays bounded, while a
+            # still-firing alert remains visible and actionable after many newer events.
+            active = " AND ".join(["kind = 'alert'", "resolved_ts IS NULL", *where])
+            sql = (
+                f"WITH recent AS ({sql}) SELECT * FROM recent "
+                f"UNION {select} WHERE {active} ORDER BY ts DESC, id DESC"
+            )
+            params.extend(args)
+        rows = self.db.execute(sql, params).fetchall()
         return [Event(**dict(zip(_EVENT_COLS, r, strict=True))) for r in rows]
 
     def clear_events(self) -> None:
@@ -190,7 +227,10 @@ class Store:
 
     def prune(self) -> None:
         now = time.time()
-        self.db.execute("DELETE FROM events WHERE ts < ?", (now - EVENT_RETENTION_S,))
+        self.db.execute(
+            "DELETE FROM events WHERE ts < ? AND (kind != 'alert' OR resolved_ts IS NOT NULL)",
+            (now - EVENT_RETENTION_S,),
+        )
         self.db.execute("DELETE FROM sessions WHERE expires < ?", (now,))
 
     def open_alerts(self) -> list[Event]:

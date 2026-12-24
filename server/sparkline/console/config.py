@@ -35,6 +35,7 @@ class ConsoleConfig(BaseModel):
     token: str = ""  # browser token
     agent_token: str = ""
     metrics_token: str = ""  # opens GET /metrics and nothing else, for a Prometheus credentials file
+    bench_token: str = ""  # scoped automation token: benchmark read/run/cancel + cluster/telemetry read only
     nodes: list[NodeConfig] = Field(default_factory=list)
     data_dir: Path | None = None
     web_dist: Path = REPO_WEB_DIST
@@ -82,6 +83,8 @@ def default_data_dir() -> Path:
 ENV_KEYS = {
     "SPARKLINE_TOKEN": "token",
     "SPARKLINE_AGENT_TOKEN": "agent_token",
+    "SPARKLINE_METRICS_TOKEN": "metrics_token",
+    "SPARKLINE_BENCH_TOKEN": "bench_token",
     "SPARKLINE_BIND": "bind",
     "SPARKLINE_PORT": "port",
     "SPARKLINE_DATA_DIR": "data_dir",

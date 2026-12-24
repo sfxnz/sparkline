@@ -1,35 +1,39 @@
 // The getting-started guide's facts and actions. What is done is derived (views/guide/items.ts) from the cluster and
-// from two counts the stream does not carry, fetched here once per visit while the guide is unfinished. The only
+// from verified outcomes fetched here while the guide is unfinished. The only
 // state the guide writes is the console's Onboarding (store/onboarding.ts) and one per-browser preference.
 import { create } from 'zustand';
-import { api, benchApi } from '../lib/api';
+import { api } from '../lib/api';
 import { guideView } from '../lib/onboarding';
+import type { GuideFacts } from '../lib/types';
 import { useCluster } from './cluster';
 import { patchOnboarding } from './onboarding';
 import { usePrefs } from './prefs';
 import { useUi } from './ui';
 
-interface GuideFacts {
-  /** Notification channels configured on the console. null: not known yet. */
-  notifyChannels: number | null;
-  /** 1 when the console has stored a benchmark run, 0 when it has none. null: not known yet. */
-  benchRuns: number | null;
-}
-
-export const useGuideFacts = create<GuideFacts>()(() => ({ notifyChannels: null, benchRuns: null }));
+export const useGuideFacts = create<{ facts: GuideFacts | null }>()(() => ({ facts: null }));
 
 let loading: Promise<void> | null = null;
+let revision = 0;
 
-/** Ask the console for the two counts. Calls made while one is in flight share it; a failure keeps what was known. */
+/** Reconnects, saved runs, deletions and test deliveries can invalidate a request already in flight. */
+export function invalidateGuideFacts(): void {
+  revision++;
+  useGuideFacts.setState({ facts: null });
+}
+
+async function readFacts(): Promise<void> {
+  for (;;) {
+    const before = revision;
+    const facts = await api.guideFacts().catch(() => null);
+    if (before !== revision) continue;
+    if (facts) useGuideFacts.setState({ facts });
+    return;
+  }
+}
+
+/** The overview, sidebar and phone chip share one request. */
 export function loadGuideFacts(): Promise<void> {
-  loading ??= Promise.all([
-    api.notifyChannels().then((rows) => rows.length, () => null),
-    benchApi.runs({ limit: 1 }).then((runs) => runs.length, () => null),
-  ])
-    .then(([notifyChannels, benchRuns]) => {
-      useGuideFacts.setState((was) => ({ notifyChannels: notifyChannels ?? was.notifyChannels, benchRuns: benchRuns ?? was.benchRuns }));
-    })
-    .finally(() => { loading = null; });
+  loading ??= readFacts().finally(() => { loading = null; });
   return loading;
 }
 

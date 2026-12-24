@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import ipaddress
 import json
 import logging
@@ -140,6 +141,17 @@ class Endpoint:
     def display_host(self) -> str:
         host = f"[{self.host}]" if ":" in self.host else self.host
         return host if self.port == (443 if self.scheme == "https" else 80) else f"{host}:{self.port}"
+
+    def test_identity(self, kind: str, key: bytes) -> str:
+        """A console-private marker for an accepted test. Changing even the topic invalidates it.
+
+        The database never needs to contain a URL, bearer token or guessable topic hash.
+        """
+        parts = [self.path, self.topic, self.bearer]
+        fields = [part.get_secret_value() if part else None for part in parts]
+        endpoint = [kind, self.scheme, self.host, self.port, *fields]
+        data = b"sparkline/notification-test\0" + json.dumps(endpoint).encode()
+        return hmac.digest(key, data, "sha256").hex()
 
 
 @dataclass(frozen=True)

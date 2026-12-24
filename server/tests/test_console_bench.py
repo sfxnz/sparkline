@@ -294,6 +294,102 @@ def test_two_node_benchmarks_stay_available_while_rail_a_has_no_address(tmp_path
         assert av[bench_id]["spark3"].message == "spark3 has no ConnectX-7 peer"
 
 
+def _inference_spec(limit: int | None) -> BenchSpec:
+    spec = AGENT_REGISTRY["llm-inference"].spec({})
+    next(p for p in spec.params if p.name == "prompt_tokens").max = limit
+    return spec
+
+
+@pytest.mark.parametrize("old,new", [("spark1", "spark2"), ("spark2", "spark1")])
+async def test_prompt_limits_follow_selected_clients_before_any_dispatch(tmp_path, old, new):
+    mgr, backend = _rail_manager(tmp_path)
+    specs = {old: _inference_spec(65_536), new: _inference_spec(262_144), "spark3": _inference_spec(None)}
+    # A client cannot advertise support on behalf of another client.
+    specs["spark1"].prompt_tokens_max = {old: 262_144, "missing": 262_144}
+
+    async def catalog(node):
+        return [specs[node]]
+
+    def request(nodes, prompt):
+        return BenchCreate(
+            bench_id="llm-inference", nodes=nodes, params={"prompt_tokens": prompt}, confirm=True
+        )
+
+    backend.catalog = catalog
+    try:
+        for _ in range(2):  # do not mutate the first agent's cached spec when merging
+            (spec,) = await mgr.catalog()
+            assert spec.prompt_tokens_max == {old: 65_536, new: 262_144, "spark3": 65_536}
+            assert next(p.max for p in spec.params if p.name == "prompt_tokens") == 262_144
+        for clients in ([new, old], [old], ["spark3"]):
+            with pytest.raises(BenchError) as err:
+                await mgr.create(request(clients, 65_537))
+            assert err.value.status == 400 and clients[-1] in err.value.problem.message
+            assert "65,536" in err.value.problem.cause and "upgrade" in err.value.problem.fix
+            assert not backend.starts and not mgr.active and not mgr.store.run_list()
+            assert all(mgr.workload.bench_conflict(n) is None for n in clients)
+        await mgr.create(request([new], 262_144))
+        await mgr.create(request([old, "spark3"], 65_536))
+        assert {n: req.params["prompt_tokens"] for n, req in backend.starts.items()} == spec.prompt_tokens_max
+    finally:
+        await mgr.stop()
+
+
+async def test_stale_and_reconnected_clients_do_not_leave_prompt_limits_behind(tmp_path):
+    mgr, backend = _rail_manager(tmp_path)
+    caps = {"spark1": 262_144, "spark2": 65_536}
+
+    async def catalog(node):
+        return [_inference_spec(caps[node])] if node in caps else []
+
+    backend.catalog = catalog
+    try:
+        (initial,) = await mgr.catalog()
+        assert initial.prompt_tokens_max == caps and initial.availability["spark3"] is not None
+        src = mgr.cluster.sources["spark1"]
+        src.connected_at = None
+        (offline,) = await mgr.catalog()
+        assert offline.prompt_tokens_max == {"spark2": 65_536}
+        assert next(p.max for p in offline.params if p.name == "prompt_tokens") == 65_536
+        caps["spark1"] = 131_072
+        src.got_hello(INFO)
+        (reconnected,) = await mgr.catalog()
+        assert reconnected.prompt_tokens_max == caps
+        assert next(p.max for p in reconnected.params if p.name == "prompt_tokens") == 131_072
+    finally:
+        await mgr.stop()
+
+
+@pytest.mark.parametrize("reconnect_during", ["spark1", "spark2"])
+async def test_reconnect_during_catalog_invalidates_old_limit_before_dispatch(tmp_path, reconnect_during):
+    mgr, backend = _rail_manager(tmp_path)
+    started = asyncio.Event()
+    calls = 0
+
+    async def catalog(node):
+        nonlocal calls
+        if node == "spark1":
+            calls += 1
+            started.set()
+        if node == reconnect_during and calls <= 1:
+            await started.wait()
+            mgr.cluster.sources["spark1"].got_hello(INFO)
+        return [_inference_spec(262_144 if node == "spark1" and calls == 1 else 65_536)]
+
+    backend.catalog = catalog
+    try:
+        request = BenchCreate(
+            bench_id="llm-inference", nodes=["spark1"], params={"prompt_tokens": 131_072}, confirm=True
+        )
+        with pytest.raises(BenchError, match="connection changed"):
+            await mgr.create(request)
+        assert not backend.starts and not mgr.active
+        (current,) = await mgr.catalog()
+        assert calls == 2 and current.prompt_tokens_max["spark1"] == 65_536
+    finally:
+        await mgr.stop()
+
+
 def test_rdma_client_dials_the_servers_address_on_the_requested_rail(tmp_path):
     starts = _start(tmp_path, "rdma-bw-lat", ["spark1", "spark2"], {"rail": "B"})
     assert not isinstance(starts, BenchError)
@@ -502,6 +598,13 @@ def test_llm_runs_are_keyed_on_the_requests_they_send(tmp_path):
             params = {k: v for k, v in params.items() if k != "sweep"}
         key = canonical(params) if old else params_key("llm-inference", params)
         res = [_res("ttft_p50_ms", ttft, "lower")]
+        res[0].extras = {
+            "model": "model-A",
+            "engine": "vLLM",
+            "concurrency": params["concurrency"],
+            "requests": json.loads(key)["requests"],
+            "failed": 0,
+        }
         return BenchRun(
             id=rid,
             bench_id="llm-inference",
@@ -520,8 +623,8 @@ def test_llm_runs_are_keyed_on_the_requests_they_send(tmp_path):
     assert '"requests":16' in now.params_key
     assert mgr._compare_baseline(now) == [] and now.baseline_run_id is None and not now.results[0].regression
     same = run("same", 300.0)  # 8 requests one at a time, as before
-    assert same.params_key == mgr.store.get("most").params_key
     assert len(mgr._compare_baseline(same)) == 1 and same.baseline_run_id == "most"
+    assert same.params_key == mgr.store.get("most").params_key
     both = [validate_params(spec, {"concurrency": 16, "requests": n}) for n in (8, 16)]
     assert params_key("llm-inference", both[0]) == params_key("llm-inference", both[1])  # the same workload
     swept = [params_key("llm-inference", {**p, "sweep": True}) for p in both]  # each level sends its own max

@@ -9,6 +9,7 @@ serving the production build, and drive it with headless Chromium.
 |---|---|---|
 | Memory soak | `SOAK_MINUTES=1440 npm run soak` (default 60 min) | `perf/soak.csv`, `perf/soak.svg`, exit 1 on an upward trend |
 | Frame budget | `npm run perf:frames` (`--seconds 60 --throttle 1,4`) | table: fps, app rAF callbacks/s, frame-time percentiles, long tasks, main-thread %; exit 1 if `longTasks > 0`, `longMax > 50 ms`, or `mainPct > 15%` (1x) / `30%` (4x) |
+| Live inference | `npm run perf:frames -- --views inference --streams 32` | Same budget for a live grid of 1 to 32 simulated streams. Each CPU profile runs a new benchmark. |
 | Initial load | `npm run perf:load` (`--runs 5`) | table: first contentful paint, overview with live numbers; exit 1 if live overview median `>= 2000 ms` |
 | Startup bundle | `npm run perf:bundle` (`--budget-kb 200`) | gzip size of everything a cold load fetches before rendering; exit 1 if startup JS `>= 200 KB` |
 
@@ -21,6 +22,14 @@ out of the startup graph.
 stores while mounting and unmounting the real views 200 times.
 
 ## Memory soak
+
+Use `npm run soak -- --inference --cycle 12 --out ../var/inference-soak` for the inference workflow.
+This checks that each route renders the model card, run history, saved capacity, comparison or alert editor.
+Every ten minutes it opens a new simulated sweep and checks for the live grid.
+The CSV includes `tree_nodes`, a count of the current document including text nodes. Compare
+it with Chromium's `dom_nodes` to help spot detached subtrees. The counts can differ slightly
+because Chromium also counts browser-managed nodes and the page updates between the two readings.
+The memory budget uses the full Chromium counters.
 
 `soak.mjs` loads the app once and then navigates inside it (overview, every tab of every node, alerts, benchmarks,
 settings, wall mode, the command palette, 1 h / 24 h ranges) every 30 s, starting a short simulated benchmark every
@@ -75,6 +84,12 @@ A deliberately leaked `visibilitychange` listener in `TimeSeriesChart` fails it 
 of 6.
 
 ## Frame budget
+
+For `--views inference`, the default window is 40 seconds. Each demo level lasts up to 60 seconds,
+including five seconds for warm-up, so choose at most `--seconds 50`. The test checks that the requested
+number of live cards is present at both ends of the measurement. Try `--streams 4`, `8`, `12` and `32`
+to exercise the different layouts and update rates. Above eight streams, cards display every snapshot
+directly. Open a card to follow the full accumulated text with smooth updates.
 
 Measured with `frames.mjs --seconds 60` on the production build. The page streams three demo nodes and is measured
 at 1x and at 4x CPU throttling (CDP `Emulation.setCPUThrottlingRate`, roughly a mid-range laptop next to this fast ARM

@@ -240,8 +240,8 @@ class Sampler:
             log.exception("warm-up tick failed")
         self.seq = 0
         self.state = SamplerState.RUNNING
-        next_t = loop.time() + interval
-        last_prune = last_self = loop.time()
+        # The first recorded tick runs immediately. Each tick advances the deadline once.
+        next_t = last_prune = last_self = loop.time()
         me = psutil.Process()
         me.cpu_percent(None)
         if self.store is not None:

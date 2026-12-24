@@ -54,9 +54,9 @@ console token. The [Architecture](#architecture) section has the diagram.
 | For | You need |
 |---|---|
 | Each node | A DGX Spark (GB10) on DGX OS or Ubuntu 24.04, with systemd and sudo. Python 3.12 or newer with `python3-venv` (or `uv` on root's PATH, since the installer runs under sudo). Internet access to PyPI at install time: dependencies are installed hash-pinned from `server/requirements.lock` |
-| The console | The same as a node (any Linux box with systemd works), plus Node.js 22.12 or newer to build the web app once. Or only Docker with Compose: the image builds everything itself |
-| Two nodes, one command | SSH key login from the first node to the second, `rsync`, and Docker on both nodes unless you pass `--no-benchmarks` |
-| Benchmarks (optional) | Docker, the NVIDIA Container Toolkit and `docker pull nvcr.io/nvidia/pytorch:26.07-py3` on each node for the GPU benchmarks. `sudo apt install perftest fio` for the RDMA benchmark and fio storage numbers |
+| The console | Any Linux box with the same systemd, sudo, Python and PyPI requirements, or Docker with Compose. The release includes the built web app. |
+| Two nodes, one command | SSH key login from the first node to the second and `rsync` on both. The installer enables benchmarks by default. Pass `--no-benchmarks` for monitoring only. |
+| Benchmarks (optional) | Docker on each benchmark node. GPU benchmarks also need the NVIDIA Container Toolkit and `docker pull nvcr.io/nvidia/pytorch:26.07-py3`. Install `perftest` for RDMA and `fio` for fio storage numbers. |
 
 Other Linux machines, with or without an NVIDIA GPU, run the agent too, but Sparkline is built and tested for GB10. See
 [Limitations](#limitations).
@@ -77,30 +77,61 @@ benchmark also opens ephemeral TCP ports between the ConnectX-7 rail addresses, 
 
 ## Install on your Sparks
 
-Clone the repo and build the web app once, on the node that will run the console:
+**New install.** The [latest stable release](https://github.com/sfxnz/sparkline/releases/latest)
+includes the web app in `sparkline-X.Y.Z.tar.gz`, so you can skip Node.js and npm. GitHub's automatic
+“Source code” archives omit the build. For an existing installation, follow [Update](#update).
+
+Start in an empty directory on the console host with a signed-in GitHub CLI (`gh`) that supports
+`gh attestation verify`. These commands download the release, check its checksum and verify its
+build attestation against the release workflow and tag before unpacking it.
 
 ```sh
-git clone https://github.com/sfxnz/sparkline.git && cd sparkline
+tag=$(gh release view --repo sfxnz/sparkline --json tagName --jq .tagName) &&
+dir="sparkline-${tag#v}" &&
+gh release download "$tag" --repo sfxnz/sparkline --pattern "$dir.tar.gz" --pattern SHA256SUMS &&
+sha256sum -c SHA256SUMS &&
+gh attestation verify "$dir.tar.gz" --repo sfxnz/sparkline --source-ref "refs/tags/$tag" \
+  --signer-workflow sfxnz/sparkline/.github/workflows/image.yml &&
+tar -xzf "$dir.tar.gz" &&
+cd "$dir" && pwd
+```
+
+Continue only after both checks succeed and the command prints the unpacked directory. If the console
+host lacks `gh`, run the checks on another machine and copy the verified archive to the host.
+
+<details>
+<summary>Build from the main branch for unreleased changes</summary>
+
+Building the web app from a checkout requires Node.js 22.12 or newer and npm on the build host.
+
+```sh
+git clone https://github.com/sfxnz/sparkline.git && cd sparkline &&
 (cd web && npm ci && npm run build)
 ```
 
-**Two Sparks, one command.** Run this on the first node, as your normal user. It calls sudo itself, and
-asks for your password on each node.
+</details>
+
+Choose **one** of the following setups from the unpacked release or checkout. Enabling benchmarks or
+recipe serving gives the agent access to the **docker group, which is root-equivalent**.
+
+**Two Sparks, one command.** Run this on the first node as your normal user. Replace `spark2` with the
+SSH host of the second node. The installer calls sudo itself on each node.
 
 ```sh
-./deploy/install-cluster.sh --peer <ssh-host-of-the-second-node> --dry-run   # preview (copies the installer to the peer)
-./deploy/install-cluster.sh --peer <ssh-host-of-the-second-node>
+./deploy/install-cluster.sh --peer spark2 --dry-run   # preview (copies the installer to the peer)
+./deploy/install-cluster.sh --peer spark2
 ```
 
 It installs `sparkline-agent` on both nodes with one shared agent token, and fills in the ConnectX-7 `peers`
 from each node's RDMA interfaces. It then installs the console on the first node and prints its URL
 (`http://<LAN IP>:9700`) and a sign-in link. `--peer` defaults to `spark2`. Benchmarks are enabled by
-default, so both nodes need Docker (DGX OS ships it). Add `--no-benchmarks` for monitor-only agents.
+default, so both nodes need Docker (DGX OS ships it). Add `--no-benchmarks` for monitor-only agents
+or `--enable-serving` to also [serve recipes](#recipes) on both nodes.
 
 **One Spark.**
 
 ```sh
-sudo ./install.sh agent      # add --enable-benchmarks to allow benchmarks
+sudo ./install.sh agent      # add --enable-benchmarks for inference and other benchmarks
 sudo ./install.sh console
 ```
 
@@ -114,8 +145,7 @@ device, open the console URL and type the token. If you lose it, run
 
 > **What the installer changes.** It creates the system user `sparkline`, the code and venv in
 > `/opt/sparkline`, links `sparkline`, `sparkline-agent` and `sparkline-capture` in `/usr/local/bin`, config in `/etc/sparkline/*.toml` (mode 0640), history in `/var/lib/sparkline*`, and
-> sandboxed systemd units. With benchmarks enabled, the agent joins the **docker group, which is
-> root-equivalent**. Every installer takes `--dry-run`. `sudo ./install.sh uninstall --purge` removes
+> sandboxed systemd units. Every installer takes `--dry-run`. `sudo ./install.sh uninstall --purge` removes
 > everything from the node it runs on. Run it on each node; on a second node set up by `install-cluster.sh`,
 > also delete `~/.cache/sparkline-install`. The sections below cover each step, Docker Compose, Tailscale and the security model.
 
@@ -127,7 +157,7 @@ device, open the console URL and type the token. If you lose it, run
 | ![Unified memory breakdown on spark1, light theme](docs/screenshots/node-memory-light.png) | ![Per-core heatmap of spark1's performance and efficiency cores](docs/screenshots/node-cpu-dark.png) |
 | ![ConnectX-7 rails on spark1](docs/screenshots/network-dark.png) | ![Alerts: open alerts and the event timeline](docs/screenshots/alerts-dark.png) |
 | ![A GPU matmul benchmark running, with live telemetry](docs/screenshots/bench-run-dark.png) | ![Two benchmark runs side by side, light theme](docs/screenshots/bench-compare-light.png) |
-| ![An LLM inference sweep at 8 concurrent streams: every stream's text, state and tokens/s, live](docs/screenshots/bench-streams-dark.png) | ![A finished concurrency sweep from 1 to 32 streams: output, decode speed and time to first token per level, light theme](docs/screenshots/bench-sweep-light.png) |
+| ![An LLM inference sweep at 8 concurrent streams: every stream's text, state and tokens/s, live](docs/screenshots/bench-streams-dark.png) | ![Simulated sweep with a highest match of 8 streams at 90% of peak output. At 32 streams, first-token latency and decode speed miss their targets.](docs/screenshots/bench-sweep-light.png) |
 | ![A tool-calling evaluation running: the score so far, the scenario board and the latest verdicts](docs/screenshots/bench-tool-eval-dark.png) | ![A finished tool-calling evaluation: score, rating, safety gate and share graded, light theme](docs/screenshots/bench-tool-eval-score-light.png) |
 | ![A node whose agent is unreachable: cause, fix and retry](docs/screenshots/offline-state-dark.png) | ![Wall mode at 1920×1080](docs/screenshots/wall-dark.png) |
 
@@ -141,7 +171,8 @@ The concurrency-stream and tool-calling screenshots show its simulated runs: no 
   power and today's energy, aggregate memory pressure, ConnectX-7 throughput between the nodes, recent events.
 - **First run.** A new console says where its token is at sign-in. A node that has not answered yet shows
   what the console tried, the likely cause and the fix, and raises no alert. A short getting-started guide on
-  the overview opens each feature. Dismiss it and it stays in Settings and in Search.
+  the overview opens each feature. It tracks successful test notifications, completed benchmarks and saved
+  baselines. Dismiss it and it stays in Settings and in Search.
 - **Node detail.** Tabs for GPU, unified memory, CPU, network, storage, thermals and power, and processes.
   Charts share a crosshair, support drag to zoom and double-click to reset, and have a time-range picker
   (Live, 5 m, 1 h, 24 h, 7 d). Every chart also has a text summary and a data-table view.
@@ -150,7 +181,8 @@ The concurrency-stream and tool-calling screenshots show its simulated runs: no 
   time spent power or thermal capped, and GPU memory per process.
 - **Model servers.** Each node's summary lists the model servers running on it, found with no setup: up or
   down, the loaded model, requests running and waiting, tokens per second, time to first token, KV cache use
-  and memory held. See [Model servers](#model-servers).
+  and memory held. [Benchmark a model](#inference-performance), compare its capacity against your targets
+  and set alerts for its port. See [Model servers](#model-servers).
 - **Recipes.** The Recipes page lists the model-serving recipes published under one GitHub account and
   serves one on your Sparks from a single button. Before anything starts it shows the exact `docker`
   commands and checks the nodes, memory, port and model access. Stop removes what was started. See
@@ -161,8 +193,9 @@ The concurrency-stream and tool-calling screenshots show its simulated runs: no 
   cores grouped apart, per-core frequency, and load averages.
 - **Interconnect.** Link and RDMA state, rate, throughput both ways (including RDMA traffic, which bypasses
   the normal interface counters), and errors and drops for both ConnectX-7 rails, plus LAN throughput.
-- **Alerts.** Editable thresholds (GPU temperature, throttling, memory, node offline, link down, disk full,
-  NVMe temperature) and an event timeline with acknowledgement.
+- **Alerts.** Editable thresholds for GPU temperature, throttling, memory, node and link availability,
+  disk space, NVMe temperature, model-server queue depth, first-token latency and reported failures.
+  Acknowledge alerts on the event timeline.
 - **Notifications.** Alerts and their recoveries go to ntfy, Discord, Slack or any JSON webhook, so you hear
   about a node that dies, overheats or fills up when no browser is open. See [Notifications](#notifications).
 - **Prometheus.** `GET /metrics` on the console exports every node's readings as `sparkline_*` series in
@@ -177,106 +210,12 @@ The concurrency-stream and tool-calling screenshots show its simulated runs: no 
   machine, each with its sources, its cost, its undo and what could go wrong. Sparkline checks every node
   and recommends a setting only where it is not applied yet. On a node that allows it, one click applies or
   undoes a setting. See [Recommendations](#recommendations).
-- **Will it fit?** Before you download a model: what it needs at a context length (weights, KV cache, plus
-  10 to 20 % for activations, so a range and not one number) against what each node has free right now, with
-  a verdict per node (Fits, Tight, Does not fit, Unknown). Look a public safetensors repo up on Hugging Face,
-  or type the size of its weight files, layers, KV heads and head size by hand.
-
-  **What a lookup fills in is the size of that repo's safetensors files, and the page says so beside the
-  number.** It is not the size of everything a server loads. A second model the repo loads, a draft model's
-  target and the base model under an adapter are not counted: a server loads those as well, and nothing a
-  lookup reads says how large they are. Add them by hand. A copy of the same weights in another format,
-  such as GGUF, is not counted either.
-
-  A lookup reads the repo's file list and its `config.json`, and sometimes its
-  `model.safetensors.index.json`. It fills in a size only when none of those is a sign that the model
-  reaches outside the repo: the `config.json` can be read and holds no string with the form of another
-  repo's id (`owner/name`, under any key, except `_name_or_path`, which records where a model was made
-  from, and an `auto_map` entry, which names where its code comes from) and none of the keys a draft
-  model keeps about its target (`num_target_layers`, `target_layer_ids`, `draft_vocab_size`,
-  `target_hidden_size`, `target_model_type`); the repo holds no `adapter_config.json`; every `.safetensors`
-  file in it is one the lookup sized and none is listed twice;
-  and every weight file in another format (`.bin`, `.pt`, `.pth`, `.ckpt`, `.gguf`, `.npz`) has a name that
-  marks it as a copy of the same weights or as training state. The size is the files the index names, or
-  `model.safetensors` where there is no index, so a 4-bit AWQ, GPTQ, bitsandbytes or MLX repo counts as it
-  is stored. The model's shape is worked out from the top-level keys of that same `config.json`, and no
-  size is filled in without it: a shape kept in a sub-object such as `text_config`, or under an older name
-  such as `n_layer`, is typed in by hand. The lookup fills in a shape only for the models it knows, and
-  asks for the shape by hand for the rest. It knows a model by a pair of names in the config, `model_type`
-  and the first entry of `architectures`, and it knows fifteen: the plain decoders whose model code was
-  read in vLLM, or in transformers where vLLM builds the model with it (Llama, Qwen2, Qwen3, Mistral,
-  Mixtral, Phi, Granite, Gemma 2 and a few more, listed as `KNOWN_MODELS` in
-  `server/sparkline/console/fit.py`). For any other pair, or a config that lacks either name, it refuses
-  and fills in nothing. The keys of a config do not say what the model's code does with them: a model that
-  runs its layers twice per token holds the same layer count, heads and head size in its config as one
-  that runs them once.
-  Where transformers builds the model and `auto_map` names a model class, a server that trusts the
-  repo's code can run that class in place of transformers' own, so the lookup refuses that too. Where the config has no `head_dim`, the head size is
-  `hidden_size` divided by `num_attention_heads`, a number no file of the repo holds, and the form and the
-  result say it was worked out, not read. The lookup refuses where that division leaves a remainder, and
-  where the model's code takes a default of its own in place of it (Qwen3, Gemma 2). A key that holds `null` is read as a key the config lacks, so a
-  `num_key_value_heads` of `null` gives the model's `num_attention_heads` as its KV heads. Where the
-  config also names its own config class under `auto_map`, the lookup refuses and fills in nothing: it
-  reads no code and cannot tell how many KV heads a layer has. It also refuses, and fills in nothing, for
-  a config that gives its layers one by one and not all alike: a top-level list with as many entries as
-  `num_hidden_layers`, or an object keyed by layer number, whose entries are numbers or objects (a head
-  size per layer, a config per layer). The refusal says what was counted. The lookup sizes every layer
-  alike and cannot tell whether an entry changes a layer's KV cache, so it does not size that model. A
-  list of layer type names does not count, and a key whose name ends in `token_id` or `token_ids` is
-  skipped, because it holds vocabulary ids. An index over 1 MiB is not read. If every safetensors file in
-  the repo is then a shard of one set at its top level (`model-00001-of-00026.safetensors` and so on), the
-  lookup shows their total and says so beside the number: a server loads those files or fewer of them.
-  Anything else shows no size and a refusal.
-
-  A refusal has two parts. The first says what the lookup read: the file or the `config.json` string it
-  saw, and that the lookup cannot tell where that leaves a question open. For a repo with an
-  `adapter_config.json` it says the repo has that file and that the lookup cannot tell whether the repo's
-  files hold the base model. For a `config.json` whose top level holds no shape it says so and names no
-  sub-object. It never says what a server loads, what kind of model the repo is, or where a number can be
-  read, because advice that is true of one repo is untrue of the next. The second part is one of two
-  instructions, in the same words for every repo. One asks for the size: the total of every weight file
-  the server loads, in every folder of the repo and in any other repo, with weights a repo holds more than
-  once counted once. The other asks for that size and for the shape of the language model that answers,
-  not of a vision, audio or other part. A multimodal model's
-  `config.json` can keep the language model's shape in a sub-object beside those of its other parts.
-
-  A refusal fills in the shape alone, or nothing. It fills in nothing after a sign of a second model (a
-  config string naming another repo, an `adapter_config.json`, a draft model's keys), because the shape in
-  that config can be a draft's, often a single layer, or one part's. It fills in nothing when the repo, its
-  file list or its `config.json` could not be read, when the config's top level holds no shape, when
-  it gives its layers one by one, or when the lookup does not fill in the shape for a reason above (a
-  model it does not know, a model class under `auto_map`, a head size it does not work out). Any other
-  refusal fills in the shape it read and asks for the size. A
-  sentence about a file the repo lacks says where the lookup looked: at the repo's top level.
-
-  By hand the weights are the total of every weight file the server loads, in every folder of the repo and
-  in any other repo, with weights a repo holds more than once counted once, in GiB as this page shows sizes
-  or in GB, and never a parameter count: for a 16-bit
-  model the count in GB is half of what its files hold, and a quantised model has no fixed ratio. A result
-  says where the size and the shape each came from, read from the repo or typed by hand. A size the lookup
-  read keeps its label, and the sentence on what it leaves out, when you retype the shape. A result built
-  from typed numbers alone says that the console read nothing and can check nothing. The hint under each
-  shape box names the config key to type and says which models that key describes: those whose layers are
-  all alike and each run once per token. A lookup replaces the
-  model on the form and takes an earlier result off the page, whether it answers or refuses. An answer
-  given without a lookup changes nothing on the form: the lookup is turned off, the text is not of the
-  form `owner/name`, or the browser did not reach the console.
-
-  A unified-memory node offers its available memory minus 4 GiB. A node with dedicated GPU memory offers the
-  free memory of its emptiest GPU, so the verdict is for a model on one GPU. On a GB10, vLLM's
-  `--gpu-memory-utilization` is not a hard cap, and the page says so.
-
-  The KV cache is an estimate that counts every layer as an attention layer of one width, run once per
-  token: the KV heads times the head size on the form. With a shape a lookup filled in, that is what vLLM
-  keeps at its defaults or more: vLLM can keep less for a model that windows its attention in some layers
-  (Gemma 2 among the models the lookup knows). A config with no `num_key_value_heads` gets its
-  `num_attention_heads` as KV heads. Where the model's config class takes a lower default of its own the
-  estimate is high. With a typed shape it is as right as the
-  numbers typed: too low for a model whose layers are wider than typed or run more than once, which the
-  result says beside the number, and too high, sometimes several times, for a model that windows its
-  attention, shares a latent cache (MLA, 25 times less for DeepSeek-V3) or mixes in layers that keep no
-  keys (Mamba, convolution, linear attention). The page does not try to lower the number. Not modelled: GGUF files, a model split across GPUs, the AMD GTT limit
-  and the macOS wired-memory limit.
+- **Will it fit?** See how much context each coding agent can use with the memory available on your
+  cluster. [Plan a model load](docs/coding-agents.md) across one GPU, independent copies or two Sparks,
+  then test the balance on a running server. Start from a public Hugging Face repo, local GGUF or
+  safetensors files, a recipe or your engine's limits. For a specific workload, enter the model details,
+  context per stream and stream count to see a memory range and a verdict for each node.
+  See [Model lookup and manual estimates](docs/model-lookup.md) for supported layouts and assumptions.
 - **Wall mode, command palette and keyboard shortcuts.** Dark and light themes that follow the system, with
   reduced-motion and reduced-transparency support.
 - **Demo mode** (`--demo`): three simulated nodes, including a thermal episode, a stalled stream and a node
@@ -286,16 +225,12 @@ The concurrency-stream and tool-calling screenshots show its simulated runs: no 
 
 ## Install on the nodes (agent)
 
-Run this on every DGX Spark. You need sudo, Python 3.12 or newer with `python3-venv` (or `uv` on root's PATH), and internet
-access to PyPI for the Python dependencies.
+For manual installation, copy the same [verified release](#install-on-your-sparks) to each node and unpack
+it there. From that directory, run the following command for monitoring only, or append any combination
+of `--enable-benchmarks`, `--enable-tune` and `--enable-serving` from the table below.
 
 ```sh
-git clone https://github.com/sfxnz/sparkline.git && cd sparkline
-sudo ./install.sh agent                       # monitor-only
-sudo ./install.sh agent --enable-benchmarks   # also allow benchmarks (see Security model)
-sudo ./install.sh agent --enable-tune         # also allow one-click recommended settings (see Security model)
-sudo ./install.sh agent --enable-serving      # also let the console serve recipes (see Recipes)
-sudo ./install.sh agent --enable-benchmarks --enable-tune   # combine flags as needed
+sudo ./install.sh agent
 ```
 
 The installer:
@@ -324,7 +259,7 @@ On such a node the installer ends with the node's `id=url` pair, ready for the c
 
 Re-running the installer is safe. It refreshes the code and units and restarts the service, and keeps the
 config and data. The flags describe the state you want: running it again without `--enable-benchmarks`
-turns benchmarks back off. The same holds for `--enable-tune`.
+turns benchmarks back off. The same holds for `--enable-tune` and `--enable-serving`.
 
 | Option | Meaning |
 |---|---|
@@ -348,8 +283,9 @@ The console can run on one of the Sparks (spark1, say) or on any Linux box on th
 
 ### With systemd
 
+From the [unpacked release](#install-on-your-sparks), replace the example nodes with your agents' addresses.
+
 ```sh
-(cd web && npm ci && npm run build)    # the installer tries this itself if web/dist is missing
 sudo ./install.sh console --nodes spark1=http://192.168.1.11:9750,spark2=http://192.168.1.12:9750
 ```
 
@@ -370,8 +306,12 @@ browser never sends that part of a link to a server, but it may keep the link yo
 sudo install -d -m 0755 /etc/sparkline
 sudo install -m 0640 -g 10001 deploy/console.example.toml /etc/sparkline/console.toml
 sudoedit /etc/sparkline/console.toml           # tokens and [[nodes]]
-docker compose -f deploy/docker-compose.yml up -d --build
+docker compose -f deploy/docker-compose.yml pull
+docker compose -f deploy/docker-compose.yml up -d --no-build
 ```
+
+Compose pulls the latest stable console image by default. To build from a checkout, replace both
+Compose commands with `docker compose -f deploy/docker-compose.yml up -d --build`.
 
 The container runs as uid/gid 10001 with a read-only root filesystem, no capabilities and
 `no-new-privileges`. It uses host networking, so `bind = "auto"` resolves to the host's LAN address just as
@@ -409,7 +349,8 @@ sudo sparkline update --version 0.3.0 --allow-downgrade --this-host    # roll ba
 
 `sparkline update` downloads the latest GitHub release, checks it against the release's `SHA256SUMS`, and runs
 that release's `install.sh` for each part that this host runs: the console first, then the agent. It keeps
-the config, the data, the install prefix, `--enable-benchmarks` and `--enable-tune`. On the console host it then asks every
+the config, the data, the install prefix and the `--enable-benchmarks`, `--enable-tune` and
+`--enable-serving` flags. On the console host it then asks every
 node in `console.toml` whose agent is behind to update itself, all at once, waits up to 10 minutes, and
 prints one line per node:
 
@@ -423,8 +364,8 @@ that are already up to date are skipped. A node updates itself through a small r
 `install.sh agent` installs (`sparkline-update.path` and `sparkline-update.service`); it is the same
 `sparkline update`, limited to that node. Agents older than 0.1.2 don't have the helper, so each such node
 shows `needs_manual_update` with the one command to run there once. Sparkline 0.1.1 is the first version with
-`sparkline update`, so install 0.1.1 or later from a checkout once
-([docs/RELEASING.md](docs/RELEASING.md#upgrade-the-console-before-the-agents)).
+`sparkline update`. For older installations, follow the
+[manual upgrade instructions](docs/RELEASING.md#consoleagent-compatibility-and-upgrade-order).
 
 With Docker Compose, run `docker compose -f deploy/docker-compose.yml pull && docker compose -f deploy/docker-compose.yml up -d` (or `git pull` and `up -d --build` from source).
 With the image alone, run the new version's tag, such as `ghcr.io/sfxnz/sparkline:0.3.0`.
@@ -485,7 +426,7 @@ and `--read-token`, because the process list shows command-line arguments to eve
 | `token` | `""` | What you type on the sign-in screen, at least 16 characters. Required except in `--demo` (and with no token, the demo has no sign-in). Changing it and restarting signs every browser out. |
 | `agent_token` | `""` | Must equal `token` in every node's `agent.toml` (at least 16 characters). |
 | `metrics_token` | `""` | Opens `GET /metrics` and nothing else (at least 16 characters). Give it to Prometheus instead of `token`. Empty: only `token` opens `/metrics`. See [Prometheus](#prometheus). |
-| `recipes` | `true` | List recipes and allow serving them. `false` turns the Recipes page off and stops the console's requests to GitHub and Hugging Face. See [Recipes](#recipes). |
+| `recipes` | `true` | List recipes and allow serving them. Set `false` to disable the Recipes page and its requests to GitHub and Hugging Face. Public model lookup has a separate `hf_lookup` switch. See [Recipes](#recipes). |
 | `recipe_owner` | `"sfxnz"` | The GitHub account whose recipes are listed. |
 | `data_dir` | `/var/lib/sparkline` if writable, else `~/.local/share/sparkline` | `console.sqlite`: events, settings, benchmark results, sessions. `--demo` uses a `demo/` subdirectory, so simulated data never mixes with real data. |
 | `web_dist` | `<repo>/web/dist` | The built web app. The installer sets `/opt/sparkline/web/dist`. |
@@ -493,7 +434,7 @@ and `--read-token`, because the process list shows command-line arguments to eve
 | `[settings]` | see below | Initial values. Once you save in the app (Settings), the saved values in `console.sqlite` win. |
 | `trusted_proxies` | `[]` | IPs or networks of reverse proxies whose `X-Forwarded-For` / `X-Forwarded-Proto` headers are believed, e.g. `["127.0.0.1"]` for a proxy on the same host. See [Security model](#security-model). |
 | `[[notify]]` | none | One table per notification channel. See [Notifications](#notifications). |
-| `hf_lookup` | `true` | Whether Look up on the Will it fit? page may read a public model repo from `https://huggingface.co`. Set `false` on a site with no internet access; the model facts are then typed by hand. See [Security model](#security-model). |
+| `hf_lookup` | `true` | Allow public model lookups on **Will it fit?**. Set `false` to use [local files or manual details](docs/model-lookup.md) and engine limits without public lookup. See [Security model](#security-model). |
 
 `[settings]` keys: `energy_rate_per_kwh` (0.28), `currency` ("£"), `stale_after_s` (5.0: a node with no
 sample for this long is shown as stale), `offline_after_s` (30.0) and `regression_pct` (5.0: a benchmark
@@ -585,6 +526,7 @@ edited only in `console.toml`.
 | `SPARKLINE_CONFIG` | config file path | config file path |
 | `SPARKLINE_AGENT_TOKEN` | `token` | `agent_token` |
 | `SPARKLINE_READ_TOKEN` | `read_token` | — |
+| `SPARKLINE_BENCH_TOKEN` | | `bench_token` |
 | `SPARKLINE_TOKEN` | `token`, if `SPARKLINE_AGENT_TOKEN` is unset | `token` |
 | `SPARKLINE_BIND` | `bind` | `bind` |
 | `SPARKLINE_PORT` | `port` | `port` |
@@ -620,6 +562,17 @@ Sparkline is built for a trusted LAN. It has no TLS of its own.
   toward the same limit of 10 per minute. The response holds every node's readings, the names of its
   interfaces, disks, mounts and sensors, and each model server's port, software, version and loaded model
   names. It holds no process, command line, token, event or benchmark result.
+- **Scoped benchmark access (`bench_token`).** Set `bench_token` in `console.toml` (or `SPARKLINE_BENCH_TOKEN`,
+  at least 16 characters) to grant local CLI tooling and automated screenshot runners benchmark access without
+  handing out the full console token. A request carrying `Authorization: Bearer <bench_token>`, or a session
+  cookie obtained by signing in to `POST /api/v1/auth/login` with `bench_token`, can read cluster and
+  telemetry state (`GET /api/v1/cluster`, `/api/v1/live`, `/api/v1/history`, `WS /api/v1/stream`) and run,
+  inspect, cancel, export or compare benchmarks (`GET /api/v1/bench/catalog`, `/api/v1/bench/runs`,
+  `POST /api/v1/bench/runs`, `GET /api/v1/bench/runs/{id}`, `POST /api/v1/bench/runs/{id}/cancel`,
+  `GET /api/v1/bench/runs/{id}/export`, `GET /api/v1/bench/compare`). It is refused (`403`) on settings,
+  alerts, notifications, recipes and serving, recommendations, history deletion, run deletion, baseline
+  changes and node retries. Failed attempts share the same 10-per-minute per-IP limit. Never pass tokens in
+  URLs or query strings.
 - **Browser hardening.** Every console response carries a Content-Security-Policy (scripts, styles,
   connections and images from the console only; no framing), `X-Frame-Options: DENY`,
   `X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin`.
@@ -638,18 +591,15 @@ Sparkline is built for a trusted LAN. It has no TLS of its own.
   with the run in `console.sqlite`, included in its JSON export and visible to anyone signed in to the
   console. The web app shows it as plain text, never as HTML or Markdown. tool-eval-bench's tools are mocks:
   nothing the model asks for is executed.
-- **Hugging Face lookup, only on request.** The console contacts `https://huggingface.co` when a signed-in user
-  presses Look up on the Will it fit? page, and at no other time. A lookup asks for at most three files: the
-  repo's file list, its `config.json` and its `model.safetensors.index.json`. Hugging Face answers a file
-  read with a redirect to a cache path on the same host as often as not, so one lookup sends a few GET
-  requests: how many depends on which of the three files it gets as far as asking for and how many of those
-  are redirected. A renamed repo, or an id typed in another case, is redirected once more for each file.
-  The console follows at most three redirects per file, so no lookup sends more than twelve requests
-  whatever Hugging Face answers. The repo id must match `owner/name`, the host is fixed, a redirect
-  is followed only while it stays on `https://huggingface.co` and is refused if its URL carries a user name,
-  each response is read up to 1 MiB, and the lookup sends no authorization header and no cookie, neither
-  yours nor one an earlier answer set. Hugging Face sees the console host's address and the repo id.
-  `hf_lookup = false` in `console.toml` turns it off.
+- **Public model lookup.** Pressing **Look up** or Enter in the repo field, choosing **Quick fill** or
+  opening a **Will it fit?** link with a repo ID can trigger a lookup. Hugging Face sees the repo ID and
+  the console host's address. Use public IDs only. IDs in links can also appear in browser history.
+  The console requests metadata over HTTPS without credentials or cookies. It accepts up to 1 MiB per
+  response and follows up to three redirects per resource, all on `https://huggingface.co`, for at most
+  twelve GET requests per lookup. [Local file inspection](docs/model-lookup.md#local-files) keeps names
+  and contents in the browser. The console receives the model dimensions and byte counts for planning.
+  Set `hf_lookup = false` in `console.toml` to disable public model lookup. Recipe requests have their own
+  [setting](#consoletoml).
 - **An agent without a token** starts only on a loopback address, and then answers only local, non-browser
   requests.
 - **No shell execution.** No endpoint runs commands. Benchmarks are a fixed registry, and every parameter is
@@ -805,7 +755,13 @@ mlx_lm are not read yet. Memory held is the server's own figure when it exports 
 of the process (or of every process in its container) whose arguments name the port.
 
 Each reading is also a history and alert key: `llm.<port>.up`, `.running`, `.waiting`, `.gen_tps`,
-`.prompt_tps`, `.ttft_p50_s`, `.ttft_p95_s`, `.kv_cache_pct`, `.preempt_per_s` and `.mem_bytes`.
+`.prompt_tps`, `.ttft_p50_s`, `.ttft_p95_s`, `.kv_cache_pct`, `.preempt_per_s`, `.failures_per_s` and `.mem_bytes`.
+
+The failure rate counts explicit server errors per second when the server reports a compatible error
+counter. Client disconnects, requests that never reach the server and errors a server doesn't count
+can be absent. A server without that counter has no failure reading.
+Each fresh poll counts once towards a sustained alert, even if several node samples contain it.
+A gap interrupts a pending alert. A firing alert needs an actual healthy reading to recover.
 
 **Another port, or an API key.** List the server at the end of `agent.toml` and restart the agent:
 
@@ -832,9 +788,11 @@ Generation reads 0 during a long completion and jumps when it ends.
 
 ## Recipes
 
-A recipe is a public GitHub repository that describes how to serve one model on DGX Spark. The Recipes page
-lists the recipes of one GitHub account (`recipe_owner` in `console.toml`) and serves one on your nodes. The
-list comes from GitHub each time, so a recipe published tomorrow appears without a Sparkline update.
+A recipe is a public GitHub repository that describes how to serve one model on DGX Spark. The public DGX
+Spark recipe catalog lives at [github.com/sfxnz/spark-recipes](https://github.com/sfxnz/spark-recipes), and
+the Recipes page lists the servable recipes published under `recipe_owner` in `console.toml` (default `sfxnz`)
+so you can serve one on your nodes in a click. The list comes from GitHub each time, so a recipe published
+tomorrow appears without a Sparkline update.
 
 **Turn serving on.** A node serves recipes only after you opt it in:
 
@@ -942,7 +900,7 @@ computes is a gauge named `_per_second`. The one counter is `sparkline_gpu_energ
 | `sparkline_disk_read_bytes_per_second`, `sparkline_disk_write_bytes_per_second`, `sparkline_disk_reads_per_second`, `sparkline_disk_writes_per_second`, `sparkline_disk_busy_ratio` | `disk`: the device name |
 | `sparkline_filesystem_used_bytes`, `sparkline_filesystem_size_bytes`, `sparkline_filesystem_free_bytes`, `sparkline_filesystem_used_ratio` | `fs`: the mount, written as in alert rules (`/` is `root`, `/data/models` is `data_models`) |
 | `sparkline_sensor_temperature_celsius` | `sensor`: the hwmon sensor id, such as `nvme.composite` |
-| `sparkline_model_server_up`, `sparkline_model_server_requests_running`, `sparkline_model_server_requests_waiting`, `sparkline_model_server_generation_tokens_per_second`, `sparkline_model_server_prompt_tokens_per_second`, `sparkline_model_server_time_to_first_token_p50_seconds`, `sparkline_model_server_time_to_first_token_p95_seconds`, `sparkline_model_server_kv_cache_usage_ratio`, `sparkline_model_server_preemptions_per_second`, `sparkline_model_server_memory_bytes` | `port`: the server's port on the node |
+| `sparkline_model_server_up`, `sparkline_model_server_requests_running`, `sparkline_model_server_requests_waiting`, `sparkline_model_server_generation_tokens_per_second`, `sparkline_model_server_prompt_tokens_per_second`, `sparkline_model_server_time_to_first_token_p50_seconds`, `sparkline_model_server_time_to_first_token_p95_seconds`, `sparkline_model_server_kv_cache_usage_ratio`, `sparkline_model_server_preemptions_per_second`, `sparkline_model_server_failures_per_second`, `sparkline_model_server_memory_bytes` | `port`: the server's port on the node |
 | `sparkline_model_server_info` (always 1) | `port`, `software`, `version`, `model`: one series per loaded model |
 
 Each `# HELP` line in the response says what its series measures.
@@ -964,6 +922,90 @@ a model server does not report has no series. It is never 0.
   its unit.
 - Processes, events, alert rules and benchmark results.
 
+## Inference performance
+
+**How many coding agents can I run?** Start in **Will it fit?** to [plan a model load](docs/coding-agents.md).
+Choose a repo, local model files, serving recipe, DeepSeek 1214 on vLLM or the limits from an engine
+startup. Sparkline checks the available memory on each eligible node. The default plan aims for up to
+eight agents at 256K each, rejects windows below 128K and includes 8K for each reply.
+
+On a running model choose **Test coding agents** to check the balance against real prompt sizes,
+overlapping replies and speed. Review the request count before starting. A comparison can send
+millions of input tokens. For a walkthrough without hardware, choose **Plan agents** on the demo
+Duo recipe, start that simulated recipe and test it.
+
+![Simulated selection of six coding agents with 192K per agent](docs/screenshots/coding-agents-light.png)
+
+**Which concurrency can I use for a fixed prompt size?** Start on the node's **Model servers** panel or a running recipe.
+Choose the model if the port serves several, then select **Benchmark this model**. Review the node,
+endpoint and model ID. The agent sends the requests, so loopback means that node. Agents on 0.5
+cannot confirm the full model ID or report a benchmark address. Their form defaults to loopback,
+which you may need to edit for a server listening on a LAN address only.
+
+For a single model with an older agent or a shortened ID, select **Benchmark this server**.
+Leaving **Model** blank lets the agent look up the first ID on the server. On a shared port,
+enter the full ID in **Benchmarks** when it cannot be prefilled. A model-server discovery key
+is never copied into benchmark parameters. The endpoint must accept the benchmark's requests.
+
+1. Pick a workload or edit its fields. **Interactive chat**, **Short code prompt**, **Long context** and
+   **Batch** set synthetic prompt length, maximum output and concurrency. The same synthetic text
+   generator runs in each case. For tool-call quality use the separate tool-calling evaluation.
+2. Start with a **Quick estimate**. Check the total requests and estimated load before confirming.
+   A sweep runs levels sequentially, starting at one stream and doubling up to the selected limit.
+   At each level a stream makes another request when its previous one finishes. Other traffic on the
+   server can affect the result. Large prompts and output limits must fit the model's context.
+3. In the finished sweep, adjust the **Capacity planner** targets. They live in this browser and
+   re-evaluate recorded results without sending traffic. The highest match is the largest **tested**
+   number of concurrent streams meeting all three limits. Peak output can occur at a different level.
+   The default limits are 750 ms to first token, 20 tokens/s per request and 0% failures.
+   Adjust them to your workload. Dashed lines mark the timing and speed targets on the charts.
+   If a server switches models behind an alias, the measurements stay visible. Sparkline withholds
+   the capacity recommendation for that client. Repeat the sweep with one model before validating.
+   In the [simulated sweep](docs/screenshots/bench-sweep-light.png), eight streams meet all three
+   limits at 90% of peak output. At 32 streams the p95 first token takes more than 1.5 seconds.
+4. Use **Review validation run** to repeat the workload with at least 128 requests per level.
+   Eight samples make the nearest-rank p95 the slowest request. Check the number of measured decodes
+   too. A decode rate needs two separate text arrivals. A buffered reply can have an accurate token
+   count and no measurable decode interval. The rate excludes the tokens already present at the
+   first text arrival. Sparkline uses one token when the server omits the initial count.
+   If usage is missing or inconsistent, Sparkline estimates
+   token counts from streamed chunks and labels the rates. Repeat under similar load before making
+   capacity decisions.
+5. Choose **Results and baseline** and **Set as baseline** on a successful, complete run. Run the
+   same workload again to check for regressions. **Compare** also works for deliberate changes to
+   models, engines or settings. Sparkline flags differences that make regression labels misleading.
+   Enter the same targets once to compare the highest matching concurrency for each client across runs.
+   If a server reports a different model behind a request alias, Sparkline shows both names. Reruns
+   send the alias. A changed response name separates baselines, and inconsistent names in one run
+   prevent a baseline. A change of weights with no change in any reported identifier can go undetected.
+   The p10 decode rate is a saved result, so a slowdown in the tail can appear in the benchmark
+   timeline even if the median is stable.
+   Use **Share card** on a result to export a PNG. For a sweep it pairs the highest match with
+   the targets saved in this browser. Pick a benchmark client if more than one ran the workload.
+   The hardware line describes that client. Use **JSON** for the full measurements and token sources.
+6. To monitor live traffic, configure alerts from a model card or a result that still matches a live
+   model on that node and port. Review the thresholds and save the rules. You can alert on p95 time
+   to first token, queue depth and reported failures per second. Rules follow the **port** if the
+   model changes. They evaluate only available server readings. A saved benchmark baseline is checked
+   on subsequent comparable runs. Saving it does not schedule traffic. Live alerts and recoveries can
+   use your notification channels. Benchmark regressions appear in the event timeline.
+   The timeline shows the latest 500 events. **Open alerts** keeps showing earlier alerts until they
+   resolve, even past the usual 30 days of event history. Acknowledging an alert leaves it open.
+
+The first-token target is an upper bound on p95 latency for successful requests. The decode target
+is a lower bound on p10 speed, so a few very fast replies cannot hide a slow tail. The failure target
+uses failed requests as a percentage of all attempts at that level. This client-side percentage and
+the live server's failure rate have different units. A cancelled or incomplete sweep cannot establish
+capacity. Older agents may lack token provenance or decode sample counts.
+
+Where available, **tokens per joule** estimates output efficiency for a managed, single-node GB10
+recipe using reported completion tokens and GPU rail energy over the benchmark. The measurement includes
+prefill and any other work on that GPU. It excludes the rest of the machine. Other topologies, estimated
+token counts, failed requests and missing power samples cannot give a comparable figure.
+
+Try it in the [demo](#try-it-in-one-minute-no-spark-needed). The benchmark history includes a completed
+32-stream sweep and the simulated vLLM server on spark3 reports queue, latency and failure metrics.
+
 ## Benchmarks
 
 Benchmarks run only when you confirm them in the console. One job runs per node at a time.
@@ -976,7 +1018,9 @@ Benchmarks run only when you confirm them in the console. One job runs per node 
 | NCCL all-reduce (`nccl-allreduce`) | All-reduce bus bandwidth between the two nodes over the CX7 rails | about 10 s | Medium: stalls a TP=2 job | Docker + PyTorch image, 2 nodes |
 | RDMA bandwidth and latency (`rdma-bw-lat`) | `ib_write_bw` / `ib_write_lat` over one CX7 rail | about 10 s | Low: saturates that rail | `perftest`, 2 nodes |
 | NVMe storage (`storage-fio`) | Sequential 1 MiB and random 4 KiB read/write: MB/s, IOPS, p99 latency | about 35 s | Low, but heavy disk I/O | `fio` (optional) |
-| LLM inference (`llm-inference`) | TTFT, prefill and decode tokens/s, memory footprint, with a live view of every concurrent stream and an optional sweep over concurrency levels | seconds to minutes, depending on the model | Medium: real requests to your server | An OpenAI-compatible endpoint on the LAN |
+| Decode benchmark (`llm-decode`) | Concurrency ladder (default `1, 2, 3, 4`) with distinct non-repeating non-greedy prose prompts (`temperature` `0.7-1.0`, default `0.7`, `thinking` always on), unmeasured warmup pass, aggregate and per-stream decode tok/s, TTFT and optional speculative acceptance | 20 s to 3 min, depending on model and concurrency | Medium: real concurrent requests | An OpenAI-compatible endpoint on the LAN |
+| Prefill benchmark (`llm-prefill`) | Context ladder (`4k` to `256k`, capped to served `max_model_len`) with salted non-cacheable high-entropy prompts, unmeasured warmup, verified cache-hit exclusion and overhead-adjusted prefill tok/s + raw TTFT | 30 s to 5 min, depending on context ceiling | Medium to high: saturates prefill compute | An OpenAI-compatible endpoint on the LAN |
+| LLM inference (`llm-inference`) | TTFT, prefill and decode tokens/s, memory footprint, with a live view of every concurrent stream and an optional sweep over concurrency levels | Seconds to hours, depending on model, prompt and concurrency | Real requests, heavy load for long prompts | An OpenAI-compatible endpoint on the LAN |
 | LLM showcase (`llm-showcase`) | A view to watch rather than a measurement: up to 32 short real prompts (prose, structured output or both) streamed at once, one request each, all started together and by default all writing the full output length, so they decode side by side and end together; each stream's text and tokens/s live next to the server's own generation rate from `/metrics`, and the full answers kept with the run | under a minute at the defaults (4 streams, 512 tokens), depending on the model | Medium: real requests to your server | An OpenAI-compatible endpoint on the LAN |
 | Tool-call eval (`tool-eval`) | How well the served model uses tools: tool-eval-bench's multi-turn scenarios with mock tools, graded pass, partial or fail into a 0–100 score, with category scores and a trace per scenario; optionally several trials for the score's spread, Pass@k and Pass^k | Core (15 scenarios) a few minutes, Standard (69, the default) 20–30 min, Hard Mode (28) about 15 min, all 97 30–45 min, depending on the model; times the number of trials | Medium: real requests to your server, for minutes | An OpenAI-compatible endpoint on the LAN with tool calling enabled (vLLM: `--enable-auto-tool-choice --tool-call-parser …`) |
 | Thermal soak (`thermal-soak`) | Clock stability, throttling, temperature and TFLOPS drift under sustained load | 10 to 30 min | High: holds the GPU at full load | Docker + PyTorch image |
@@ -1031,6 +1075,31 @@ Notes:
 - Each result records driver, CUDA and NVML versions, GPU name and UUID, clocks and temperatures at start and
   end, agent version, the suite's git hash (when run from a checkout) and SHA-256, hostnames, parameters and
   timestamps.
+
+### Automated CLI benchmarks and card screenshots
+
+To trigger benchmarks from local scripts and capture shareable card PNGs without exposing the full console
+token, configure `bench_token` in `/etc/sparkline/console.toml` (or `SPARKLINE_BENCH_TOKEN`) and store the
+same token in a user-only `0600` file:
+
+```sh
+TOKEN=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
+# Add bench_token = "<TOKEN>" to /etc/sparkline/console.toml and restart sparkline
+install -d -m 0700 ~/.config/sparkline
+(umask 077 && printf '%s\n' "$TOKEN" > ~/.config/sparkline/token)
+```
+
+Pass the token via an `Authorization: Bearer` header (or sign in via `POST /api/v1/auth/login` to receive a
+scoped session cookie). Never put tokens in URLs.
+
+```sh
+TOKEN=$(cat ~/.config/sparkline/token)
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9700/api/v1/bench/runs
+```
+
+Every benchmark run also exposes a clean, chromeless card route for headless screenshots at
+`/benchmarks/runs/<run_id>/card?theme=dark` (or `theme=light`). The page sets `data-card-ready="true"` once
+run data and webfonts have finished rendering, and requests only `bench_token`-permitted endpoints.
 
 ### Typical results on a DGX Spark (GB10)
 
@@ -1200,7 +1269,8 @@ One Python package (`server/`, package `sparkline`) provides both commands, `spa
   silent. Notification channels do not use an HTTP proxy.
 - One shared agent token covers all nodes. Rotating it means editing every `agent.toml` and the console's
   `agent_token`.
-- Only GPU 0 is charted (a DGX Spark has one GPU). The cross-node benchmarks assume two nodes.
+- The GPU tab charts each reported GPU. GPU benchmarks target one NVIDIA GPU per node, even on
+  multi-GPU machines. NCCL and RDMA benchmarks require exactly two nodes.
 - GPU benchmarks need the PyTorch image already pulled, and the docker group (root-equivalent).
 - Host-side benchmarks (CPU, storage, RDMA, LLM inference, tool-calling evaluation) run inside the agent's
   cgroup. Without `--enable-benchmarks` the agent is capped at half a core, so the catalog marks them unavailable
@@ -1217,14 +1287,15 @@ One Python package (`server/`, package `sparkline`) provides both commands, `spa
 - A recipe is servable only when its repository has a `sparkline.toml`. A recipe uses one or two nodes, and a
   node serves one recipe at a time. The console needs internet access to list recipes, and every node that
   serves needs it too.
-- Agents run on the host, not in containers: they need NVML, `/proc` and sysfs of the machine they measure.
+- Agents run directly on the host to read `/proc`, sysfs and, for NVIDIA GPUs, NVML.
 - `install.sh` targets systemd-based Linux (DGX OS / Ubuntu 24.04) and needs PyPI access at install time.
-- Sparkline is built and tested on DGX Spark (GB10, aarch64). The agent also runs on other Linux machines, with or
-  without an NVIDIA GPU, but some views assume GB10. The memory view assumes CPU and GPU share memory, so
-  discrete-GPU memory is not shown correctly. On x86, only Intel hybrid CPUs split into performance and
+- Sparkline is built and tested on DGX Spark (GB10, aarch64). On other Linux machines, the agent can
+  collect host metrics without an NVIDIA GPU. The Memory tab separates dedicated VRAM on each discrete
+  GPU from system RAM. Model fit estimates cover one GPU at a time.
+- On x86, only Intel hybrid CPUs split into performance and
   efficiency cores, from the CPU lists of the kernel's `cpu_core`, `cpu_atom` and `cpu_lowpower` perf PMUs. Other
   x86 CPUs, including AMD parts that mix Zen 5 and Zen 5c cores, show all cores as one group. The CPU views count
-  each SMT thread as a core. Interconnect views label any RDMA link as ConnectX-7.
+  each SMT thread as a core.
 
 ## License
 

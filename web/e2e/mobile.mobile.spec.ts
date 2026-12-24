@@ -12,6 +12,43 @@ async function ready(page: import('@playwright/test').Page) {
   await expect(page.locator('.conn__status')).toHaveText(/Live|Connected/, { timeout: 15_000 });
 }
 
+test('mobile inference targets carry from a saved sweep into comparisons and back', async ({ page }) => {
+  const response = await page.request.get('/api/v1/bench/runs?limit=200');
+  expect(response.ok()).toBeTruthy();
+  const runs = (await response.json()) as {
+    id: string; bench_id: string; status: string; params: { concurrency?: number; sweep?: boolean };
+  }[];
+  const inference = runs.filter((r) => r.bench_id === 'llm-inference' && r.status === 'succeeded');
+  const sweep = inference.find((r) => r.params.sweep && r.params.concurrency === 32);
+  const single = inference.find((r) => !r.params.sweep);
+  if (!sweep || !single) throw new Error('Demo needs both a saved inference sweep and a single level');
+
+  const runUrl = `/benchmarks/runs/${sweep.id}`;
+  await page.goto(runUrl);
+  const planner = page.getByRole('region', { name: 'Capacity planner' });
+  const latency = planner.getByLabel(/First token p95, max/);
+  await expect(planner).toContainText('Highest match');
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expect.poll(() => planner.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  }
+  await latency.fill('1');
+  await latency.press('Enter');
+  await expect(planner).toContainText('No recorded match');
+  await page.goto(`/benchmarks/compare?ids=${sweep.id},${single.id}`);
+  const row = page.getByRole('row', { name: /Highest match/ });
+  await expect(row).toContainText('No match');
+  await expect(row).toContainText('Single level');
+  await page.locator('summary').filter({ hasText: 'Capacity targets' }).tap();
+  await expect(page.getByLabel(/First token p95, max/)).toHaveValue('1');
+  await page.getByRole('button', { name: 'Reset targets' }).tap();
+  await expect(row).toContainText(/\d+ streams?/);
+  await expect(row).toContainText('Simulated');
+  await page.goto(runUrl);
+  await expect(latency).toHaveValue('750');
+  await expect(planner).toContainText('Highest match');
+});
+
 test('all routes at 390x844 have zero horizontal overflow, unclipped main.shell__content, and >= 44px touch targets', async ({ page }) => {
   test.setTimeout(120_000);
   const runsRes = await page.request.get('/api/v1/bench/runs?limit=5');

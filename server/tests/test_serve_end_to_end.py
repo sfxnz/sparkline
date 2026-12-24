@@ -14,15 +14,18 @@ import fcntl
 import json
 import os
 import shlex
+import sqlite3
 import sys
 import time
 from collections.abc import Callable, Iterator
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 from fastapi import FastAPI, Response
+from netports import free_ports
 from platforms import GB10
 from test_agent_bench_runner import FAKE_DOCKER
 from test_agent_serve import SECRET, archive, listening
@@ -44,7 +47,7 @@ from sparkline.console.app import create_app as create_console  # noqa: E402
 from sparkline.console.config import ConsoleConfig  # noqa: E402
 
 # Loopback ports of the servers this test runs, and the port its recipes serve on.
-CONSOLE, HUB, AGENT1, AGENT2, MODEL_PORT = 9800, 9801, 9802, 9803, 9805
+CONSOLE, HUB, AGENT1, AGENT2, MODEL_PORT = free_ports(5)
 BROWSER = {"Authorization": "Bearer browser-token"}
 AGENT_TOKEN = "agent-token-of-this-test"
 ONE, TWO = "One-dgx-spark", "Two-2x-dgx-spark"
@@ -270,6 +273,7 @@ def start(http: httpx.Client, pre: dict[str, Any]) -> str:
     }
     r = http.post("/api/v1/serves", json=body)
     assert r.status_code == 201, r.text
+    assert r.json()["capacity"] == pre["recipe"]["capacity"]
     return r.json()["id"]
 
 
@@ -342,13 +346,30 @@ def test_one_node_serves_a_recipe_from_the_list_and_stops_it(lab: Lab) -> None:
     assert node.ran() == planned(pre, "n1", serve_id), "the stop ran nothing new"
 
 
-def test_two_nodes_start_the_worker_first_and_stop_the_head_first(lab: Lab) -> None:
+@pytest.mark.parametrize("profiled", [False, True])
+def test_two_nodes_start_the_worker_first_and_stop_the_head_first(lab: Lab, profiled: bool) -> None:
     head, worker = lab.node("n1", AGENT1, rail_a="10.0.8.1"), lab.node("n2", AGENT2, rail_a="10.0.8.2")
     http = lab.console()
-    lab.hub.add(TWO, TWO_NODES)
+    body = TWO_NODES
+    if profiled:
+        body = body.replace("min_available_gib = 1", "min_available_gib = 100")
+        body += """
+[capacity]
+ranks = 2
+bytes_per_rank = 103079215104
+context_tokens = 327680
+max_sequences = 2
+pool_tokens = 372877
+block_tokens = 16
+"""
+    lab.hub.add(TWO, body)
 
     pre = preflight(http, TWO)
     assert pre["assignments"] == {"n1": 0, "n2": 1}
+    if profiled:
+        assert pre["recipe"]["capacity"]["pool_tokens"] == 372877
+    else:
+        assert pre["recipe"]["capacity"] is None
     serve_id = start(http, pre)
     loading = until(http, serve_id, phase="n1: Loading model")
     assert statuses(loading) == {"n1": "starting", "n2": "serving"}
@@ -455,21 +476,48 @@ def test_a_node_without_serving_enabled_blocks_the_preflight_with_the_fix(lab: L
     assert serve_calls == [], "a node that did not opt in does not even look at Docker for a serve"
 
 
-def test_a_restarted_console_still_shows_the_serve_and_can_stop_it(lab: Lab) -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+def test_a_restarted_console_still_shows_the_serve_and_can_stop_it(lab: Lab, legacy: bool) -> None:
     node = lab.node("n1", AGENT1)
     http = lab.console()
-    lab.hub.add(ONE, manifest(port=MODEL_PORT))
-    serve_id = start(http, preflight(http, ONE))
+    body = manifest(port=MODEL_PORT, min_available_gib=16)
+    capacity = """
+[capacity]
+ranks = 1
+bytes_per_rank = 12884901888
+context_tokens = 262144
+max_sequences = 4
+pool_tokens = 655360
+block_tokens = 16
+"""
+    lab.hub.add(ONE, body if legacy else body + capacity)
+    pre = preflight(http, ONE)
+    profile = pre["recipe"]["capacity"]
+    if legacy:
+        assert profile is None
+    else:
+        assert profile["max_sequences"] == 4
+    serve_id = start(http, pre)
     until(http, serve_id, phase="Loading model")
     with listening(MODEL_PORT):
-        until(http, serve_id, status="serving")
+        assert until(http, serve_id, status="serving")["capacity"] == profile
+        lab.stop_console()
+        if legacy:
+            # Simulate an older console that saved the serve before this field existed.
+            with closing(sqlite3.connect(lab.tmp / "console" / "console.sqlite")) as db, db:
+                query = "UPDATE serves SET data=json_remove(data, '$.capacity') WHERE id=?"
+                assert db.execute(query, (serve_id,)).rowcount == 1
+        lab.hub.push(ONE, body + capacity.replace("max_sequences = 4", "max_sequences = 2"))
 
         http = lab.console()
+        [newer] = http.get("/api/v1/recipes").json()["recipes"]
+        assert newer["capacity"]["max_sequences"] == 2
         time.sleep(3 * console_serve.POLL_S)  # long enough for the new console to have asked the node
         [serve] = http.get("/api/v1/serves").json()
         assert (serve["id"], serve["status"], statuses(serve)) == (serve_id, "serving", {"n1": "serving"})
+        assert serve["sha"] == pre["sha"] and serve["capacity"] == profile
         assert node.containers() == [f"sparkline-serve-{serve_id}-r0"]
 
         stop(http, serve_id)
-        until(http, serve_id, status="stopped")
+        assert until(http, serve_id, status="stopped")["capacity"] == profile
     assert node.containers() == []

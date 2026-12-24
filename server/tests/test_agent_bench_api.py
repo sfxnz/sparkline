@@ -86,7 +86,7 @@ def test_catalog(client):
     r = client.get("/api/v1/bench/catalog", headers=AUTH)
     assert r.status_code == 200
     cat = r.json()
-    assert [s["id"] for s in cat][:3] == ["gpu-matmul", "mem-bandwidth", "cpu-throughput"] and len(cat) == 10
+    assert [s["id"] for s in cat][:3] == ["gpu-matmul", "mem-bandwidth", "cpu-throughput"] and len(cat) == 12
     assert all(s["availability"] == {"n1": None} for s in cat)
 
 
@@ -143,7 +143,7 @@ def test_catalog_offers_each_gpu_of_a_workstation_to_its_gpu_benchmarks(tmp_path
 
 
 ON_GB10_RATES = {"gpu-matmul", "mem-bandwidth", "nccl-allreduce", "storage-fio"}
-ON_GB10_RATES |= {"llm-inference", "llm-showcase", "tool-eval"}
+ON_GB10_RATES |= {"llm-decode", "llm-prefill", "llm-inference", "llm-showcase", "tool-eval"}
 
 
 def test_a_workstation_says_it_has_no_estimate_for_benchmarks_timed_on_gb10_rates(tmp_path):

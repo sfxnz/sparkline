@@ -90,6 +90,22 @@ describe('StreamsSection', () => {
     expect(cards()[0]).toHaveTextContent('HTTP 404: model not found');
   });
 
+  it('shows the measured rates and counts together as soon as a snapshot arrives', async () => {
+    // Exercise the usual motion-enabled path even if this test runs first.
+    await import('../../../design/animate');
+    const view = show(showcaseRun({ live: SHOWCASE_LIVE_4 }));
+    const values = () => Array.from(view.container.querySelectorAll('.strm-hero__num, .strm-stats .stat__number'), (e) => e.textContent);
+    const next = {
+      ...SHOWCASE_LIVE_4,
+      streams: Array.from({ length: 4 }, (_, i) => stream(i, { state: i === 0 ? 'decode' : 'done', tokens: 80 })),
+      tok_s: 108, done: 3, ttft_p50_ms: 485, server_tok_s: 119,
+    };
+    view.rerender(<StreamsSection run={showcaseRun({ live: next })} />);
+    expect(values()).toEqual(['108', '1', '3', '485', '119']);
+    view.rerender(<StreamsSection run={showcaseRun({ live: { ...next, tok_s: null, ttft_p50_ms: null, server_tok_s: null } })} />);
+    expect(values()).toEqual(['—', '1', '3', '—']);
+  });
+
   it('types exactly the characters each snapshot appends', async () => {
     const at = (chars: number) => snapshot([stream(0, { state: 'decode', tokens: 20, chars })]);
     const { container, rerender } = show(llmRun({ params: params(1), live: at(60) }));
@@ -196,9 +212,42 @@ describe('after the run', () => {
     expect(within(within(tl).getByRole('table', { name: 'Requests at 8 streams' })).getAllByRole('row')).toHaveLength(9);
   });
 
+  it('shows agent decode rates in both timeline readouts, leaves unmeasurable and failed rows blank and marks older estimates', () => {
+    const cols = ['slot', 'req', 'sent', 'first', 'end', 'tokens', 'ok', 'decode_tok_s'];
+    const rows = [
+      [0, 1, 0, 0.25, 1.25, 51, 1, 80.5],
+      [0, 2, 2, 2.25, 3.25, 51, 1, null],
+      [0, 3, 4, 4.25, 5.25, 51, 0, 200],
+    ];
+    const run = (columns: string[]) => llmRun({
+      status: 'succeeded', params: params(1), detail: { llm: { timeline: { 1: { cols: columns, rows } } } },
+    });
+    const { rerender } = show(run(cols));
+    const timeline = within(screen.getByRole('region', { name: 'Stream timeline' }));
+    const plot = timeline.getByRole('img');
+    fireEvent.focus(plot);
+    const tip = plot.querySelector('.strm-tip');
+    expect(tip).toHaveTextContent('80.5 tok/s');
+    fireEvent.keyDown(plot, { key: 'ArrowRight' });
+    expect(tip).not.toHaveTextContent('tok/s');
+    fireEvent.keyDown(plot, { key: 'ArrowRight' });
+    expect(tip).toHaveTextContent('failed after');
+    expect(tip).not.toHaveTextContent('tok/s');
+    fireEvent.click(timeline.getByRole('button', { name: 'Stream timeline: data table' }));
+    const values = () => within(timeline.getByRole('table')).getAllByRole('row').slice(1)
+      .map((row) => within(row).getAllByRole('cell')[6]?.textContent);
+    expect(values()).toEqual(['80.5', '—', '—']);
+    expect(timeline.queryByText(/≈ marks estimates/)).toBeNull();
+    rerender(<StreamsSection run={run(cols.slice(0, -1))} />);
+    expect(values()).toEqual(['≈50.0', '≈50.0', '—']);
+    expect(timeline.getByText(/≈ marks estimates/)).toBeVisible();
+  });
+
   it('keeps the final outputs behind a disclosure; a cancelled run’s streams read as stopped', async () => {
     show(llmRun({ status: 'cancelled', params: params(32, true), live: sim.liveAt((sim.starts[3] ?? 0) + 0.8), detail: sim.detail(3) }));
     expect(screen.getByRole('region', { name: 'Concurrency sweep' })).toHaveTextContent('Stopped during level 4 of 6 · 3 levels recorded');
+    expect(screen.queryByRole('region', { name: 'Capacity planner' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Review validation run' })).toBeNull();
     expect(within(screen.getByRole('region', { name: 'Stream timeline' })).getAllByRole('radio').map((r) => r.textContent)).toEqual(['1', '2', '4']);
     const outputs = screen.getByRole('region', { name: 'Final outputs' });
     expect(outputs).toHaveTextContent('The last text of each stream when the run was cancelled');
@@ -223,6 +272,8 @@ describe('after the run', () => {
     show(llmRun({ status: 'failed', params: params(8, true), live, detail: { llm: { levels, timeline: {} } } }));
     const sweep = screen.getByRole('region', { name: 'Concurrency sweep' });
     expect(sweep).toHaveTextContent('4 levels · every request failed');
+    expect(sweep).toHaveTextContent('Capacity needs a complete, successful sweep.');
+    expect(within(sweep).queryByText(/Highest match/)).toBeNull();
     expect(sweep).not.toHaveTextContent('Stopped during');
     expect(within(sweep).queryAllByRole('img')).toHaveLength(0);
     expect(sweep).toHaveTextContent('No request at any level produced a token, so there are no speeds or times to chart.');
@@ -403,6 +454,32 @@ describe('llm-showcase', () => {
       writeText = vi.fn(() => Promise.resolve());
       Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true });
       Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    });
+
+    it('bounds compact previews without losing earlier text, a Unicode boundary, or the latest request', async () => {
+      const at = (answer: string, req = 1) => llmRun({
+        params: params(32),
+        live: snapshot(Array.from({ length: 32 }, (_, i) => ({
+          ...stream(i, { state: 'decode', req: i ? i + 1 : req, tokens: 80, chars: Array.from(answer).length }),
+          text: Array.from(answer).slice(-280).join(''),
+        }))),
+      });
+      const first = 'a'.repeat(240);
+      const full = first + '🌱' + 'b'.repeat(159);
+      const { rerender } = show(at(first));
+      const card = cards()[0] as HTMLElement;
+      const name = card.getAttribute('aria-label');
+      rerender(<StreamsSection run={at(full)} />);
+      expect(card.querySelector('.strm-line__inner')?.textContent).toBe('b'.repeat(159));
+      expect(card.getAttribute('aria-label')).toBe(name);
+      fireEvent.click(card);
+      const dialog = screen.getByRole('dialog', { name: 'Stream #01' });
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Pause follow' }));
+      rerender(<StreamsSection run={at('next request', 33)} />);
+      expect(card.querySelector('.strm-line__inner')?.textContent).toBe('next request');
+      expect(dialog.querySelector('.strm-answer')?.textContent).toBe(full);
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Copy' }));
+      await waitFor(() => { expect(writeText).toHaveBeenCalledWith(full); });
     });
 
     it('copies stream output and pauses/resumes live follow in StreamDialog', async () => {

@@ -18,7 +18,7 @@ from sparkline.agent.config import AgentConfig
 from sparkline.agent.info import Collectors
 from sparkline.agent.sampler import Sampler
 from sparkline.agent.sources import recorded
-from sparkline.common.metrics import flatten
+from sparkline.common.metrics import LLM_MAX_AGE_S, flatten
 from sparkline.common.schema import (
     LLM_FIELDS,
     CpuSample,
@@ -137,6 +137,7 @@ def one_of_each(node_id: str = "spark1", **changes: object) -> Sample:
                     "gen_tps": 73.3,
                     "prompt_tps": 538.2,
                     "preempt_per_s": 0.5,
+                    "failures_per_s": 0.2,
                     "ttft_p50_s": 0.235,
                     "ttft_p95_s": 0.729,
                     "mem_bytes": 61 * GIB,
@@ -216,6 +217,7 @@ def test_every_reading_is_exported_under_its_base_unit_with_the_labels_its_key_c
             ("sparkline_model_server_generation_tokens_per_second", (n, port)): 73.3,
             ("sparkline_model_server_prompt_tokens_per_second", (n, port)): 538.2,
             ("sparkline_model_server_preemptions_per_second", (n, port)): 0.5,
+            ("sparkline_model_server_failures_per_second", (n, port)): 0.2,
             ("sparkline_model_server_time_to_first_token_p50_seconds", (n, port)): 0.235,
             ("sparkline_model_server_time_to_first_token_p95_seconds", (n, port)): 0.729,
             ("sparkline_model_server_memory_bytes", (n, port)): 61 * GIB,
@@ -376,6 +378,45 @@ def test_a_model_server_gets_one_info_series_per_loaded_model_and_one_when_it_na
         (n, ("port", "8001")),
     }
     assert got["sparkline_model_server_up", (n, ("port", "8001"))] == 0
+
+
+def test_a_failed_llm_collector_drops_both_numeric_and_info_series_without_touching_other_readings():
+    failed = one_of_each(errors={"llm": "model-server poll failed"})
+    no_servers = one_of_each(llm=None)
+    assert flatten(failed) == flatten(no_servers)
+    assert render([node()], [failed]) == render([node()], [no_servers])
+    assert "sparkline_model_server_" not in render([node()], [failed])
+    # A failure in a different collector does not suppress fresh model-server readings.
+    assert "sparkline_model_server_info" in render([node()], [one_of_each(errors={"disk": "failed"})])
+
+
+@pytest.mark.parametrize("age", [LLM_MAX_AGE_S + 0.01, -100, math.nan, math.inf, -math.inf])
+@pytest.mark.parametrize("state", ["ready", "sleeping"])
+def test_only_the_stale_port_is_omitted_from_history_and_both_prometheus_paths(age, state):
+    s = one_of_each()
+    [srv] = s.llm
+    fresh = srv.model_copy(update={"scraped_ts": T0 - LLM_MAX_AGE_S})
+    stale = srv.model_copy(update={"port": 8002, "scraped_ts": T0 - age, "state": state})
+    both = s.model_copy(update={"llm": [fresh, stale]})
+    assert flatten(both) == flatten(s)
+    assert render([node()], [both]) == render([node()], [s])
+    assert "llm.8001.waiting" in flatten(both)
+    assert 'port="8002"' not in render([node()], [both])
+
+
+@pytest.mark.parametrize("state", ["down", "loading"])
+def test_an_old_successful_scrape_does_not_hide_current_downtime_or_republish_old_models(state):
+    s = one_of_each()
+    [srv] = s.llm
+    srv.state, srv.scraped_ts = state, T0 - 1000
+    srv.values["up"] = 0
+    assert {k: v for k, v in flatten(s).items() if k.startswith("llm.")} == {"llm.8001.up": 0.0}
+    got = series(render([node()], [s]))
+    labels = (("node", "spark1"), ("port", "8001"))
+    assert {k: v for k, v in got.items() if k[0].startswith("sparkline_model_server_")} == {
+        ("sparkline_model_server_up", labels): 0,
+        ("sparkline_model_server_info", labels): 1,
+    }
 
 
 def test_the_readme_lists_exactly_the_families_the_console_exports():

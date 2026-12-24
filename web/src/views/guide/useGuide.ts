@@ -1,8 +1,8 @@
 import { useSyncExternalStore } from 'react';
 import { serverTitle } from '../../lib/llm';
+import { currentModelServers } from '../../lib/metrics';
 import { guideStage, guideView, type GuideStage, type GuideView } from '../../lib/onboarding';
-import type { NodeState, Onboarding } from '../../lib/types';
-import { useBench } from '../../store/bench';
+import type { GuideFacts, NodeState, Onboarding } from '../../lib/types';
 import { useCluster } from '../../store/cluster';
 import { useConnection } from '../../store/connection';
 import { loadGuideFacts, useGuideFacts } from '../../store/guide';
@@ -22,20 +22,10 @@ export function useGuideStage(): GuideStage {
   return useCluster((s) => guideStage(s.onboarding));
 }
 
-function countKeys(obj: Record<string, unknown>): number {
-  let n = 0;
-  for (const k in obj) {
-    if (Object.prototype.hasOwnProperty.call(obj, k)) n++;
-  }
-  return n;
-}
-
 function readServersKey(order: readonly string[]): string {
   const parts: string[] = [];
   for (const id of order) {
-    const llm = liveStore.latest(id)?.llm;
-    if (!llm) continue;
-    for (const s of llm) parts.push(`${id}\u0001${serverTitle(s)}`);
+    for (const s of currentModelServers(liveStore.latest(id))) parts.push(`${id}\u0001${serverTitle(s)}`);
   }
   return parts.join('\u0000');
 }
@@ -47,23 +37,18 @@ interface Inputs {
   order: readonly string[];
   nodes: Readonly<Record<string, NodeState>>;
   open: boolean | null;
-  notifyChannels: number | null;
-  benchRuns: number | null;
-  streamedRuns: number;
+  facts: GuideFacts | null;
   serversKey: string;
 }
 
 function readInputs(): Inputs {
   const cluster = useCluster.getState();
-  const facts = useGuideFacts.getState();
   return {
     onboarding: cluster.onboarding,
     order: cluster.order,
     nodes: cluster.nodes,
     open: usePrefs.getState().guideOpen,
-    notifyChannels: facts.notifyChannels,
-    benchRuns: facts.benchRuns,
-    streamedRuns: countKeys(useBench.getState().runs),
+    facts: useGuideFacts.getState().facts,
     serversKey: readServersKey(cluster.order),
   };
 }
@@ -74,9 +59,7 @@ function sameInputs(a: Inputs, b: Inputs): boolean {
     a.order === b.order &&
     a.nodes === b.nodes &&
     a.open === b.open &&
-    a.notifyChannels === b.notifyChannels &&
-    a.benchRuns === b.benchRuns &&
-    a.streamedRuns === b.streamedRuns &&
+    a.facts === b.facts &&
     a.serversKey === b.serversKey
   );
 }
@@ -91,15 +74,14 @@ function computeSnapshot(inp: Inputs): GuideSnapshot {
           return { node, name };
         })
       : [],
-    notifyChannels: inp.notifyChannels,
-    benchRuns: inp.benchRuns === null && !inp.streamedRuns ? null : Math.max(inp.benchRuns ?? 0, inp.streamedRuns),
+    facts: inp.facts,
     seen: new Set(inp.onboarding?.seen),
   });
   return {
     stage,
     view: guideView(inp.onboarding, inp.open),
     guide,
-    ready: inp.notifyChannels !== null && inp.benchRuns !== null,
+    ready: inp.facts !== null,
   };
 }
 
@@ -149,8 +131,8 @@ class SharedGuideStore {
       useGuideFacts.subscribe(() => {
         this.notify();
         if (this.factsReady()) this.clearRetry();
+        else this.ensureFacts();
       }),
-      useBench.subscribe(() => { this.notify(); }),
     ];
     this.notify();
     if (guideStage(useCluster.getState().onboarding) !== 'finished') {
@@ -190,8 +172,7 @@ class SharedGuideStore {
   }
 
   private factsReady(): boolean {
-    const f = useGuideFacts.getState();
-    return f.notifyChannels !== null && f.benchRuns !== null;
+    return useGuideFacts.getState().facts !== null;
   }
 
   private canFetchNow(): boolean {

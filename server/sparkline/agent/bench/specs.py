@@ -34,6 +34,25 @@ def _unique(v: list) -> list:
     return v
 
 
+PREFILL_CONTEXT_TOKENS: dict[str, int] = {
+    "4k": 4096,
+    "8k": 8192,
+    "16k": 16384,
+    "32k": 32768,
+    "64k": 65536,
+    "128k": 131072,
+    "256k": 262144,
+}
+
+
+def _unique_sorted_ints(v: list[str]) -> list[str]:
+    return sorted(_unique(v), key=int)
+
+
+def _unique_sorted_contexts(v: list[str]) -> list[str]:
+    return sorted(_unique(v), key=lambda c: PREFILL_CONTEXT_TOKENS[c])
+
+
 def is_gb10(info: NodeInfo | None) -> bool:
     return info is None or any(g.name == "NVIDIA GB10" for g in info.gpus)
 
@@ -187,6 +206,98 @@ def check_base_url(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc}{path}"
 
 
+DecodeLevel = Literal["1", "2", "3", "4", "6", "8", "12", "16", "32"]
+PrefillContext = Literal["4k", "8k", "16k", "32k", "64k", "128k", "256k"]
+
+
+class LlmDecodeParams(Params):
+    base_url: str = _param(
+        "http://127.0.0.1:8000",
+        "Endpoint",
+        "OpenAI-compatible server (vLLM, TRT-LLM, llama.cpp, SGLang...) on a private or loopback address.",
+    )
+    model: str = _param("", "Model", "Model name as served; empty picks the first from /v1/models.")
+    levels: Annotated[list[DecodeLevel], AfterValidator(_unique_sorted_ints)] = _param(
+        ["1", "2", "3", "4"],
+        "Concurrency levels",
+        "Concurrent streams tested at each step of the decode ladder.",
+    )
+    max_tokens: int = _param(256, "Output length", "max_tokens per stream.", "tokens", ge=32, le=4096)
+    temperature: float = _param(
+        0.7,
+        "Temperature",
+        "Non-greedy sampling temperature (0.7–1.0; greedy 0 is disallowed).",
+        ge=0.7,
+        le=1.0,
+    )
+    thinking: Literal[True] = _param(
+        True,
+        "Thinking",
+        "Always enabled for decode benchmarks (thinking=False is rejected).",
+    )
+    fill_to_max: bool = _param(
+        False,
+        "Fill to output length",
+        "On: asks the model to keep writing up to max_tokens. Off: streams end naturally at EOS.",
+    )
+    warmup: bool = _param(
+        True,
+        "Warm-up request",
+        "Sends one unmeasured request before timing so JIT kernel compilation does not skew TTFT.",
+    )
+
+    @field_validator("base_url")
+    @classmethod
+    def _url(cls, v: str) -> str:
+        return check_base_url(v)
+
+    @field_validator("model")
+    @classmethod
+    def _model(cls, v: str) -> str:
+        if v and not _MODEL_RE.match(v):
+            raise ValueError("model name may only contain letters, digits and . - / : _ (max 200)")
+        return v
+
+
+class LlmPrefillParams(Params):
+    base_url: str = _param(
+        "http://127.0.0.1:8000",
+        "Endpoint",
+        "OpenAI-compatible server (vLLM, TRT-LLM, llama.cpp, SGLang...) on a private or loopback address.",
+    )
+    model: str = _param("", "Model", "Model name as served; empty picks the first from /v1/models.")
+    contexts: Annotated[list[PrefillContext], AfterValidator(_unique_sorted_contexts)] = _param(
+        ["4k", "8k", "16k", "32k", "64k", "128k", "256k"],
+        "Context lengths",
+        "Context sizes to measure (binary K = 1,024 tokens). Capped to served max_model_len when enabled.",
+    )
+    max_tokens: int = _param(
+        1, "Output tokens", "Completion tokens requested per prefill point.", "tokens", ge=1, le=32
+    )
+    warmup: bool = _param(
+        True,
+        "Warm-up request",
+        "Sends one unmeasured request before timing so JIT kernel compilation does not skew TTFT.",
+    )
+    cap_to_model_len: bool = _param(
+        True,
+        "Cap to served limit",
+        "Skip context sizes above the max_model_len reported by /v1/models.",
+    )
+
+    @field_validator("base_url")
+    @classmethod
+    def _url(cls, v: str) -> str:
+        return check_base_url(v)
+
+    @field_validator("model")
+    @classmethod
+    def _model(cls, v: str) -> str:
+        if v and not _MODEL_RE.match(v):
+            raise ValueError("model name may only contain letters, digits and . - / : _ (max 200)")
+        return v
+
+
 class LlmInferenceParams(Params):
     base_url: str = _param(
         "http://127.0.0.1:8000",
@@ -195,7 +306,14 @@ class LlmInferenceParams(Params):
     )
     model: str = _param("", "Model", "Model name as served; empty picks the first from /v1/models.")
     api: Literal["chat", "completions"] = _param("chat", "API", "/v1/chat/completions or /v1/completions.")
-    prompt_tokens: int = _param(512, "Prompt length", "Approximate prompt size.", "tokens", ge=16, le=65536)
+    prompt_tokens: int = _param(
+        512,
+        "Prompt length",
+        "Approximate input size per request. Leave room for the chat template and reply.",
+        "tokens",
+        ge=16,
+        le=262_144,
+    )
     max_tokens: int = _param(128, "Output length", "max_tokens per request.", "tokens", ge=1, le=4096)
     concurrency: int = _param(1, "Concurrency", "Requests in flight at once.", ge=1, le=32)
     requests: int = _param(
@@ -389,9 +507,25 @@ def levels(concurrency: int, sweep: bool) -> list[int]:
     return [*out, concurrency]
 
 
+def est_decode(p: LlmDecodeParams) -> float:
+    warm = 3.0 if p.warmup else 0.0
+    per = sum(0.6 + p.max_tokens / max(10.0, 50.0 / math.sqrt(int(c))) for c in p.levels)
+    return round(3.0 + warm + per, 1)
+
+
+def est_prefill(p: LlmPrefillParams) -> float:
+    warm = 3.0 if p.warmup else 0.0
+    per = sum(PREFILL_CONTEXT_TOKENS[c] / 4000.0 + 0.5 for c in p.contexts)
+    return round(4.0 + warm + per, 1)
+
+
 def est_llm(p: LlmInferenceParams) -> float:
-    waves = sum(math.ceil(max(p.requests, c) / c) for c in levels(p.concurrency, p.sweep))
-    return 5.0 + waves * (0.5 + p.prompt_tokens / 2000 + p.max_tokens / 20)
+    streams = levels(p.concurrency, p.sweep)
+    waves = sum(math.ceil(max(p.requests, c) / c) for c in streams)
+    # Keep the batched estimate through 64K. For longer inputs, budget prefill throughput across
+    # all requests sharing the endpoint, even when their outputs decode concurrently.
+    prompts = sum(max(p.requests, c) for c in streams) if p.prompt_tokens > 65_536 else waves
+    return 5.0 + prompts * p.prompt_tokens / 2000 + waves * (0.5 + p.max_tokens / 20)
 
 
 def est_showcase(p: LlmShowcaseParams) -> float:
@@ -489,7 +623,10 @@ def bench_params(model: type[Params]) -> list[BenchParam]:
         ann = f.annotation
         choices = None
         if get_origin(ann) is Literal:
-            kind, choices = "enum", [str(a) for a in get_args(ann)]
+            args = get_args(ann)
+            if len(args) == 1:
+                continue  # fixed constant (enforced by validation, not user-toggleable)
+            kind, choices = "enum", [str(a) for a in args]
         elif get_origin(ann) is list:
             kind, choices = "multi", [str(a) for a in get_args(get_args(ann)[0])]
         else:
@@ -626,6 +763,43 @@ REGISTRY: dict[str, Bench] = {
             _impact("low", "low", False, "Heavy disk I/O; model loading or checkpointing will be slower."),
             StorageParams,
             est_storage,
+            gb10_rates=True,
+        ),
+        Bench(
+            "llm-decode",
+            "Decode benchmark",
+            "inference",
+            "Non-greedy Prose decode throughput across a concurrency ladder (e.g. x1, x2, x3, x4) with "
+            "distinct prose prompts, temperature 0.7–1.0, thinking always on, and an unmeasured "
+            "warm-up pass. Reports aggregate and per-stream decode tok/s, TTFT, completed streams, and "
+            "speculative-decoding acceptance when exposed.",
+            _impact(
+                "medium",
+                "medium",
+                True,
+                "Sends real requests to the chosen server; other users of that server will see slower "
+                "responses.",
+            ),
+            LlmDecodeParams,
+            est_decode,
+            gb10_rates=True,
+        ),
+        Bench(
+            "llm-prefill",
+            "Prefill benchmark",
+            "inference",
+            "Prompt prefill throughput across a context-length ladder (4k to 256k, capped to max_model_len). "
+            "Uses unique salted high-entropy prompts, excludes prefix cache hits, runs an unmeasured warm-up "
+            "plus request-overhead probe, and uses server prompt timing when exposed.",
+            _impact(
+                "medium",
+                "medium",
+                True,
+                "Sends long prompts to the chosen server; other users of that server will see slower "
+                "responses.",
+            ),
+            LlmPrefillParams,
+            est_prefill,
             gb10_rates=True,
         ),
         Bench(

@@ -120,6 +120,31 @@ port `E2E_FIRSTRUN_PORT`, default 9704, serving `web/dist`), because that demo's
 the console starts. `E2E_MIXED_PORT` (default 9703) is the mixed demo. Set all four variables when the
 defaults are taken.
 
+To check memory use across inference sweeps, saved capacity results, comparisons and alerts, run
+`cd web && npm run soak -- --inference --cycle 12 --out ../var/inference-soak`. This starts its own
+demo and Chromium session. The default test takes one hour of wall time, starts a simulated sweep
+every ten minutes and writes a CSV and an SVG. Use `--minutes` to change the duration.
+
+### Check the coding agent planner
+
+The [planner guide](docs/coding-agents.md) covers model sources, live memory and coding tests.
+The console owns fresh-load placement and the DeepSeek packed page calculation.
+The web app can also size an already allocated pool and score completed benchmark levels.
+Keep the two paths consistent when changing window limits, cache units, goal scoring or tie breaks.
+
+```sh
+(cd server && .venv/bin/pytest -q tests/test_{coding_capacity,deepseek_capacity,capacity_frontier,inference_workflow}.py)
+(cd web && npm test -- src/views/fit src/views/bench/coding)
+(cd web && npm run build && npm run e2e -- coding.spec.ts deepseek.spec.ts)
+```
+
+The browser tests use simulated servers and synthetic launch reports. For live testing, isolate the
+endpoint from other users and review the total prompt load. The console and agent enforce the client
+prompt ceiling advertised by that agent. A 0.5 client can send up to 65,536 input tokens.
+Upgrade the client for long prompts, per-request context, token sources and measured overlap.
+The optional recipe [capacity table](docs/serve-manifest.md#optional-capacity-profile) requires 0.6.0
+on all participants.
+
 ### Add a recorded platform from a tester's recording
 
 A tester attaches the `recording.tgz` that `sparkline-capture` writes

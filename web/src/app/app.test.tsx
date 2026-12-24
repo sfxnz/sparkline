@@ -119,6 +119,18 @@ describe('message dispatch', () => {
 });
 
 describe('CommandPalette', () => {
+  it('lets focus leave the search input before a shortcut removes the palette', () => {
+    const { container } = render(<Router hook={memoryLocation({ path: '/' }).hook}><CommandPalette /></Router>);
+    act(() => { useUi.getState().setPalette(true); });
+    const input = screen.getByRole('combobox', { name: /Search views/ });
+    expect(input).toHaveFocus();
+    const focusOut = vi.fn();
+    container.addEventListener('focusout', focusOut);
+    act(() => { useUi.getState().setPalette(false); });
+    expect(focusOut).toHaveBeenCalledOnce();
+    expect(input).not.toBeInTheDocument();
+  });
+
   it('is a combobox over a grouped listbox; filters fuzzily and runs with Enter', async () => {
     const user = userEvent.setup();
     useCluster.getState().setHello(cluster);
@@ -624,6 +636,44 @@ describe('Shell', () => {
       expect(scrollYValue).toBe(420);
     } finally {
       rafSpy.mockRestore();
+    }
+  });
+
+  it('measures rem changes without observing page growth, and tracks the toolbar only on desktop', () => {
+    useConnection.setState({ status: 'reconnecting', everLive: false });
+    useCluster.getState().setHello(cluster);
+    const active = new Set<Element>();
+    vi.stubGlobal('ResizeObserver', class {
+      private targets = new Set<Element>();
+      observe(el: Element) { this.targets.add(el); active.add(el); }
+      disconnect() { this.targets.forEach((el) => active.delete(el)); }
+    });
+    const origWidth = window.innerWidth;
+    const resize = (width: number) => {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: width });
+      act(() => { window.dispatchEvent(new Event('resize')); });
+    };
+    try {
+      resize(320);
+      const { container, unmount } = render(
+        <Router hook={memoryLocation({ path: '/' }).hook}>
+          <Shell />
+        </Router>,
+      );
+      const toolbar = container.querySelector('.toolbar');
+      expect(active).toContain(container.querySelector('.shell__rem-probe'));
+      expect(active).not.toContain(document.documentElement);
+      expect(active).not.toContain(toolbar);
+      resize(1440);
+      expect(active).toContain(toolbar);
+      resize(390);
+      expect(active).not.toContain(toolbar);
+      expect(document.documentElement.style.getPropertyValue('--toolbar-offset')).toBe('0px');
+      unmount();
+      expect(active.size).toBe(0);
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origWidth });
+      vi.unstubAllGlobals();
     }
   });
 

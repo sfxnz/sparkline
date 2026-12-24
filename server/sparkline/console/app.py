@@ -50,6 +50,7 @@ from .bench import AgentBackend, BenchError, BenchManager
 from .bench_routes import bench_router
 from .bench_store import BenchStore
 from .cluster import VERSION, Cluster
+from .coding_capacity import CapacityPlan, CapacityRequest, plan_capacity
 from .config import ConsoleConfig
 from .demo import FIRST_RUN_CALM_S, DemoSource, demo_history, first_run_script
 from .demo_bench import DemoBench, seed_history
@@ -70,7 +71,7 @@ from .http_client import AgentHttpClient, AgentHttpError, node_unreachable_probl
 from .hub import Hub
 from .nodes import AgentClient, NodeSource
 from .notify import Notifier, NotifierStopped
-from .onboarding import OnboardingStore
+from .onboarding import ChannelTests, GuideFacts, OnboardingStore
 from .prometheus import render
 from .recipes import GitHubCatalog, Origins, ServeError
 from .recommend import AgentRecs, DemoRecs, RecBackend, recommend_router
@@ -199,6 +200,8 @@ def create_app(
         onboarding = OnboardingStore.open(store, [n.id for n in cfg.nodes], t0)
     if store.bind_sessions_to_token(cfg.token):
         log.warning("The console token changed: signed out every existing session")
+    if store.bind_sessions_to_bench_token(cfg.bench_token):
+        log.warning("The benchmark token changed: signed out every bench-scoped session")
     hub = Hub()
     notifier = Notifier(cfg.notify)
     cluster = Cluster(
@@ -239,7 +242,9 @@ def create_app(
         agents, github = AgentServeBackend(cluster, cfg.agent_token), GitHubCatalog(cfg.recipe_owner, origins)
         serve = ServeManager(cluster, ServeStore(store.db), agents, github, bench)
     token = cfg.token.encode()
+    channel_tests = ChannelTests(store, cfg.notify, b"" if demo else token)
     metrics_token = cfg.metrics_token.encode()
+    bench_token = cfg.bench_token.encode()
     login_attempts: OrderedDict[str, deque[float]] = OrderedDict()
     agent_http = AgentHttpClient(cfg.agent_token)
     hf_http: dict[str, httpx.AsyncClient] = {}
@@ -368,21 +373,26 @@ def create_app(
             "Wait a minute and try again",
         )
 
-    def authenticate(conn: HTTPConnection) -> tuple[int, str | None]:
-        """(200 | 401 | 429, session id when signed in by cookie). Wrong bearer tokens count as attempts."""
+    def authenticate(conn: HTTPConnection) -> tuple[int, str | None, Literal["full", "bench"] | None]:
+        """(200 | 401 | 429, cookie session id, scope). Wrong bearer tokens count as attempts."""
         if not auth_enabled:
-            return 200, None
+            return 200, None, "full"
         h = conn.headers.get("authorization", "")
         if h[:7].lower() == "bearer ":
             if len(attempts(conn)) >= LOGIN_LIMIT:
-                return 429, None
-            if hmac.compare_digest(h[7:].strip().encode(), token):
-                return 200, None
+                return 429, None, None
+            sent = h[7:].strip().encode()
+            if token and hmac.compare_digest(sent, token):
+                return 200, None, "full"
+            if bench_token and hmac.compare_digest(sent, bench_token):
+                return 200, None, "bench"
             record_failed_attempt(conn)
         sid = conn.cookies.get(COOKIE)
-        if sid and store.session_valid(sid):
-            return 200, sid
-        return 401, None
+        if sid:
+            scope = store.session_scope(sid)
+            if scope in ("full", "bench"):
+                return 200, sid, cast(Literal["full", "bench"], scope)
+        return 401, None, None
 
     def check_origin(request: Request) -> None:
         if request.method not in ("GET", "HEAD", "OPTIONS") and not origin_ok(request.headers):
@@ -395,7 +405,27 @@ def create_app(
 
     async def require_auth(request: Request) -> None:
         check_origin(request)
-        status, _ = authenticate(request)
+        status, _, scope = authenticate(request)
+        if status == 429:
+            raise too_many()
+        if status != 200:
+            raise ProblemError(
+                401,
+                "Sign in required",
+                "No valid session or bearer token",
+                "Sign in with the token from /etc/sparkline/console.toml",
+            )
+        if scope != "full":
+            raise ProblemError(
+                403,
+                "Full console token required",
+                "This endpoint is not available to a benchmark-scoped token",
+                "Sign in with the full console token from /etc/sparkline/console.toml",
+            )
+
+    async def require_bench_auth(request: Request) -> None:
+        check_origin(request)
+        status, _, _ = authenticate(request)
         if status == 429:
             raise too_many()
         if status != 200:
@@ -407,6 +437,7 @@ def create_app(
             )
 
     Auth = [Depends(require_auth)]
+    BenchAuth = [Depends(require_bench_auth)]
 
     async def require_scrape_auth(request: Request) -> None:
         """GET /metrics: the metrics token, tried under the same attempt limit, or whatever opens the API."""
@@ -429,8 +460,13 @@ def create_app(
         if len(attempts(request)) >= LOGIN_LIMIT:
             raise too_many()
         if not auth_enabled:
-            return {"ok": True, "auth_required": False}
-        if not hmac.compare_digest(body.token.encode(), token):
+            return {"ok": True, "auth_required": False, "scope": "full"}
+        sent = body.token.encode()
+        if token and hmac.compare_digest(sent, token):
+            scope: Literal["full", "bench"] = "full"
+        elif bench_token and hmac.compare_digest(sent, bench_token):
+            scope = "bench"
+        else:
             record_failed_attempt(request)
             raise ProblemError(
                 401,
@@ -440,17 +476,18 @@ def create_app(
             )
         response.set_cookie(
             COOKIE,
-            store.create_session(),
+            store.create_session(scope=scope),
             max_age=SESSION_TTL_S,
             httponly=True,
             samesite="strict",
             path="/",
             secure=request.url.scheme == "https",
         )
-        onboarding.signed_in(time.time())
-        return {"ok": True, "auth_required": True}
+        if scope == "full":
+            onboarding.signed_in(time.time())
+        return {"ok": True, "auth_required": True, "scope": scope}
 
-    @app.post("/api/v1/auth/logout", dependencies=Auth)
+    @app.post("/api/v1/auth/logout", dependencies=BenchAuth)
     async def logout(request: Request, response: Response) -> dict:
         sid = request.cookies.get(COOKIE)
         if sid:
@@ -464,7 +501,7 @@ def create_app(
     @app.get("/api/v1/auth/me")
     async def me(request: Request) -> dict:
         """Always 200 (a signed-out first load is not an error in the browser console), except 429."""
-        status, _ = authenticate(request)
+        status, _, scope = authenticate(request)
         if status == 429:
             raise too_many()
         return {
@@ -472,6 +509,7 @@ def create_app(
             "auth_required": auth_enabled,
             "demo": demo,
             "first_run": auth_enabled and onboarding.row.started is None,  # nobody has signed in here yet
+            "scope": scope,
         }
 
     # -- cluster / nodes ----------------------------------------------------------------------------
@@ -490,7 +528,7 @@ def create_app(
         if (problem := node_unreachable_problem(src)) is not None:
             raise ProblemError(503, "", problem=problem)
 
-    @app.get("/api/v1/cluster", dependencies=Auth)
+    @app.get("/api/v1/cluster", dependencies=BenchAuth)
     async def get_cluster() -> ClusterState:
         return cluster.cluster_state()
 
@@ -501,7 +539,7 @@ def create_app(
         return src.state
 
     # -- history / live -----------------------------------------------------------------------------
-    @app.get("/api/v1/history", dependencies=Auth)
+    @app.get("/api/v1/history", dependencies=BenchAuth)
     async def history(
         node: str,
         keys: str = "",
@@ -563,7 +601,7 @@ def create_app(
             )
         return r.json()
 
-    @app.get("/api/v1/live", dependencies=Auth)
+    @app.get("/api/v1/live", dependencies=BenchAuth)
     async def live(
         node: str, seconds: Annotated[float, Query(gt=0, le=900)] = 900, keys: str = ""
     ) -> Response:
@@ -591,7 +629,7 @@ def create_app(
     @app.put("/api/v1/alerts/rules", dependencies=Auth)
     async def put_rules(rules: list[AlertRule]) -> list[AlertRule]:
         try:
-            validate_rules(rules)
+            validate_rules(rules, existing=cluster.alerts.rules)
         except (ValueError, OverflowError) as e:
             raise ProblemError(422, "Invalid alert rules", str(e), "Fix the rule and save again") from None
         cluster.update_rules(rules)
@@ -607,8 +645,10 @@ def create_app(
         limit: Annotated[int, Query(ge=1, le=1000)] = 200,
         node: str | None = None,
         severity: SeverityT | None = None,
+        include_open: bool = False,
     ) -> list[Event]:
-        return store.list_events(since, limit, node, severity)
+        """Return the most recent matching events, optionally adding older matching open alerts."""
+        return store.list_events(since, limit, node, severity, include_open=include_open)
 
     @app.post("/api/v1/events/{event_id}/ack", dependencies=Auth)
     async def ack(event_id: int) -> Event:
@@ -636,6 +676,16 @@ def create_app(
     async def put_onboarding(patch: OnboardingPatch) -> Onboarding:
         return cluster.update_onboarding(patch)
 
+    @app.get("/api/v1/onboarding/facts", dependencies=Auth)
+    async def guide_facts() -> GuideFacts:
+        success, baseline = bench_store.guide_runs()
+        return GuideFacts(
+            notify_channels=len(cfg.notify),
+            tested_channels=len(channel_tests.tested),
+            success_id=success,
+            baseline_id=baseline,
+        )
+
     # -- notifications --------------------------------------------------------------------------------
     @app.get("/api/v1/notify/channels", dependencies=Auth)
     async def notify_channels() -> list[NotifyChannelStatus]:
@@ -645,7 +695,10 @@ def create_app(
     async def notify_test(name: str) -> NotifyChannelStatus:
         """A test that could not be delivered is still 200: the outcome is the row's ``last``."""
         try:
-            return await notifier.test(name)
+            status = await notifier.test(name)
+            if status.last and status.last.test and channel_tests.record(name, status.last.ok):
+                hub.broadcast({"type": "guide_changed"})
+            return status
         except KeyError:
             raise ProblemError(
                 404,
@@ -659,7 +712,7 @@ def create_app(
     # -- live stream ----------------------------------------------------------------------------------
     @app.websocket("/api/v1/stream")
     async def stream(ws: WebSocket) -> None:
-        status, sid = authenticate(ws) if origin_ok(ws.headers) else (403, None)
+        status, sid, _ = authenticate(ws) if origin_ok(ws.headers) else (403, None, None)
         if status != 200:
             await ws.close(code=1008)
             return
@@ -717,11 +770,22 @@ def create_app(
 
     @app.post("/api/v1/fit/estimate", dependencies=Auth)
     async def fit_estimate(body: FitRequest) -> FitResponse:
-        est = estimate(body.facts, body.context_tokens, body.kv_dtype)
-        fits = [node_fit(src.state, src.latest_sample(), est) for src in cluster.sources.values()]
+        est = estimate(body.facts, body.context_tokens, body.kv_dtype, streams=body.streams)
+        now = time.monotonic()
+        fits = [node_fit(src, now, cluster.settings.stale_after_s, est) for src in cluster.sources.values()]
         return FitResponse(estimate=est, nodes=fits)
 
-    app.include_router(bench_router(bench, Auth))
+    @app.post("/api/v1/fit/plan", dependencies=Auth)
+    async def fit_plan(body: CapacityRequest) -> CapacityPlan:
+        busy = bench.workload.serve_taken()
+        return plan_capacity(
+            body,
+            cluster.sources.values(),
+            cluster.settings.stale_after_s,
+            occupied={node: problem.message for node, problem in busy.items()},
+        )
+
+    app.include_router(bench_router(bench, BenchAuth, Auth))
     recs: RecBackend = DemoRecs(cluster) if demo else AgentRecs(cluster, agent_http)
     app.include_router(recommend_router(cluster, recs, Auth))
     app.include_router(serve_router(serve, Auth))

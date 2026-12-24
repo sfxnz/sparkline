@@ -3,13 +3,11 @@
 // To add a feature to the guide, add one object to GUIDE_ITEMS and nothing else: the panel, the one-line strip, the
 // sidebar count and the phone chip all draw from this table. A group with no rows is not drawn.
 //
-// One rule says what is done, for every row: the person has opened it, or the cluster's own state shows it (a
-// channel exists, a server was found, a run exists). So a row never stays unticked after the person has been to its
-// page, and it is ticked on arrival where the cluster already has the thing. The one exception is marked `stateOnly`.
-import { Bell, BookOpen, ChartLine, Gauge, Layers, Lightbulb, Scale, Server, type LucideIcon } from 'lucide-react';
+// Opening an exploratory row completes it. Setup tasks marked stateOnly need evidence from the console.
+import { Bell, BookOpen, ChartLine, Gauge, Layers, Lightbulb, Scale, Server, Star, type LucideIcon } from 'lucide-react';
 import { paths } from '../../app/routes';
 import { isNewNode, needsSetup } from '../../lib/onboarding';
-import type { NodeState } from '../../lib/types';
+import type { GuideFacts, NodeState } from '../../lib/types';
 import { listNodes } from '../shared/live';
 
 /** What the rows are derived from. Every field is something the console or a node reported: nothing here is stored
@@ -18,10 +16,8 @@ export interface GuideContext {
   nodes: readonly Pick<NodeState, 'node_id' | 'status' | 'first_seen'>[];
   /** Model servers the agents found: the node and the name the node's card gives it (its model, or its port). */
   servers: readonly { node: string; name: string }[];
-  /** Notification channels configured on the console. null: not known yet. */
-  notifyChannels: number | null;
-  /** Benchmark runs stored on the console. null: not known yet. */
-  benchRuns: number | null;
+  /** Accepted notification tests and saved benchmark outcomes. null while loading. */
+  facts: GuideFacts | null;
   /** Ids of the rows the person has opened. */
   seen: ReadonlySet<string>;
 }
@@ -29,7 +25,7 @@ export interface GuideContext {
 /** What a row asks of the person. Drawn in this order. */
 export const GUIDE_GROUPS = [
   { id: 'setup', label: 'Set up' },
-  { id: 'on', label: 'Already on' },
+  { id: 'measure', label: 'Measure' },
   { id: 'try', label: 'Try it' },
 ] as const;
 export type GuideGroup = (typeof GUIDE_GROUPS)[number]['id'];
@@ -84,14 +80,19 @@ export const GUIDE_ITEMS: readonly GuideItem[] = [
     group: 'setup',
     title: 'Alerts on your phone',
     icon: Bell,
-    done: ({ notifyChannels }) => (notifyChannels ?? 0) > 0,
-    tag: ({ notifyChannels }) => (notifyChannels ? `${String(notifyChannels)} ${notifyChannels === 1 ? 'channel' : 'channels'}` : null),
-    blurb: 'ntfy, Discord, Slack or a webhook when a node overheats or drops off.',
+    stateOnly: true,
+    done: ({ facts }) => !!facts?.tested_channels,
+    tag: ({ facts }) => facts?.tested_channels ? `${facts.tested_channels} tested` : null,
+    blurb: ({ facts }) => facts?.tested_channels
+      ? 'A channel accepted a test notification. Open its latest delivery status.'
+      : facts?.notify_channels
+        ? 'Select Send test on a channel. This step completes when the channel accepts it.'
+        : 'Add ntfy, Discord, Slack or a webhook, then send a test notification.',
     to: () => `${paths.alerts}#notifications`,
   },
   {
     id: 'model-servers',
-    group: 'on',
+    group: 'measure',
     title: 'Model servers',
     icon: Layers,
     done: ({ servers }) => servers.length > 0,
@@ -110,7 +111,7 @@ export const GUIDE_ITEMS: readonly GuideItem[] = [
   },
   {
     id: 'prometheus',
-    group: 'on',
+    group: 'setup',
     title: 'Prometheus export',
     icon: ChartLine,
     blurb: 'Every reading is already at `/metrics`. Point Prometheus or Grafana at it.',
@@ -118,12 +119,30 @@ export const GUIDE_ITEMS: readonly GuideItem[] = [
   },
   {
     id: 'benchmarks',
-    group: 'try',
+    group: 'measure',
     title: 'Benchmarks',
     icon: Gauge,
-    done: ({ benchRuns }) => (benchRuns ?? 0) > 0,
-    blurb: 'Measure tokens per second on a node and compare runs side by side.',
+    stateOnly: true,
+    done: ({ facts }) => !!facts?.success_id,
+    blurb: ({ facts }) => facts?.success_id
+      ? 'A benchmark succeeded. Compare results or run another test.'
+      : 'Complete a benchmark. Try LLM inference to measure response times and speed.',
     to: () => paths.benchmarks,
+  },
+  {
+    id: 'baseline',
+    group: 'measure',
+    title: 'Save a baseline',
+    icon: Star,
+    stateOnly: true,
+    done: ({ facts }) => !!facts?.baseline_id,
+    blurb: ({ facts }) => facts?.baseline_id
+      ? 'Review your saved baseline. Sparkline checks comparable runs for regressions.'
+      : 'Open a successful result and choose Set as baseline to catch slowdowns.',
+    to: ({ facts }) => {
+      const id = facts?.baseline_id ?? facts?.success_id;
+      return id ? `${paths.benchmarks}/runs/${encodeURIComponent(id)}#benchmark-results` : paths.benchmarks;
+    },
   },
   {
     id: 'fit',
@@ -160,11 +179,13 @@ export interface GuideRow {
 }
 
 export function guideRow(item: GuideItem, ctx: GuideContext): GuideRow {
+  const visited = ctx.seen.has(item.id);
+  const done = (item.done?.(ctx) ?? false) || (!item.stateOnly && visited);
   return {
     item,
-    done: (item.done?.(ctx) ?? false) || (!item.stateOnly && ctx.seen.has(item.id)),
+    done,
     blurb: typeof item.blurb === 'function' ? item.blurb(ctx) : item.blurb,
-    tag: item.tag?.(ctx) ?? null,
+    tag: item.tag?.(ctx) ?? (visited && !done ? 'Opened' : null),
     to: item.to(ctx),
   };
 }
@@ -181,12 +202,14 @@ export interface Guide {
   rows: GuideRow[];
   done: number;
   total: number;
-  /** The first row not done, in the order drawn. null: everything is done. */
+  /** Prefer unexplored steps to asking for the same optional setup action repeatedly. */
   next: GuideRow | null;
 }
 
 export function buildGuide(ctx: GuideContext, items: readonly GuideItem[] = GUIDE_ITEMS): Guide {
   const sections = GUIDE_GROUPS.map((g) => ({ ...g, rows: items.filter((i) => i.group === g.id).map((i) => guideRow(i, ctx)) })).filter((s) => s.rows.length > 0);
   const rows = sections.flatMap((s) => s.rows);
-  return { sections, rows, done: rows.filter((r) => r.done).length, total: rows.length, next: rows.find((r) => !r.done) ?? null };
+  const todo = rows.filter((r) => !r.done);
+  const next = todo.find((r) => !ctx.seen.has(r.item.id)) ?? todo[0] ?? null;
+  return { sections, rows, done: rows.length - todo.length, total: rows.length, next };
 }

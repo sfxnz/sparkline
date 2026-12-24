@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, problemOf } from '../../lib/api';
 import type { Event, Problem } from '../../lib/types';
-import { mergeEvent, useEvents } from '../../store/events';
+import { eventsWithOpen, mergeEvent, useEvents } from '../../store/events';
 
-const current = (id: number) => useEvents.getState().events.find((e) => e.id === id);
+const current = (id: number) => eventsWithOpen(useEvents.getState()).find((e) => e.id === id);
 
 /**
  * Acknowledge with optimistic UI: the store flips to acked immediately; on failure it rolls back to the prior
@@ -32,15 +32,17 @@ export function useAck() {
 
   const ack = useCallback(async (e: Event) => {
     if (inFlight.current.has(e.id)) return;
+    const before = current(e.id);
+    if (!before) return;
     inFlight.current.add(e.id);
     dismiss(e.id);
-    const before = current(e.id) ?? e;
     const prevAcked = before.acked;
     useEvents.getState().upsert({ ...before, acked: true });
     try {
       const updated = await api.ack(e.id);
       const now = current(e.id);
-      useEvents.getState().upsert(now ? mergeEvent(now, updated) : updated);
+      // A recovery can remove an older alert entirely while the ack is in flight.
+      if (now) useEvents.getState().upsert(mergeEvent(now, updated));
     } catch (err) {
       const now = current(e.id);
       if (now) useEvents.getState().upsert({ ...now, acked: prevAcked });

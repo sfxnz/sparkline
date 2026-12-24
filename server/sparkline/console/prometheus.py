@@ -13,7 +13,7 @@ from collections.abc import Iterable
 from functools import lru_cache
 from typing import NamedTuple
 
-from ..common.metrics import GPU_TOTALS, flatten
+from ..common.metrics import GPU_TOTALS, current_model_servers, flatten
 from ..common.schema import NodeState, Sample
 from .alerts import Unit, unit_of
 
@@ -32,6 +32,9 @@ BASE_UNITS: dict[Unit, BaseUnit] = {
     "mbit_s": BaseUnit("_bytes_per_second"),
     "mbyte_s": BaseUnit("_bytes_per_second"),
     "kwh": BaseUnit("_joules_total"),
+    "ms": BaseUnit("_seconds"),  # TTFT is in seconds on the wire
+    "requests": BaseUnit("_requests_waiting"),
+    "failures_per_s": BaseUnit("_failures_per_second"),
     "plain": BaseUnit(""),
 }
 
@@ -139,6 +142,10 @@ EXPORTED: dict[str, Family] = {
     "llm.{port}.preempt_per_s": Family(
         "sparkline_model_server_preemptions_per_second", "Requests preempted per second."
     ),
+    "llm.{port}.failures_per_s": Family(
+        "sparkline_model_server_failures_per_second",
+        "Requests finished with a server error per second over the last 10 s.",
+    ),
     "llm.{port}.ttft_p50_s": Family(
         "sparkline_model_server_time_to_first_token_p50_seconds",
         "Median time to first token over the last 60 s.",
@@ -229,7 +236,11 @@ def render(nodes: Iterable[NodeState], samples: Iterable[Sample]) -> str:
             if hit := _match(key):
                 rule, labels = hit
                 add(rule.family, node + labels, value * rule.scale)
-        for srv in s.llm or []:
+        for srv in current_model_servers(s):
+            if srv.state in ("down", "loading"):
+                # This port is tracked, but its last model list may no longer be current.
+                add(MODEL_SERVER_INFO, (*node, ("port", srv.port)), 1.0)
+                continue
             server = (*node, ("port", srv.port), ("software", srv.software), ("version", srv.version))
             models: list[str | None] = list(dict.fromkeys(m.name for m in srv.models))
             for model in models or [None]:

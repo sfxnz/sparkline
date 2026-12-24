@@ -5,12 +5,14 @@ import type { ConsoleSettings, NodeInfo } from '../../lib/types';
 import { useCluster } from '../../store/cluster';
 import { liveStore } from '../../store/live';
 import { run } from './fixtures';
-import type { ChartSeries } from './RunChart';
+import type { ChartSeries, Marker } from './RunChart';
 import { RunTelemetry } from './RunTelemetry';
 
 interface Shown {
   title: string;
   series: readonly ChartSeries[];
+  xRange: readonly [number, number];
+  markers: readonly Marker[];
   loading?: boolean;
 }
 const shown = new Map<string, Shown>();
@@ -56,6 +58,75 @@ const hello = () => {
     });
   });
 };
+
+it('skips chart renders between ETA steps and updates all four axes when the projection changes', () => {
+  vi.useFakeTimers({ now: (T0 + 30) * 1000 });
+  try {
+    const snapshot = (progress: number) => {
+      const live = run({
+        id: 'inference', status: 'running', bench_id: 'llm-inference', nodes: ['spark1'],
+        gpu_index: { spark1: 0 }, progress, started_ts: T0, finished_ts: null,
+      });
+      return <RunTelemetry run={live} category="compute" estimate={60} />;
+    };
+    const view = render(snapshot(0.5));
+    const initial = shown.get('GPU utilisation');
+    expect(initial?.xRange).toEqual([T0 - 30, T0 + 70]);
+    shown.clear();
+    view.rerender(snapshot(0.51));
+    expect(shown.size).toBe(0);
+    view.rerender(snapshot(0.75));
+    expect(shown.size).toBe(4);
+    for (const chart of shown.values()) expect(chart.xRange).toEqual([T0 - 30, T0 + 50]);
+    expect(shown.get('GPU utilisation')?.series).toBe(initial?.series);
+    view.unmount();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('refreshes telemetry on the sample clock and target changes, independent of stream progress', () => {
+  vi.useFakeTimers();
+  try {
+    const live = (progress: number, gpu = 0) => run({
+      id: 'inference', status: 'running', bench_id: 'llm-inference', nodes: ['spark1'],
+      gpu_index: { spark1: gpu }, progress, started_ts: T0, finished_ts: null,
+    });
+    const series = () => shown.get('GPU utilisation')?.series;
+    const view = render(<RunTelemetry run={live(0.1)} category="compute" expected={60} />);
+    const initial = series();
+    expect(initial?.[0]?.label).toBe('spark1');
+    view.rerender(<RunTelemetry run={live(0.2)} category="compute" expected={60} />);
+    expect(series()).toBe(initial);
+    act(() => { vi.advanceTimersByTime(1100); });
+    const tick = series();
+    expect(tick).not.toBe(initial);
+    view.rerender(<RunTelemetry run={live(0.3, 1)} category="compute" expected={60} />);
+    expect(series()).not.toBe(tick);
+    view.unmount();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('updates markers when a queued run starts and switches to recorded telemetry on completion', () => {
+  const queued = run({ id: 'inference', status: 'queued', bench_id: 'llm-inference', created_ts: T0, started_ts: null, finished_ts: null });
+  const chart = () => shown.get('GPU utilisation');
+  const view = render(<RunTelemetry run={queued} category="compute" expected={60} />);
+  const samples = chart()?.series;
+  expect(chart()?.markers).toEqual([]);
+
+  const live = run({ ...queued, status: 'running', started_ts: T0 });
+  view.rerender(<RunTelemetry run={live} category="compute" expected={60} />);
+  expect(chart()?.series).toBe(samples);
+  expect(chart()?.markers).toEqual([{ ts: T0, label: 'Start' }]);
+
+  const done = run({ ...live, status: 'succeeded', finished_ts: T0 + 60, series: { 'telemetry.spark1.util': [4, 90] } });
+  view.rerender(<RunTelemetry run={done} category="compute" expected={60} />);
+  expect(chart()?.markers).toEqual([{ ts: T0, label: 'Start' }, { ts: T0 + 60, label: 'Done' }]);
+  expect(chart()?.series[0]?.values).toEqual([4, 90]);
+  expect(asked).toHaveLength(0);
+});
 
 describe('telemetry of a finished run opened before the console has sent its nodes', () => {
   const fio = run({ id: 'fio', bench_id: 'storage-fio', nodes: ['spark1'], started_ts: T0, finished_ts: T0 + 60 });

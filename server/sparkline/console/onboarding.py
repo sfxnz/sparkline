@@ -4,16 +4,55 @@ and when each node first answered. The one owner of the kv rows ``onboarding`` a
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Iterable
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 
 from ..common.schema import Onboarding, OnboardingPatch
+from .notify import NotifyConfig
 from .store import TOKEN_FP_KEY, Store
 
 ONBOARDING_KEY = "onboarding"
 FIRST_SEEN_KEY = "node_first_seen"
 _FIRST_SEEN = TypeAdapter(dict[str, float])
+_TESTED = TypeAdapter(dict[str, str])
+_TESTED_KEY = "onboarding_tested_channels"
+
+
+class GuideFacts(BaseModel):
+    """Read-only outcomes, separate from the list of pages a browser says it opened."""
+
+    notify_channels: int
+    tested_channels: int
+    success_id: str | None
+    baseline_id: str | None
+
+
+class ChannelTests:
+    """Remember only the latest test result for each currently configured destination."""
+
+    def __init__(self, store: Store, channels: Iterable[NotifyConfig], token: bytes):
+        self.store = store
+        key = token or secrets.token_bytes()  # A demo starts fresh on every launch.
+        self.keys = {c.name: c.endpoint().test_identity(c.kind, key) for c in channels}
+        saved = store.kv_read(_TESTED_KEY, _TESTED.validate_python) or {}
+        self.tested = {name: value for name, value in saved.items() if self.keys.get(name) == value}
+        if saved != self.tested:
+            store.kv_set(_TESTED_KEY, self.tested)
+
+    def record(self, name: str, ok: bool) -> bool:
+        """Return whether a guide needs to refresh."""
+        if (name in self.tested) == ok:
+            return False
+        updated = self.tested.copy()
+        if ok:
+            updated[name] = self.keys[name]
+        else:
+            del updated[name]
+        self.store.kv_set(_TESTED_KEY, updated)
+        self.tested = updated
+        return True
 
 
 def merge(row: Onboarding, patch: OnboardingPatch, now: float) -> Onboarding:

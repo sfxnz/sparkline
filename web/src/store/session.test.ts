@@ -1,7 +1,9 @@
-import type { BenchRun, ClusterState } from '../lib/types';
+import type { BenchRun, ClusterState, Event } from '../lib/types';
+import { api } from '../lib/api';
 import { useBench } from './bench';
 import { useConnection } from './connection';
-import { AUTH_CHANNEL_NAME, checkAuth, dispatch, retryConnection, startSession, stopSession } from './session';
+import { MAX_EVENTS, useEvents } from './events';
+import { AUTH_CHANNEL_NAME, checkAuth, dispatch, loadEvents, retryConnection, startSession, stopSession, useAuthInfo } from './session';
 
 const reply = (status: number, body: unknown = {}) =>
   vi.fn(() => Promise.resolve(new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })));
@@ -23,6 +25,80 @@ describe('checkAuth', () => {
     expect(await checkAuth()).toBe('server');
     vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new TypeError('Failed to fetch'))));
     expect(await checkAuth()).toBe('unreachable');
+  });
+
+  it('records bench scope from /auth/me and skips restricted /api/v1/events fetches', async () => {
+    vi.stubGlobal('fetch', reply(200, { authenticated: true, auth_required: true, demo: false, scope: 'bench' }));
+    expect(await checkAuth()).toBe('ok');
+    expect(useAuthInfo.getState().scope).toBe('bench');
+    const eventsSpy = vi.spyOn(api, 'events');
+    await loadEvents();
+    expect(eventsSpy).not.toHaveBeenCalled();
+    useAuthInfo.setState({ firstRun: false, scope: null });
+    eventsSpy.mockRestore();
+  });
+});
+
+describe('event history on reconnect', () => {
+  const open: Event = {
+    id: 1, ts: 1, title: 'Model queue', detail: '', metric: 'llm.8000.waiting', node_id: 'spark2',
+    severity: 'critical', kind: 'alert', rule_id: 'queue', value: 3, acked: false, resolved_ts: null,
+  };
+  const latest = Array.from({ length: MAX_EVENTS }, (_, i): Event => ({ ...open, id: 100 + i, ts: 100 + i, kind: 'bench', severity: 'info' }));
+  afterEach(() => {
+    stopSession();
+    useEvents.getState().replace([]);
+    useEvents.setState({ load: { status: 'idle' } });
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('loads the newest events and all open alerts together, then drops a recovery missed offline', async () => {
+    const fetch = reply(200, [...latest, open]);
+    vi.stubGlobal('fetch', fetch);
+    await loadEvents();
+    expect(fetch).toHaveBeenCalledWith('/api/v1/events?limit=500&include_open=true', expect.anything());
+    expect(useEvents.getState().events).toHaveLength(MAX_EVENTS);
+    expect(useEvents.getState().olderOpen).toEqual([open]);
+    vi.stubGlobal('fetch', reply(200, latest));
+    await loadEvents();
+    expect(useEvents.getState().olderOpen).toEqual([]);
+  });
+
+  it('rejects superseded snapshots without losing resolutions during the newer load', async () => {
+    let first: (rows: Event[]) => void = () => undefined;
+    let second: (rows: Event[]) => void = () => undefined;
+    vi.spyOn(api, 'events')
+      .mockReturnValueOnce(new Promise((r) => { first = r; }))
+      .mockReturnValueOnce(new Promise((r) => { second = r; }));
+    useEvents.getState().replace([...latest, open]);
+    const previous = loadEvents();
+    const current = loadEvents();
+    dispatch({ type: 'event', event: { ...open, resolved_ts: 700 } });
+    first([open]);
+    await previous;
+    expect(useEvents.getState().events).toHaveLength(MAX_EVENTS);
+    second([...latest, open]);
+    await current;
+    expect(useEvents.getState().olderOpen).toEqual([]);
+    expect(useEvents.getState().load.status).toBe('ready');
+  });
+
+  it('retains alerts through a failed refresh and ignores a snapshot completed after sign out', async () => {
+    let finish: (rows: Event[]) => void = () => undefined;
+    vi.spyOn(api, 'events')
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockReturnValueOnce(new Promise((r) => { finish = r; }));
+    useEvents.getState().replace([...latest, open]);
+    useEvents.setState({ load: { status: 'ready' } });
+    await loadEvents();
+    expect(useEvents.getState().load.status).toBe('ready');
+    expect(useEvents.getState().olderOpen).toEqual([open]);
+    const pending = loadEvents();
+    stopSession();
+    finish([]);
+    await pending;
+    expect(useEvents.getState().olderOpen).toEqual([open]);
   });
 });
 

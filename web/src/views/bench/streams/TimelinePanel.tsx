@@ -9,7 +9,7 @@ import { SegmentedControl } from '../../../design/components/SegmentedControl';
 import { Table, type Column } from '../../../design/components/Table';
 import { Tooltip } from '../../../design/components/Tooltip';
 import { valueWithUnit } from '../model';
-import { formatTokS, laneHeight, lanesOf, niceTicks, requestRate, requestText, slotLabel, type LevelTimeline, type TimelineRequest } from './model';
+import { formatRequestRate, laneHeight, lanesOf, niceTicks, requestRate, requestText, slotLabel, type LevelTimeline, type TimelineRequest } from './model';
 import { useWidth } from './useWidth';
 
 const GUTTER = 40;
@@ -157,7 +157,7 @@ const REQUEST_COLUMNS: readonly Column<TimelineRequest>[] = [
   { id: 'ttft', header: 'TTFT', align: 'end', sortValue: (r) => (r.first === null ? null : r.first - r.sent), render: (r) => <span className="num">{r.first === null ? '—' : valueWithUnit((r.first - r.sent) * 1000, 'ms')}</span> },
   { id: 'dur', header: 'Duration', align: 'end', sortValue: (r) => r.end - r.sent, render: (r) => <span className="num">{valueWithUnit(r.end - r.sent, 's')}</span> },
   { id: 'tokens', header: 'Tokens', align: 'end', sortValue: (r) => r.tokens, render: (r) => <span className="num">{r.tokens}</span> },
-  { id: 'rate', header: 'Decode tok/s', align: 'end', sortValue: requestRate, render: (r) => <span className="num">{formatTokS(requestRate(r))}</span> },
+  { id: 'rate', header: 'Decode tok/s', align: 'end', sortValue: requestRate, render: (r) => <span className="num">{formatRequestRate(r) ?? '—'}</span> },
   { id: 'ok', header: 'Result', sortValue: (r) => (r.ok ? 1 : 0), render: (r) => (r.ok ? 'Finished' : <span className="tone-crit strm-failed-cell">Failed</span>) },
 ];
 
@@ -183,6 +183,7 @@ export function TimelinePanel({ timelines, actions }: { timelines: readonly Leve
   if (!t) return null;
   const span = Math.max(...t.requests.map((r) => r.end), 0);
   const failed = t.requests.some((r) => !r.ok);
+  const estimated = t.requests.some((r) => r.decode_tok_s === undefined && requestRate(r) !== null);
   return (
     <Panel
       title="Stream timeline"
@@ -214,6 +215,7 @@ export function TimelinePanel({ timelines, actions }: { timelines: readonly Leve
           <li className="strm-legend__x">Seconds since the level started</li>
         </ul>
         <Lanes key={t.level} t={t} />
+        {estimated ? <p className="strm-note">≈ marks estimates from the first token until the request ended. This can include time after the last token.</p> : null}
         {t.truncated ? <p className="strm-note">Shows the first {t.requests.length} requests of this level; the payload keeps no more.</p> : null}
         {table ? <RequestsTable t={t} /> : null}
       </div>

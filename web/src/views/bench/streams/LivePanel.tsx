@@ -3,7 +3,6 @@
 // so the panel never opens as an empty box. Level changes are announced once; nothing else is.
 import { Check, CircleX, LoaderCircle } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { AnimatedNumber } from '../../../design/components/AnimatedNumber';
 import { announce } from '../../../design/components/LiveAnnouncer';
 import { Panel } from '../../../design/components/Panel';
 import { SegmentedControl } from '../../../design/components/SegmentedControl';
@@ -31,7 +30,6 @@ import {
 import { SkeletonCard, StreamCard, StreamDialog } from './StreamCard';
 import './streams.css';
 
-const tokS = (n: number) => formatTokS(n);
 const toneClass = (state: CardState) => (STATE_LOOK[state].tone === 'accent' ? 'strm-tone-accent' : `tone-${STATE_LOOK[state].tone}`);
 const tokSText = (n: number) => `${formatTokS(n)} tok/s`;
 const msParts: Formatter = (n, unit) => (unit === 's' || (!unit && n >= 1000) ? { value: formatValue(n / 1000), unit: 's' } : { value: formatValue(n), unit: 'ms' });
@@ -67,6 +65,8 @@ export function LivePanel({ snap, requests, actions, modelled = null }: { snap: 
 
   const n = snap.streams.length;
   const density = densityFor(n, choice);
+  // Large grids stay on the measured feed cadence even if the viewer switches to multi-line cards.
+  const snapshotOnly = n > 8 || density === 'compact';
   const sweeping = snap.levels.length > 1;
   const levelText = `Level ${snap.level_index + 1} of ${snap.levels.length}`;
 
@@ -96,7 +96,7 @@ export function LivePanel({ snap, requests, actions, modelled = null }: { snap: 
         <StatRow snap={snap} />
         <Grid density={density} count={n} label={`Streams: ${countsText(stateCounts(snap.streams))}`}>
           {snap.streams.map((s) => (
-            <StreamCard key={s.slot} stream={s} text={texts.get(s.slot)} state={cardState(s, true)} density={density} requests={snap.requests} showcase={snap.showcase} live onOpen={setOpen} />
+            <StreamCard key={s.slot} stream={s} text={texts.get(s.slot)} state={cardState(s, true)} density={density} snapshotOnly={snapshotOnly} requests={snap.requests} showcase={snap.showcase} live onOpen={setOpen} />
           ))}
         </Grid>
       </div>
@@ -177,6 +177,7 @@ function DotMatrix({ streams }: { streams: readonly Stream[] }) {
   );
 }
 
+/** Show each sample immediately so counts and rates agree with the dots and cards. */
 function StatRow({ snap }: { snap: LiveSnapshot }) {
   const counts = stateCounts(snap.streams);
   const active = counts.wait + counts.decode;
@@ -193,7 +194,7 @@ function StatRow({ snap }: { snap: LiveSnapshot }) {
         <div className="strm-hero__text">
           <span className="strm-hero__label">Aggregate output</span>
           <span className="strm-hero__value">
-            <AnimatedNumber value={snap.tok_s} format={tokS} className="strm-hero__num" />
+            <span className="num strm-hero__num">{formatTokS(snap.tok_s)}</span>
             <span className="strm-hero__unit">tok/s</span>
           </span>
           <span className="strm-hero__foot">{snap.showcase ? 'Sum of the decoding streams' : 'All streams over the last 2 s'}{peak > 0 ? ` · peak ${formatTokS(peak)}` : ''}</span>
@@ -202,8 +203,9 @@ function StatRow({ snap }: { snap: LiveSnapshot }) {
           {hist.length > 1 ? <Sparkline label={sweeping ? 'Aggregate output this level' : 'Aggregate output'} values={hist} format={tokSText} height={48} min={0} /> : null}
         </div>
       </div>
-      <Stat label="Active streams" value={active} format={activeParts} footer={<DotMatrix streams={snap.streams} />} />
+      <Stat instant label="Active streams" value={active} format={activeParts} footer={<DotMatrix streams={snap.streams} />} />
       <Stat
+        instant
         label="Requests done"
         value={snap.done}
         format={requestParts}
@@ -216,8 +218,8 @@ function StatRow({ snap }: { snap: LiveSnapshot }) {
           ) : sweeping ? 'This level' : 'None failed'
         }
       />
-      <Stat label="Time to first token" value={snap.ttft_p50_ms} format={msParts} footer={sweeping ? 'Median this level' : 'Median so far'} />
-      {server ? <Stat label="Server tok/s" value={snap.server_tok_s} format={tokSParts} footer="The server’s own count" /> : null}
+      <Stat instant label="Time to first token" value={snap.ttft_p50_ms} format={msParts} footer={sweeping ? 'Median this level' : 'Median so far'} />
+      {server ? <Stat instant label="Server tok/s" value={snap.server_tok_s} format={tokSParts} footer="The server’s own count" /> : null}
     </div>
   );
 }

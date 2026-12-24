@@ -1,11 +1,17 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clearToasts, ToastProvider } from '../../design/components/Toast';
-import type { BenchResult, BenchRun, NodeBenchState } from '../../lib/types';
+import type { BenchResult, BenchRun, NodeBenchState, Sample } from '../../lib/types';
 import { useBench } from '../../store/bench';
+import { useCluster } from '../../store/cluster';
+import { useConnection } from '../../store/connection';
+import { liveStore } from '../../store/live';
+import { usePrefs } from '../../store/prefs';
+import sampleJson from '../../test/fixtures/sample.json';
 import { result, run as benchRun } from './fixtures';
 import { RunView } from './RunView';
-import { LIVE_4, llmRun, nodeState, showcaseDetail, showcaseRun } from './streams/fixtures';
+import { LIVE_4, llmRun, nodeState, showcaseDetail, showcaseRun, simulate } from './streams/fixtures';
 import { evalRun, FIXTURES } from './tooleval/fixtures';
 
 vi.mock('./RunChart', () => ({ RunChart: () => null }));
@@ -25,6 +31,148 @@ const show = (run: BenchRun) => {
   useBench.setState({ runs: { [run.id]: run } });
   return render(<RunView id={run.id} />);
 };
+
+describe('inference follow-up', () => {
+  const node = 'inference-test';
+  const measurement = { metric: 'decode_tok_s', value: 12, node_id: node };
+  const params = { ...llmRun().params, base_url: 'http://127.0.0.1:8000' };
+  const success = (changes: Partial<BenchRun> = {}) => llmRun({
+    status: 'succeeded', params, nodes: [node],
+    results: [result({ ...measurement, extras: { model: 'Qwen3-32B', engine: 'vLLM' } })],
+    ...changes,
+  });
+
+  beforeEach(() => {
+    useCluster.setState({ nodes: { [node]: {
+      node_id: node, status: 'online', url: '', since: 0, last_sample_ts: null,
+      next_retry_ts: null, info: null, error: null,
+    } } });
+    useConnection.setState({ status: 'live' });
+    liveStore.pushSample({ ...(sampleJson as unknown as Sample), node_id: node });
+    liveStore.flush();
+  });
+
+  afterEach(() => {
+    liveStore.removeNode(node);
+    localStorage.clear();
+    useCluster.setState({ nodes: {} });
+    useConnection.setState(useConnection.getInitialState());
+    usePrefs.setState({ capacityTargets: undefined });
+  });
+
+  it('links a matching live endpoint with the saved latency target and offers the result actions', () => {
+    usePrefs.setState({ capacityTargets: { firstTokenMs: 375, decodeRate: 16, failurePct: 0 } });
+    show(success({ metadata: {
+      recipe: { owner: 'owner', repo: 'recipe', sha: 'abcdef123456' },
+      inference_coverage: { successful: 16, planned: 16 },
+    } }));
+    expect(screen.getByText('owner/recipe@abcdef1')).toBeVisible();
+    expect(screen.getByText('16 of 16 requests succeeded')).toBeVisible();
+    const link = screen.getByRole('link', { name: 'Configure alerts for inference-test port 8000' });
+    expect(link).toHaveAttribute('href', '/alerts?alertNode=inference-test&alertPort=8000&firstTokenMs=375');
+    expect(screen.getByRole('link', { name: 'Results and baseline' })).toHaveAttribute('href', '#benchmark-results');
+  });
+
+  it('prefills the alert only from completed latency edits, never from a partial or out-of-range number', async () => {
+    const user = userEvent.setup();
+    const detail = simulate({ concurrency: 8, sweep: true, requests: 8, maxTokens: 128 }).detail();
+    show(success({
+      params: { ...params, sweep: true },
+      node_states: { [node]: nodeState({ node_id: node, status: 'succeeded', detail }) },
+    }));
+    const field = screen.getByRole('textbox', { name: /First token p95, max/ });
+    const link = screen.getByRole('link', { name: /Configure alerts for inference-test/ });
+    await user.clear(field);
+    await user.keyboard('850');
+    expect(link).toHaveAttribute('href', '/alerts?alertNode=inference-test&alertPort=8000&firstTokenMs=750');
+    await user.tab();
+    expect(link).toHaveAttribute('href', '/alerts?alertNode=inference-test&alertPort=8000&firstTokenMs=850');
+    await user.clear(field);
+    await user.keyboard('600001');
+    await user.tab();
+    expect(field).toHaveAttribute('aria-invalid', 'true');
+    expect(link).toHaveAttribute('href', '/alerts?alertNode=inference-test&alertPort=8000&firstTokenMs=850');
+  });
+
+  it.each(['/', '/v1', '/v1/'])('recognizes the agent’s equivalent endpoint suffix %s', (suffix) => {
+    show(success({ params: { ...params, base_url: params.base_url + suffix } }));
+    expect(screen.getByRole('link', { name: /Configure alerts for inference-test/ })).toBeVisible();
+  });
+
+  it.each([undefined, null, true])('does not link alerts from an unverified matching discovery label (%s)', (shortened) => {
+    const frame = sampleJson as unknown as Sample;
+    liveStore.pushSample({
+      ...frame, node_id: node, ts: frame.ts + 1,
+      llm: frame.llm?.map((server) => ({
+        ...server, models: server.models.map((model) => ({ ...model, id_shortened: shortened })),
+      })),
+    });
+    liveStore.flush();
+    show(success());
+    expect(screen.queryByRole('link', { name: /Configure alerts/ })).toBeNull();
+  });
+
+  it('never offers an alert for a different host on the same port, another model or stale telemetry', () => {
+    const noLink = () => { expect(screen.queryByRole('link', { name: /Configure alerts/ })).toBeNull(); };
+    const remote = show(success({ params: { ...params, base_url: 'http://192.0.2.1:8000' } }));
+    noLink();
+    remote.unmount();
+    const prefixed = show(success({ params: { ...params, base_url: params.base_url + '/other/v1' } }));
+    noLink();
+    prefixed.unmount();
+    const different = show(success({ results: [result({ ...measurement, extras: { model: 'Another model' } })] }));
+    noLink();
+    different.unmount();
+    useConnection.setState({ status: 'connecting' });
+    show(success());
+    noLink();
+  });
+
+  it('explains why partial results cannot be a baseline and marks estimated counts', () => {
+    const reason = 'Only 7 of 8 requests succeeded across the planned levels.';
+    show(success({ metadata: { baseline_issue: reason }, results: [result({ ...measurement, extras: { completion_tokens_source: 'estimate' } })] }));
+    expect(screen.getByRole('region', { name: 'Result' })).toHaveTextContent(reason);
+    expect(screen.getByText(/Some token counts are estimates/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Set as baseline' })).toBeNull();
+    expect(screen.queryByText(/No baseline yet for these parameters/)).toBeNull();
+  });
+
+  it('uses observed prompt bounds on a single-level run without subtracting a requested reply', () => {
+    const level = {
+      level: 8, requests: 8, ok: 7, failed: 1, prompt_tokens: 860181,
+      prompt_tokens_min: 122880, prompt_tokens_max: 122894, prompt_tokens_source: 'usage', served_context_tokens: 131072,
+    };
+    show(success({
+      params: { ...params, prompt_tokens: 122880, max_tokens: 128 },
+      node_states: { [node]: nodeState({ node_id: node, status: 'succeeded', detail: { llm: { levels: [level] } } }) },
+    }));
+    const done = screen.getByRole('region', { name: 'Result' });
+    expect(done).toHaveTextContent('Successful prompts 122,880–122,894 tokens');
+    expect(done).toHaveTextContent('Server limit 131,072 per request');
+    expect(done).toHaveTextContent('8,178 tokens to the limit after the longest prompt. Shared cache unverified.');
+    expect(done).not.toHaveTextContent('860,181');
+  });
+
+  it('keeps verified latency regressions visible when token rates cannot be compared', () => {
+    const note = 'Token counts used different methods.';
+    const latency = result({ ...measurement, metric: 'ttft_p95_ms', better: 'lower', baseline: 8, regression: true });
+    show(success({ metadata: { comparison_issue: note }, results: [latency] }));
+    const done = screen.getByRole('region', { name: 'Result' });
+    expect(done).toHaveTextContent(note);
+    expect(done).toHaveTextContent('1 result is worse than the baseline');
+    expect(screen.getByRole('button', { name: 'Set as baseline' })).toBeVisible();
+  });
+
+  it('keeps each client paired with its own model and offers alerts only on the matching node', () => {
+    show(success({ nodes: ['other', node], results: [
+      result({ ...measurement, node_id: 'other', extras: { model: 'Other model' } }),
+      result({ ...measurement, extras: { model: 'Qwen3-32B' } }),
+    ] }));
+    expect(screen.getByText('Other model').closest('.bench-run__item')).toHaveTextContent('other');
+    expect(screen.getByText('Qwen3-32B').closest('.bench-run__item')).toHaveTextContent(node);
+    expect(screen.getByRole('link', { name: /Configure alerts/ })).toHaveTextContent(node);
+  });
+});
 
 const GB10 = { modelled_on: 'GB10' };
 const STREAMS_NOTE = 'For ws1, token rates and timings are modelled on GB10, not measured.';

@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import json
 import logging
 import time
 from dataclasses import dataclass
@@ -29,9 +30,10 @@ from ..common.schema import (
     Recipe,
     RecipesView,
     ServeStart,
+    ServingProfile,
 )
 from .cluster import Cluster
-from .demo import DemoSource
+from .demo import DemoModel, DemoSource
 from .recipes import Head, ServeError, described, listed
 from .serve import TERMINAL, StateCallback
 
@@ -50,7 +52,37 @@ PHASES = [
 ]
 
 
+# Fictional fixed allocations. Duo shares one cache across its ranks, large enough for six 192K agents.
+_PROFILES = {
+    (8010, "demo-models/Pico-4B-NVFP4"): ServingProfile(
+        ranks=1,
+        bytes_per_rank=12 * 2**30,
+        context_tokens=262144,
+        max_sequences=4,
+        pool_tokens=655360,
+        block_tokens=16,
+    ),
+    (8020, "demo-models/Duo-90B-EXL3"): ServingProfile(
+        ranks=2,
+        bytes_per_rank=20 * 2**30,
+        context_tokens=262144,
+        max_sequences=8,
+        pool_tokens=1179648,
+        block_tokens=16,
+    ),
+}
+
+
+def demo_capacity(port: int, model: str) -> ServingProfile | None:
+    return _PROFILES.get((port, model))
+
+
 def _manifest(name: str, nodes: int, port: int, min_available_gib: int, model: str, more: str = "") -> str:
+    profile = demo_capacity(port, f"demo-models/{model}")
+    if profile:
+        more += "\n[capacity]\n" + "".join(
+            f"{k} = {json.dumps(v)}\n" for k, v in profile.model_dump().items()
+        )
     return f"""schema = 1
 name = "{name}"
 nodes = {nodes}
@@ -86,7 +118,7 @@ RECIPES: dict[str, tuple[str, float, str | None]] = {
     "Demo-Duo-90B-EXL3-2x-dgx-spark": (
         "Invented for the demo: one model split across two DGX Sparks over the interconnect.",
         5,
-        _manifest("Demo Duo 90B EXL3", 2, 8020, 20, "Duo-90B-EXL3", TWO_NODES),
+        _manifest("Demo Duo 90B EXL3", 2, 8020, 24, "Duo-90B-EXL3", TWO_NODES),
     ),
     "Demo-Titan-400B-NVFP4-dgx-spark": (
         "Invented for the demo: needs more free memory than a demo node has, so its checks block it.",
@@ -252,11 +284,14 @@ class DemoServe:
             return None
         if sim.task and not sim.task.done():
             sim.task.cancel()
+        model = self._source(node).model
         if sim.server is not None:
-            self._source(node).model.serving.remove(sim.server)
+            model.serving.remove(sim.server)
             sim.server = None
         if sim.state.status not in TERMINAL:
             sim.state.status, sim.state.phase, sim.state.finished_ts = "stopped", "Stopped", time.time()
+            if sim.manifest.capacity and isinstance(model, DemoModel):
+                model.release_recipe(serve_id, sim.state.finished_ts)
             sim.state.log_tail.append("Removed the container")
         return sim.state.model_copy()
 
@@ -274,19 +309,35 @@ class DemoServe:
             await asyncio.sleep(seconds)
         st.status, st.phase = "serving", "Serving"
         st.log_tail.append(f"Answering on port {m.port}" if head else "Container is up")
+        now = time.time()
+        model = self._source(node).model
+        if m.capacity and isinstance(model, DemoModel):
+            model.reserve_recipe(st.serve_id, now, m.capacity.bytes_per_rank, m.models[0].repo, st.rank)
         if head:
-            now = time.time()
             sim.server = ModelServerSample(
                 port=m.port,
+                connect_host="127.0.0.1",
                 adapter="prometheus",
                 software="vLLM",
                 prefix="vllm:",
-                models=[LoadedModel(name=x.repo) for x in m.models],
+                models=[
+                    LoadedModel(
+                        name=x.repo,
+                        id_shortened=False,
+                        context_len=m.capacity.context_tokens if m.capacity else None,
+                        served_context_tokens=m.capacity.context_tokens if m.capacity else None,
+                    )
+                    for x in m.models
+                ],
                 values={"up": 1.0, "running": 0.0, "waiting": 0.0},
                 reports=["gen_tps", "prompt_tps", "running", "waiting"],
                 container=f"sparkline-serve-{st.serve_id}-r0",
                 started_ts=now,
                 scraped_ts=now,
             )
-            self._source(node).model.serving.append(sim.server)
+            if m.capacity:
+                sim.server.values["mem_bytes"] = m.capacity.bytes_per_rank
+                sim.server.reports.append("mem_bytes")
+                sim.server.mem_source = "server"
+            model.serving.append(sim.server)
         self._emit(node, sim)

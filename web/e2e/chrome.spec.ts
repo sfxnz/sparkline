@@ -44,6 +44,20 @@ async function withConsole(page: Page) {
 
 const nav = (page: Page) => page.getByRole('navigation', { name: 'Main' });
 
+test('deep links reserve the toolbar height again after a short window is restored', async ({ page }) => {
+  await withConsole(page);
+  await page.goto('/');
+  const toolbar = page.locator('.toolbar');
+  for (const [width, height, sticky] of [[1440, 900, true], [1440, 300, false], [1440, 900, true], [320, 740, false], [1440, 900, true]] as const) {
+    await page.setViewportSize({ width, height });
+    await expect(toolbar).toHaveCSS('position', sticky ? 'sticky' : 'static');
+    await expect.poll(() => toolbar.evaluate((el) => {
+      const offset = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--toolbar-offset'));
+      return offset === (getComputedStyle(el).position === 'sticky' ? (el as HTMLElement).offsetHeight : 0);
+    }), { message: `Scroll offset at ${width} × ${height}` }).toBe(true);
+  }
+});
+
 test('production build keeps backdrop blur and the sidebar stays sticky with only its right hairline', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 480 });
   await withConsole(page);

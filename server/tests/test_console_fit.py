@@ -7,6 +7,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
@@ -66,6 +67,17 @@ def test_fp8_halves_the_kv_cache():
     assert estimate(QWEN, 1000, "fp8").kv_bytes * 2 == estimate(QWEN, 1000, "fp16").kv_bytes
 
 
+@pytest.mark.parametrize("context", [131072, 262144])
+def test_concurrent_contexts_share_weights_and_reserve_independent_kv_caches(context):
+    single = estimate(QWEN, context, "bf16")
+    eight = estimate(QWEN, context, "bf16", streams=8)
+    assert eight.weights_bytes == single.weights_bytes == QWEN.weights_bytes
+    assert eight.kv_bytes_per_token == single.kv_bytes_per_token
+    assert eight.kv_bytes == single.kv_bytes * 8 == context * 8 * 144 * 1024
+    assert eight == estimate(QWEN, context * 8, "bf16")
+    assert eight.total_high == (QWEN.weights_bytes + eight.kv_bytes) * 120 // 100
+
+
 def test_an_unknown_kv_cache_dtype_is_refused_not_guessed():
     with pytest.raises(ValidationError, match="unknown KV cache dtype"):
         fit.FitRequest(facts=QWEN, context_tokens=1, kv_dtype="q8_0")
@@ -91,22 +103,27 @@ def workstation(used: list[int | None]) -> tuple[NodeInfo, Sample]:
 
 def test_a_unified_memory_node_budgets_available_memory_minus_headroom():
     b = node_budget(*gb10(20 * GIB))
-    assert (b.kind, b.bytes, b.available, b.gpu_vendor) == ("unified", 16 * GIB, 20 * GIB, "nvidia")
-    assert node_budget(*gb10(1 * GIB)).bytes == 0
+    assert b.kind == "unified"
+    assert (b.bytes, b.available, b.gpu_vendor) == (16 * GIB, 20 * GIB, "nvidia")
+    below_headroom = node_budget(*gb10(1 * GIB))
+    assert below_headroom.kind == "unified" and below_headroom.bytes == 0
 
 
 def test_a_dedicated_gpu_node_budgets_the_one_gpu_with_the_most_free_memory():
     info, sample = workstation([40 * GIB, 10 * GIB, 30 * GIB, None])
     total = info.gpus[1].vram_total
+    assert total is not None
     b = node_budget(info, sample)
-    assert (b.kind, b.gpu_index, b.bytes) == ("gpu", 1, total - 10 * GIB)
+    assert b.kind == "gpu"
+    assert (b.gpu_index, b.bytes) == (1, total - 10 * GIB)
 
 
 def test_no_budget_without_a_sample_or_without_reported_gpu_memory():
     info, sample = workstation([None] * 4)
     assert node_budget(info, None).kind == "unknown"
     assert node_budget(None, sample).kind == "unknown"
-    assert "dedicated memory" in node_budget(info, sample).reason
+    b = node_budget(info, sample)
+    assert b.kind == "unknown" and "dedicated memory" in b.reason
 
 
 def test_no_budget_when_the_memory_collector_has_no_reading():
@@ -194,7 +211,9 @@ def public_repo(info=QWEN_INFO, config=QWEN_CONFIG, index=None) -> dict[str, htt
     return routes
 
 
-def indexed_repo(sizes: dict[str, int], *named: str, config=QWEN_CONFIG):
+def indexed_repo(
+    sizes: dict[str, int], *named: str, config=QWEN_CONFIG
+) -> dict[str, httpx.Response | Exception]:
     """A repo whose index names ``named``, or every file in ``sizes`` when none is given."""
     return public_repo(repo_files({INDEX: 400, **sizes}), config, weight_index(*(named or sizes)))
 
@@ -204,6 +223,130 @@ async def test_lookup_reads_the_size_of_the_weights_and_the_model_shape():
     facts = await hf.lookup()
     assert facts == QWEN.model_copy(update={"repo": "Qwen/Qwen3-8B", **QWEN_LOOKED_UP})
     assert set(hf.hosts) == {"https://huggingface.co"}
+
+
+# Sizing fields only. The dense text stack matches the 0.8B GGUF's 3 GiB KV at 256K.
+def qwen_text(layers: int, value_heads: int) -> dict[str, object]:
+    return {
+        "hidden_size": 1024,
+        "num_attention_heads": 8,
+        "num_hidden_layers": layers,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "full_attention_interval": 4,
+        "linear_conv_kernel_dim": 4,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": value_heads,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "max_position_embeddings": 262144,
+    }
+
+
+def qwen35(moe: bool) -> dict[str, object]:
+    model = "qwen3_5_moe" if moe else "qwen3_5"
+    layers = 40 if moe else 24
+    return {
+        "model_type": model,
+        "architectures": ["Qwen3_5MoeForConditionalGeneration" if moe else "Qwen3_5ForConditionalGeneration"],
+        "text_config": {
+            **qwen_text(layers, 32 if moe else 16),
+            "model_type": f"{model}_text",
+            "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * (layers // 4),
+            "mtp_num_hidden_layers": 1,
+            "mtp_use_dedicated_embeddings": False,
+        },
+        "vision_config": {"model_type": model},
+    }
+
+
+QWEN_NEXT = {**qwen_text(48, 32), "model_type": "qwen3_next", "architectures": ["Qwen3NextForCausalLM"]}
+
+
+@pytest.mark.parametrize(
+    ("config", "full", "state"),
+    [(qwen35(False), 6, 20_201_472), (qwen35(True), 10, 65_863_680), (QWEN_NEXT, 12, 79_036_416)],
+)
+async def test_qwen_text_generation_sizes_attention_and_linear_state_separately(config, full, state):
+    facts = await FakeHuggingFace(public_repo(config=config)).lookup()
+    assert isinstance(facts, ModelFacts)
+    assert facts.max_context == 262144
+    assert facts.hybrid == fit.HybridCache(attention_layers=full, state_bytes_per_stream=state)
+    single = estimate(facts, 262144, "fp16")
+    eight = estimate(facts, 131072, "bf16", streams=8)
+    compressed = estimate(facts, 131072, "fp8", streams=8)
+    assert single.kv_bytes_per_token == 2048 * full
+    assert single.kv_bytes == full * (GIB // 2)
+    assert eight.kv_bytes == single.kv_bytes * 4 == compressed.kv_bytes * 2
+    assert single.state_bytes == state
+    assert eight.state_bytes == compressed.state_bytes == 8 * state
+    assert eight.total_high == (facts.weights_bytes + eight.kv_bytes + 8 * state) * 120 // 100
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"linear_key_head_dim": None},
+        {"linear_value_head_dim": 64},
+        {"linear_conv_kernel_dim": 0},
+        {"linear_num_value_heads": 15},
+        {"head_dim": True},
+        {"max_position_embeddings": False},
+        {"full_attention_interval": True},
+        {"full_attention_interval": 5},
+        {"num_hidden_layers": 10**9},
+        {"layer_types": None},
+        {"layer_types": ["full_attention"] * 48},
+        {"layer_types": [1]},
+        {"layer_widths": list(range(48))},
+        {"mtp_num_hidden_layers": 2},
+        {"mtp_use_dedicated_embeddings": True},
+        {"mamba_ssm_dtype": "bfloat16"},
+        {"base_model_name_or_path": "a/b"},
+        {"auto_map": {}},
+        {"target_hidden_size": 4096},
+        {"peft_type": "LORA"},
+        {"architectures": ["CustomModel"]},
+        {"text_config": qwen_text(48, 32)},
+        {"vision_config": {}},
+    ],
+)
+async def test_unsupported_qwen_hybrid_never_falls_back_to_uniform_attention(bad):
+    refusal = await FakeHuggingFace(public_repo(config={**QWEN_NEXT, **bad})).lookup()
+    assert isinstance(refusal, LookupFailure)
+    assert refusal.shape is None
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"model_type": "qwen3_5_moe"},
+        {"vision_config": {"model_type": "another"}},
+        {"num_hidden_layers": 12},
+        {"layer_types": []},
+        {"text_config": {}},
+        {"peft_type": "LORA"},
+    ],
+)
+async def test_qwen_nested_hybrid_requires_exact_model_and_unambiguous_shape(bad):
+    refusal = await FakeHuggingFace(public_repo(config={**qwen35(False), **bad})).lookup()
+    assert isinstance(refusal, LookupFailure)
+    assert refusal.shape is None
+
+
+@pytest.mark.parametrize(
+    "hybrid",
+    [
+        {"attention_layers": 36, "state_bytes_per_stream": 10},
+        {"attention_layers": 4, "state_bytes_per_stream": 0},
+        {"attention_layers": True, "state_bytes_per_stream": 1},
+        {"attention_layers": 1, "state_bytes_per_stream": 2**53},
+        {"attention_layers": 24, "state_bytes_per_stream": 8, "custom": 1},
+    ],
+)
+def test_unusable_hybrid_facts_are_rejected(hybrid):
+    with pytest.raises(ValidationError):
+        ModelFacts.model_validate({**QWEN.model_dump(), "hybrid": hybrid})
 
 
 async def test_lookup_falls_back_to_attention_heads_and_an_explicit_head_dim_wins():
@@ -639,8 +782,10 @@ PACKED_REPOS = [
 @pytest.mark.parametrize(("parameters", "files"), PACKED_REPOS)
 async def test_a_4_bit_repo_weighs_what_its_safetensors_files_hold(parameters, files):
     routes = indexed_repo(files) if len(files) > 1 else public_repo(info=repo_files(files))
+    info = routes[INFO_PATH]
+    assert isinstance(info, httpx.Response)
     routes[INFO_PATH] = httpx.Response(
-        200, json={"safetensors": {"parameters": parameters}, **json.loads(routes[INFO_PATH].content)}
+        200, json={"safetensors": {"parameters": parameters}, **json.loads(info.content)}
     )
     facts = await FakeHuggingFace(routes).lookup()
     assert isinstance(facts, ModelFacts), facts
@@ -658,8 +803,10 @@ async def test_a_repo_with_no_index_weighs_its_model_safetensors_when_that_is_it
 
 def test_a_repo_with_no_index_and_other_safetensors_files_beside_its_model_safetensors_is_refused():
     # With no index some servers load only model.safetensors and some load every top-level .safetensors file.
-    refused = fit.unindexed_weights(parse_repo_id("an-owner/a-model"), {**COPIES, "model.safetensors": 7})
-    assert not isinstance(refused, int), refused
+    repo = parse_repo_id("an-owner/a-model")
+    assert repo is not None
+    refused = fit.unindexed_weights(repo, {**COPIES, "model.safetensors": 7})
+    assert isinstance(refused, fit.Refusal), refused
     assert "beside its model.safetensors" in refused.message
     assert "consolidated.safetensors, model.fp32.safetensors" in refused.cause
 
@@ -746,6 +893,7 @@ async def test_an_index_that_names_several_shard_families_weighs_every_one_of_th
 )
 def test_weights_the_index_names_outside_the_usual_file_names_are_counted(sizes, named, want):
     repo = parse_repo_id("an-owner/a-model")
+    assert repo is not None
     assert fit.indexed_weights(repo, {INDEX: 400, **sizes}, weight_index(*named)) == want
 
 
@@ -793,14 +941,18 @@ async def test_an_index_too_large_to_read_is_refused_unless_the_repo_holds_one_s
 
 def test_a_repo_with_no_index_and_no_model_safetensors_is_refused_with_what_it_does_hold():
     repo = parse_repo_id("an-owner/a-model")
+    assert repo is not None
     shards = fit.unindexed_weights(repo, {f"model-0000{i}-of-00002.safetensors": 5 for i in (1, 2)})
+    assert isinstance(shards, fit.Refusal)
     assert "no model.safetensors and no model.safetensors.index.json" in shards.message
     assert "model-00001-of-00002.safetensors, model-00002-of-00002.safetensors)" in shards.cause
     nested = fit.unindexed_weights(
         repo, {"unet/diffusion_pytorch_model.safetensors": 5, "model_index.json": 1}
     )
+    assert isinstance(nested, fit.Refusal)
     assert "unet/diffusion_pytorch_model.safetensors" in nested.cause
     other_formats = fit.unindexed_weights(repo, {"model.Q4_K_M.gguf": 5, "pytorch_model.bin": 5})
+    assert isinstance(other_formats, fit.Refusal)
     assert "no .safetensors files" in other_formats.cause
 
 
@@ -1160,6 +1312,7 @@ async def test_each_lookup_failure_is_a_problem_that_says_what_to_enter_by_hand(
 
 
 QWEN_SHAPE = {
+    "hybrid": None,
     "num_layers": 36,
     "num_kv_heads": 8,
     "head_dim": 128,
@@ -1577,9 +1730,11 @@ async def test_lookup_never_follows_a_redirect_whose_url_carries_a_user_name(loc
 async def test_a_lookup_sends_no_cookie_an_earlier_answer_set():
     cookie = httpx.Response(200, json=QWEN_CONFIG, headers={"set-cookie": "session=abc; Path=/"})
     hf = FakeHuggingFace({**public_repo(), CACHED_PATH: cookie})
+    repo = parse_repo_id("Qwen/Qwen3-8B")
+    assert repo is not None
     async with httpx.AsyncClient(transport=httpx.MockTransport(hf.handle)) as client:
         for _ in range(3):
-            await fetch_facts(client, parse_repo_id("Qwen/Qwen3-8B"))
+            await fetch_facts(client, repo)
     assert hf.credentials == set()
     assert len(hf.paths) == 9
 
@@ -1604,7 +1759,7 @@ def test_a_repo_id_keeps_its_spelling():
 # -- routes ---------------------------------------------------------------------------------------------
 
 
-def make(tmp_path, **cfg):
+def make(tmp_path: Path, **cfg) -> FastAPI:
     return create_app(
         ConsoleConfig(token=TOKEN, agent_token="a", web_dist=tmp_path / "no-dist", **cfg), tmp_path / "data"
     )
@@ -1641,8 +1796,9 @@ def test_the_fit_routes_need_a_signed_in_user(tmp_path, hf):
 
 
 def test_estimate_route_gives_the_range_and_a_verdict_per_node(tmp_path):
-    with TestClient(make(tmp_path)) as c:
-        cluster = c.app.state.cluster
+    app = make(tmp_path)
+    with TestClient(app) as c:
+        cluster = app.state.cluster
         for node_id, available in (("roomy", 60 * GIB), ("snug", 27 * GIB), ("full", 8 * GIB)):
             info, sample = gb10(available)
             src = _Src(node_id, "http://127.0.0.1:1", cluster)
@@ -1682,10 +1838,41 @@ def test_estimate_route_refuses_facts_it_cannot_size(tmp_path):
             body(facts={**body()["facts"], "num_layers": 0}),
             body(facts={**body()["facts"], "weights_bytes": True}),
             body(context_tokens=True),
+            body(streams=0),
+            body(streams=33),
+            body(streams=2.5),
+            body(streams=False),
+            body(streams="8"),
         ):
             r = c.post("/api/v1/fit/estimate", json=bad, headers=BEARER)
             assert r.status_code == 422, bad
             assert r.json()["problem"]["message"] == "Invalid request"
+
+
+def test_streams_increase_kv_cost_and_can_change_a_nodes_fit_verdict(tmp_path, hf):
+    app = make(tmp_path)
+    with TestClient(app) as c:
+        cluster = app.state.cluster
+        info, sample = gb10(60 * GIB)
+        src = _Src("test", "http://127.0.0.1:1", cluster)
+        cluster.add_source(src)
+        src.got_hello(info)
+        src.got_sample(sample.model_copy(update={"ts": time.time()}))
+
+        def post(**fields):
+            r = c.post("/api/v1/fit/estimate", json=body(**fields), headers=BEARER)
+            assert r.status_code == 200
+            return r.json()
+
+        default = post()
+        assert default == post(streams=1)
+        assert default["nodes"][0]["verdict"] == "fits"
+        eight = post(streams=8)
+        assert eight["estimate"]["kv_bytes"] == 36 * GIB
+        assert eight["nodes"][0]["verdict"] == "no"
+        assert post(streams=32)["estimate"]["kv_bytes"] == 144 * GIB
+        assert post(streams=8, kv_dtype="fp8")["nodes"][0]["verdict"] == "fits"
+        assert hf.hosts == []
 
 
 def test_lookup_route_returns_the_facts(tmp_path, hf):

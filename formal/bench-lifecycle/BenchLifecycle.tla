@@ -115,7 +115,8 @@ QueueCancel(c, s) == [n \in Nodes |-> IF n \in s THEN 1 ELSE c[n]]
 \* when cancelNow, for BenchManager.cancel / RDMA ready timeout) and no cancel was sent yet,
 \* _cancel_nodes marks only truly unstarted nodes (~dispatched) "cancelled" ("Not started") and calls
 \* _ensure_cancel for every live OR start-in-flight node; when every node is terminal, _finalize drops
-\* the run from self.active. `extra`: cancels the caller spawns.
+\* the run from self.active. Inference results and baseline eligibility are computed synchronously
+\* after the drop and do not change tracking or cancellation. `extra`: cancels the caller spawns.
 Settle(s, extra, cancelNow, why) ==
     LET cascade == (cancelNow \/ \E n \in Nodes : s[n] = "failed") /\ ~cancelTs
         s2 == IF cascade
@@ -148,7 +149,17 @@ Init ==
     /\ job = [n \in Nodes |-> "none"] /\ jobReady = FALSE
     /\ stoppedBy = [n \in Nodes |-> "-"]
 
-\* BenchManager.create: the busy check and `self.active[run.id] = act` have no await between them;
+\* BenchManager.create: a client connection changed while reading its catalog, or
+\* the prompt exceeds the limit of at least one selected benchmark client.
+\* A refused request returns before reserving or dispatching even the compatible nodes.
+CatalogRejected ==
+    /\ step = "idle"
+    /\ step' = "over"
+    /\ UNCHANGED <<kind, active, cancelTs, userCancel, dispatched, seen, seenReady, call, req,
+                   reply, cancels, cancelRetried, agentCancelled, job, jobReady, stoppedBy>>
+
+\* BenchManager.create: the busy and per-client prompt checks, recipe metadata snapshot (read-only)
+\* and `self.active[run.id] = act` have no await between them;
 \* _dispatch then POSTs /runs to every node at once (asyncio.gather of _start_node), or for
 \* rdma-bw-lat to the server only, recording each dispatched node in act.ever_dispatched.
 YouStartARun ==
@@ -363,7 +374,7 @@ Finished ==
 AllQuiet == Finished /\ UNCHANGED vars
 
 Next ==
-    \/ YouStartARun \/ YouCancel \/ DispatchEnds
+    \/ CatalogRejected \/ YouStartARun \/ YouCancel \/ DispatchEnds
     \/ ClientWaitGivesUp \/ ClientStarts \/ ServerEndsBeforeClient \/ ServerNotReadyInTime
     \/ CancelTimesOut \/ ServerGetsReady
     \/ \E n \in Nodes :

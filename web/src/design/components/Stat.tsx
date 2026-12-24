@@ -20,12 +20,14 @@ interface Props {
   unsupported?: NotReported | null;
   reporting?: boolean;
   size?: 'md' | 'lg';
+  /** Use the measured value immediately when the count must agree with other parts of a snapshot. */
+  instant?: boolean;
   footer?: ReactNode;
   /** Shown in place of the footer under a gap: context that stays true when the value is missing. */
   gapFooter?: ReactNode;
 }
 
-export function Stat({ label, value, format, delta, stale, updatedAt, unsupported, reporting, size = 'md', footer, gapFooter }: Props) {
+export function Stat({ label, value, format, delta, stale, updatedAt, unsupported, reporting, size = 'md', instant, footer, gapFooter }: Props) {
   const target = value == null || !Number.isFinite(value) ? null : format(value);
   const unit = target?.unit ?? '';
   const textFor = useCallback((n: number) => format(n, unit || undefined).value, [format, unit]);
@@ -41,7 +43,9 @@ export function Stat({ label, value, format, delta, stale, updatedAt, unsupporte
         </div>
       ) : (
         <div className="stat__value">
-          <AnimatedNumber value={value} format={textFor} scale={unit} className="stat__number" />
+          {instant
+            ? <span className="num stat__number">{target?.value ?? DASH}</span>
+            : <AnimatedNumber value={value} format={textFor} scale={unit} className="stat__number" />}
           {unit && target?.value !== DASH ? <span className="stat__unit">{unit}</span> : null}
           {delta ? (
             <span className={`stat__delta stat__delta--${delta.direction}`}>

@@ -5,16 +5,19 @@ import { INITIAL_CONN_STATE, ReconnectingSocket, type AuthResult } from '../lib/
 import type { WsMessage } from '../lib/types';
 import { announce } from '../design/components/LiveAnnouncer';
 import { useBench } from './bench';
+import { invalidateGuideFacts } from './guide';
 import { receiveHelloOnboarding, receiveOnboarding } from './onboarding';
 import { useCluster } from './cluster';
 import { useConnection } from './connection';
-import { MAX_EVENTS, mergeEvents, useEvents } from './events';
+import { MAX_EVENTS, useEvents } from './events';
 import { historyCache, seedLive } from './history';
 import { liveStore } from './live';
 import { useServes } from './serve';
 
+export type AuthScope = 'full' | 'bench' | null;
+
 /** What /auth/me last said about this console. `firstRun`: nobody has signed in to it yet. */
-export const useAuthInfo = create<{ firstRun: boolean }>()(() => ({ firstRun: false }));
+export const useAuthInfo = create<{ firstRun: boolean; scope: AuthScope }>()(() => ({ firstRun: false, scope: null }));
 
 const sessionChangeListeners = new Set<() => void>();
 
@@ -31,7 +34,8 @@ function notifySessionChange(): void {
 export async function checkAuth(): Promise<AuthResult> {
   try {
     const me = await api.me();
-    useAuthInfo.setState({ firstRun: me.first_run === true });
+    const scope: AuthScope = me.scope === 'bench' || me.scope === 'full' ? me.scope : null;
+    useAuthInfo.setState({ firstRun: me.first_run === true, scope });
     return me.authenticated === false ? 'unauthorized' : 'ok';
   } catch (e) {
     if (e instanceof ApiError) return e.kind === 'unauthorized' ? 'unauthorized' : e.kind === 'unreachable' ? 'unreachable' : 'server';
@@ -45,6 +49,7 @@ export function dispatch(msg: WsMessage): void {
   switch (msg.type) {
     case 'hello': {
       const gen = ++sessionGeneration;
+      invalidateGuideFacts();
       const known = new Set(msg.cluster.nodes.map((n) => n.node_id));
       for (const id of useCluster.getState().order) if (!known.has(id)) liveStore.removeNode(id);
       for (const n of msg.cluster.nodes) if (n.status !== 'online') liveStore.endRun(n.node_id);
@@ -52,8 +57,11 @@ export function dispatch(msg: WsMessage): void {
       receiveHelloOnboarding(msg.cluster.onboarding ?? null);
       historyCache.clear();
       notifySessionChange();
+      const benchScoped = useAuthInfo.getState().scope === 'bench';
       void seedLive([...known], liveStore, 900, () => sessionGeneration === gen);
-      void loadEvents(); // every (re)connect: events raised while disconnected are back-filled too
+      if (!benchScoped) {
+        void loadEvents(); // every (re)connect: events raised while disconnected are back-filled too
+      }
       // Reconcile bench/serve stores on reconnect if already populated (avoids extra boot fetches when empty).
       const benchRuns = useBench.getState().runs;
       if (Object.keys(benchRuns).length > 0) {
@@ -77,8 +85,9 @@ export function dispatch(msg: WsMessage): void {
           }
         }, () => undefined);
       }
-      if (Object.keys(useServes.getState().serves).length > 0) {
-        void recipesApi.serves().then((serves) => { if (sessionGeneration === gen) useServes.getState().upsert(serves); }, () => undefined);
+      const beforeRefresh = useServes.getState().serves;
+      if (!benchScoped && Object.keys(beforeRefresh).length > 0) {
+        void recipesApi.serves().then((serves) => { if (sessionGeneration === gen) useServes.getState().upsert(serves, beforeRefresh); }, () => undefined);
       }
       break;
     }
@@ -97,6 +106,10 @@ export function dispatch(msg: WsMessage): void {
       break;
     case 'bench':
       useBench.getState().upsert(msg.run);
+      if (msg.run.status === 'succeeded') invalidateGuideFacts();
+      break;
+    case 'guide_changed':
+      invalidateGuideFacts();
       break;
     case 'serve':
       useServes.getState().upsert([msg.serve]);
@@ -121,20 +134,24 @@ let eventsRetry: ReturnType<typeof setTimeout> | null = null;
  * after a reconnect keeps the timeline on screen ('ready' stays 'ready'); a failure is retried after 10 s.
  */
 export function loadEvents(): Promise<void> {
+  if (useAuthInfo.getState().scope === 'bench') return Promise.resolve();
   const id = ++eventsRequest;
   const gen = sessionGeneration;
   if (eventsRetry) clearTimeout(eventsRetry);
   eventsRetry = null;
   const st = useEvents.getState();
+  st.beginBackfill();
   if (st.load.status !== 'ready') useEvents.setState({ load: { status: 'loading' } });
   return api.events(MAX_EVENTS).then(
     (fetched) => {
       if (id !== eventsRequest || gen !== sessionGeneration) return;
-      useEvents.setState((s) => ({ events: mergeEvents(s.events, fetched).slice(0, MAX_EVENTS), load: { status: 'ready' } }));
+      st.finishBackfill(fetched);
     },
     (error: unknown) => {
       if (id !== eventsRequest || gen !== sessionGeneration) return;
+      st.finishBackfill();
       if (useEvents.getState().load.status !== 'ready') useEvents.setState({ load: { status: 'error', error } });
+      if (error instanceof ApiError && error.status === 403) return;
       eventsRetry = setTimeout(() => {
         if (id === eventsRequest && gen === sessionGeneration) void loadEvents();
       }, EVENTS_RETRY_MS);
@@ -297,6 +314,7 @@ export function stopSession(): void {
   stopAuthSync();
   sessionGeneration++;
   eventsRequest++;
+  useEvents.getState().finishBackfill();
   if (eventsRetry) {
     clearTimeout(eventsRetry);
     eventsRetry = null;

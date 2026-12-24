@@ -69,8 +69,11 @@ def test_demo_samples_and_info_validate_against_schema():
 def test_the_demo_shows_a_model_server_in_each_state_the_panel_renders():
     at = T0 + 60
     [gaps] = DemoModel("spark1", T0).sample_at(at, procs=True).llm
+    assert gaps.connect_host == "127.0.0.1"
+    assert gaps.models[0].id_shortened is False
+    assert gaps.models[0].context_len == gaps.models[0].served_context_tokens == 262_144
     assert gaps.reports == ["gen_tps", "prompt_tps", "running", "waiting"] and gaps.values["up"] == 1
-    assert not {"kv_cache_pct", "ttft_p50_s"} & set(gaps.values), "not reported by this server"
+    assert not {"kv_cache_pct", "ttft_p50_s", "failures_per_s"} & set(gaps.values)
     assert (gaps.mem_source, gaps.values["mem_bytes"]) == (
         "process",
         flatten_at("spark1", at)["gpu0.shared_used"],
@@ -80,9 +83,52 @@ def test_the_demo_shows_a_model_server_in_each_state_the_panel_renders():
 
     spark3 = DemoModel("spark3", T0)
     [full] = spark3.sample_at(at).llm
+    assert full.connect_host == "127.0.0.1"
+    assert full.models[0].id_shortened is False
+    assert full.models[0].context_len == full.models[0].served_context_tokens == 40_960
     assert set(full.reports) == set(LLM_FIELDS) - {"up", "mem_bytes"} and full.state == "ready"
     assert set(full.values) >= set(LLM_FIELDS) - {"ttft_p50_s", "ttft_p95_s"}
     assert all(set(spark3.sample_at(T0 + i).llm[0].values) <= set(LLM_FIELDS) for i in range(0, 900, 7))
+
+
+def test_demo_server_error_rate_is_visible_while_online_and_absent_while_restarting():
+    node = DemoModel("spark3", T0)
+    for offset, rate in [(0, 0), (129, 0), (130, 0.2), (144, 0.2), (145, 0), (730, 0.2)]:
+        assert node.link_state(T0 + offset) == "ok"
+        assert flatten(node.sample_at(T0 + offset))["llm.8001.failures_per_s"] == rate
+    for offset in (230, 246):
+        assert "llm.8001.failures_per_s" not in flatten(node.sample_at(T0 + offset))
+
+
+@pytest.mark.parametrize(("node", "rank"), [("spark1", 0), ("spark2", 1)])
+def test_recipe_memory_is_reserved_once_per_rank_and_only_while_serving(node, rank):
+    model = DemoModel(node, T0)
+    t, size = T0 + 60, 20 * 2**30
+    model.bench_windows.append(BenchWindow(t - 2, t + 2, 0.9))
+    baseline = model.sample_at(t, procs=True)
+    key = "gpu0.shared_used"
+    history = demo_history(model, [key], T0, T0 + 120, 120, now=T0 + 120)
+    for _ in range(2):  # a repeated notification must not charge the reservation twice
+        model.reserve_recipe("s1", t - 10, size, "demo-models/Duo", rank)
+    model.release_recipe("older", t - 5)
+    busy = model.sample_at(t, procs=True)
+    assert busy.mem.available == baseline.mem.available - size
+    assert busy.mem.free + busy.mem.cache == busy.mem.available == busy.mem.total - busy.mem.used
+    assert busy.mem.gpu == busy.gpu[0].shared_used == baseline.mem.gpu + size
+    assert sum(p.gpu_mem or 0 for p in busy.procs) == busy.mem.gpu
+    assert busy.procs[0].gpu_mem == baseline.procs[0].gpu_mem
+    assert [p.container for p in busy.procs if p.gpu_mem == size] == [f"sparkline-serve-s1-r{rank}"]
+    if rank == 0:
+        assert busy.llm[0].values["mem_bytes"] == baseline.llm[0].values["mem_bytes"]
+    else:
+        assert not busy.llm  # worker holds memory without an endpoint
+    live = demo_history(model, [key], T0, T0 + 120, 120, now=T0 + 120)
+    model.release_recipe("s1", t + 10)
+    model.release_recipe("s1", t + 20)
+    after = demo_history(model, [key], T0, T0 + 120, 120, now=T0 + 120)
+    assert history != after != live and history != live
+    assert model.sample_at(t + 10).mem == DemoModel(node, T0).sample_at(t + 10).mem
+    assert model.sample_at(t).mem == busy.mem
 
 
 def flatten_at(node: str, t: float) -> dict[str, float]:

@@ -2,8 +2,8 @@
 // on the same fixture (src/test/fixtures/flatten.expected.json).
 import expected from '../test/fixtures/flatten.expected.json';
 import sample from '../test/fixtures/sample.json';
-import { flatten, GPU_TOTALS, mountKey } from './metrics';
-import type { Sample } from './types';
+import { currentModelServers, flatten, GPU_TOTALS, modelServerAtPort, mountKey } from './metrics';
+import type { ModelServerSample, Sample } from './types';
 
 const s = sample as unknown as Sample;
 const gpuTotals = expected.gpu_totals as unknown as { case: string; gpu: Sample['gpu']; errors: Sample['errors']; flatten: Record<string, number> }[];
@@ -57,5 +57,37 @@ describe('flatten', () => {
 describe('mountKey', () => {
   it.each(Object.entries(expected.mount_key))('%s -> %s (same as Python)', (mount, key) => {
     expect(mountKey(mount)).toBe(key);
+  });
+});
+
+describe('model server freshness', () => {
+  const [ready] = s.llm as [ModelServerSample];
+
+  it('uses agent time in either direction, retaining legacy scrapes and checking ports independently', () => {
+    const llm = [s.ts - 10, s.ts + 10, null, s.ts - 10.01, s.ts + 10.01].map((scraped_ts, i) => ({
+      ...ready, scraped_ts, port: 8000 + i,
+    }));
+    const sample = { ...s, llm };
+    expect(currentModelServers(sample)).toEqual(llm.slice(0, 3));
+    const flat = flatten(sample);
+    expect(llm.map((srv) => flat.get(`llm.${srv.port}.up`))).toEqual([1, 1, 1, undefined, undefined]);
+    expect(modelServerAtPort(sample, 8002)).toBe(llm[2]);
+    expect(modelServerAtPort(sample, 8003)).toBeNull();
+    expect(modelServerAtPort(sample, 9012)).toBeUndefined();
+  });
+
+  it.each(['down', 'loading'] as const)('keeps only a reported zero for availability while %s', (state) => {
+    const unavailable = { ...ready, state, scraped_ts: s.ts - 100, values: { up: 0, waiting: 5 } };
+    const llm: ModelServerSample[] = [unavailable, { ...unavailable, port: 8001, values: { up: 1 } }, { ...unavailable, port: 8002, values: {} }];
+    const sample = { ...s, llm };
+    expect(currentModelServers(sample)).toEqual(llm);
+    expect([...flatten(sample)].filter(([key]) => key.startsWith('llm.'))).toEqual([['llm.8000.up', 0]]);
+  });
+
+  it('suppresses all model ports on a poll error, even with a recent response', () => {
+    const sample = { ...s, errors: { llm: '' } };
+    expect(currentModelServers(sample)).toEqual([]);
+    expect(modelServerAtPort(sample, ready.port)).toBeNull();
+    expect([...flatten(sample).keys()].filter((k) => k.startsWith('llm.'))).toEqual([]);
   });
 });

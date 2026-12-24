@@ -11,8 +11,16 @@ describe('reading', () => {
     expect(reading(vllm, 'waiting')).toEqual({ kind: 'value', value: 0 });
   });
 
+  it('distinguishes measured failures, a pending second sample and an unsupported counter', () => {
+    expect(reading(server({ values: { failures_per_s: 0 } }), 'failures_per_s')).toEqual({ kind: 'value', value: 0 });
+    expect(reading(server({ values: { failures_per_s: 0.2 } }), 'failures_per_s')).toEqual({ kind: 'value', value: 0.2 });
+    const pending = reading(server({ reports: ['failures_per_s'], values: {} }), 'failures_per_s');
+    expect(pending.kind === 'empty' && pending.why).toMatch(/two readings/);
+    expect(reading(server({ reports: [], values: {} }), 'failures_per_s')).toMatchObject({ kind: 'unreported', gap: { detail: 'vLLM exports no counter of failed requests.' } });
+  });
+
   it('gives a field the server can report and has nothing for now as empty, with the reason', () => {
-    expect(reading(vllm, 'ttft_p50_s')).toEqual({ kind: 'empty', why: 'No request finished in the last minute' });
+    expect(reading(vllm, 'ttft_p50_s')).toEqual({ kind: 'empty', why: 'Waiting for first-token timing samples' });
   });
 
   it('gives a field the server never exports as not reported, naming the server', () => {

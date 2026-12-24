@@ -177,6 +177,32 @@ test('the time-range picker moves charts from the live buffer to history, and is
   await page.getByRole('radio', { name: 'Live' }).click(); // leave the shared preference as found
 });
 
+test('a model card opens the scoped alert editor and allows keyboard review without saving', async ({ page }) => {
+  let writes = 0;
+  page.on('request', (r) => {
+    if (r.method() === 'PUT' && r.url().endsWith('/api/v1/alerts/rules')) writes++;
+  });
+  await page.goto('/node/spark1');
+  await ready(page);
+  const server = page.getByRole('region', { name: 'Model server on port 8000' });
+  await server.getByRole('link', { name: 'Set alerts' }).click();
+  const editor = page.getByRole('region', { name: 'Rules' });
+  const scope = editor.getByRole('combobox', { name: 'Model server', exact: true });
+  await expect(scope).toBeInViewport();
+  await expect(scope.locator('option:checked')).toContainText('spark1 · port 8000');
+  await editor.getByRole('button', { name: 'Add queue depth' }).press('Enter');
+  const threshold = editor.getByRole('textbox', { name: /Requests waiting: threshold in requests/ });
+  await expect(threshold).toBeFocused();
+  await threshold.fill('3');
+  await expect(editor.getByText('llm.8000.waiting', { exact: true })).toBeVisible();
+  const save = editor.getByRole('button', { name: 'Save changes' });
+  await expect(save).toBeEnabled();
+  await editor.getByRole('button', { name: 'Revert' }).click();
+  await expect(threshold).toHaveCount(0);
+  await expect(save).toBeDisabled();
+  expect(writes).toBe(0);
+});
+
 test('an open alert can be acknowledged, and stays acknowledged after a reload', async ({ page }) => {
   // The demo raises alerts on a schedule (spark1's thermal episode, spark3 going offline): wait for one.
   test.setTimeout(240_000);

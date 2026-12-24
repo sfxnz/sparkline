@@ -304,6 +304,8 @@ def test_a_single_node_start_runs_the_planned_commands_and_reaches_serving(node:
         with listening(node.port):
             node.published("serving")
         now = current(c)
+        slot = c.app.state.coordinator.serve_slot
+        assert (slot.nodes, slot.port) == (1, node.port)
         assert (now["serve_id"], now["status"], now["phase"], now["error"]) == (
             "s1",
             "serving",
@@ -354,6 +356,7 @@ def test_a_worker_rank_serves_once_its_container_runs(node: Node) -> None:
     with node.agent() as c:
         assert c.post("/api/v1/serve", json=ask(**facts), headers=AUTH).status_code == 202
         st = node.published("serving")  # nothing answers on the port here: the API is on the head
+        assert c.app.state.coordinator.serve_slot.nodes == 2
     assert (st["rank"], st["port"]) == (1, node.port)
     assert not any(m["phase"] == "Loading model" for m in node.stream)
 
@@ -914,6 +917,9 @@ def test_a_restarted_agent_finds_its_serve_again_and_removes_nothing(node: Node)
     with listening(node.port), node.agent() as c:
         found = current(c)
         assert found["status"] == "serving"
+        # The labels recover the port but cannot establish that a recipe uses just this GPU.
+        slot = c.app.state.coordinator.serve_slot
+        assert (slot.nodes, slot.port) == (None, node.port)
         for key in ("serve_id", "owner", "repo", "sha", "node_id", "rank", "port"):
             assert found[key] == before[key]
         assert node.calls("stop", "rm") == [] and node.containers() == [RUN_NAME]

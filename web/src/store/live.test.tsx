@@ -40,6 +40,18 @@ function manual(capacity = 8) {
 }
 
 describe('LiveStore ring buffers', () => {
+  it('leaves gaps for a frozen model scrape or failed collector and resumes with the next fresh value', () => {
+    const { store } = manual();
+    const frame = mk(base.ts);
+    store.pushSample(frame);
+    store.pushSample({ ...frame, ts: base.ts + 11 });
+    const recovered = { ...frame, llm: frame.llm?.map((server) => ({ ...server, scraped_ts: base.ts + 12 })) };
+    store.pushSample({ ...recovered, ts: base.ts + 12, errors: { llm: 'timeout' } });
+    expect(store.latestValue('spark1', 'llm.8000.running')).toBeNull();
+    store.pushSample({ ...recovered, ts: base.ts + 13 });
+    expect(store.window('spark1', ['llm.8000.running']).values[0]).toEqual([3, null, null, 3]);
+  });
+
   it('keeps the newest `capacity` ticks in order', () => {
     const { store } = manual(4);
     for (let t = 1; t <= 10; t++) store.pushSample(mk(t, t * 10));

@@ -1,7 +1,6 @@
 import { Check, CircleCheck } from 'lucide-react';
 import { useMemo } from 'react';
 import { Link } from 'wouter';
-import { paths } from '../../app/routes';
 import { Button } from '../../design/components/Button';
 import { Panel } from '../../design/components/Panel';
 import { ProblemBanner } from '../../design/components/ProblemBanner';
@@ -10,7 +9,8 @@ import { useNow } from '../../design/useNow';
 import { formatDuration } from '../../lib/format';
 import type { Event } from '../../lib/types';
 import { serverNow, useCluster } from '../../store/cluster';
-import { useEvents } from '../../store/events';
+import { useOpenAlerts } from '../../store/events';
+import { eventNodeHref } from './inferenceRules';
 import { RowsSkeleton } from '../placeholders';
 import { openAlerts } from './model';
 import { SeverityBadge } from './SeverityBadge';
@@ -29,7 +29,7 @@ interface Props {
 }
 
 export function OpenAlerts({ loading, acker }: Props) {
-  const events = useEvents((s) => s.events);
+  const events = useOpenAlerts();
   const open = useMemo(() => openAlerts(events), [events]);
   const nodeCount = useCluster((s) => s.order.length);
   const unacked = open.filter((e) => !e.acked).length;
@@ -63,7 +63,7 @@ export function OpenAlerts({ loading, acker }: Props) {
 function OpenAlertRow({ e, acker }: { e: Event; acker: ReturnType<typeof useAck> }) {
   const failed = acker.failed[e.id] ?? null;
   return (
-    <li className={`open-row${e.acked ? ' is-acked' : ''}`}>
+    <li id={`open-alert-${e.id}`} tabIndex={-1} className={`open-row${e.acked ? ' is-acked' : ''}`}>
       <div className="open-row__sev">
         <SeverityBadge severity={e.severity} size="md" />
       </div>
@@ -72,7 +72,7 @@ function OpenAlertRow({ e, acker }: { e: Event; acker: ReturnType<typeof useAck>
         <p className="open-row__detail">{e.detail}</p>
       </div>
       <div className="open-row__node">
-        {e.node_id ? <Link href={paths.node(e.node_id)} className="node-chip">{e.node_id}</Link> : <span className="t-tertiary">Cluster</span>}
+        {e.node_id ? <Link href={eventNodeHref(e.node_id, e.metric)} className="node-chip">{e.node_id}</Link> : <span className="t-tertiary">Cluster</span>}
       </div>
       <div className="open-row__since">
         <span className="open-row__since-dur">

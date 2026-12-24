@@ -5,13 +5,18 @@
 //   npm run build && node scripts/frames.mjs [--seconds 60] [--throttle 1,4] [--views overview,gpu,cpu,memory,wall,bench]
 //                                            [--port 9711] [--dist dist] [--json out.json] [--css 'extra rules (A/B)']
 //                                            [--max-long-tasks 0] [--max-long-ms 50] [--max-main-1x 15] [--max-main-4x 30]
+//   node scripts/frames.mjs --views inference [--streams 32] [--seconds 40]
 import { writeFileSync } from 'node:fs';
 import { chromium } from '@playwright/test';
 import { navigate, option, quantile, startBench, startDemo, waitLive } from './lib.mjs';
 
-const seconds = Number(option('seconds', 60));
 const throttles = String(option('throttle', '1,4')).split(',').map(Number);
 const viewNames = String(option('views', 'overview,gpu,cpu,memory,wall,bench')).split(',');
+const inference = viewNames.includes('inference');
+const seconds = Number(option('seconds', inference ? 40 : 60));
+const streams = Number(option('streams', 32));
+if (inference && (!Number.isInteger(streams) || streams < 1 || streams > 32)) throw new Error('--streams must be an integer from 1 to 32');
+if (inference && !(seconds > 0 && seconds <= 50)) throw new Error('Choose 1–50 seconds for inference. Demo levels end after 60 seconds including warm-up.');
 const port = Number(option('port', process.env.PERF_PORT ?? 9711));
 const dist = option('dist', process.env.PERF_DIST);
 const jsonOut = option('json', null);
@@ -64,12 +69,20 @@ try {
   if (css) await page.addStyleTag({ content: css });
   await waitLive(page);
   let benchRun = null;
+  let inferenceRun = null;
   const views = {
     overview: '/',
     gpu: '/node/spark1/gpu',
     cpu: '/node/spark1/cpu',
     memory: '/node/spark1/memory',
     wall: '/wall',
+    inference: async () => {
+      // Each simulated level lasts at most a minute. Start a new one for every throttle.
+      inferenceRun = await startBench(demo.url, 'llm-inference', ['spark2'], {
+        sweep: false, concurrency: streams, requests: 256, prompt_tokens: 512, max_tokens: 512,
+      });
+      return `/benchmarks/runs/${inferenceRun}`;
+    },
     bench: async () => {
       // A long simulated thermal soak keeps the run view streaming for the whole window.
       benchRun ??= await startBench(demo.url, 'thermal-soak', ['spark1'], { minutes: 60 });
@@ -83,15 +96,25 @@ try {
       const path = typeof v === 'function' ? await v() : v;
       await navigate(page, path);
       await page.waitForTimeout(5000); // route change, lazy chunks, first data
+      const cards = page.locator('.strm-live .strm-card.is-live');
+      if (name === 'inference' && await cards.count() !== streams) throw new Error(`Expected ${streams} live stream cards before measurement`);
       await page.evaluate(() => { const p = window.__perf; p.frames.length = p.long.length = p.loaf.length = 0; p.appRaf = 0; });
       const m0 = await mainThread();
       await page.waitForTimeout(seconds * 1000);
       const raw = await page.evaluate(() => window.__perf);
       const m1 = await mainThread();
+      if (name === 'inference') {
+        if (await cards.count() !== streams) throw new Error('Inference finished during measurement');
+        const url = `${demo.url}/api/v1/bench/runs/${inferenceRun}`;
+        const cancel = await fetch(`${url}/cancel`, { method: 'POST' });
+        if (!cancel.ok) throw new Error(`Cancel inference: HTTP ${cancel.status}`);
+        await page.waitForFunction(async (u) => (await (await fetch(u)).json()).status === 'cancelled', url, { polling: 200, timeout: 10_000 });
+      }
       const busy = (k) => +((100 * (m1[k] - m0[k])) / seconds).toFixed(1);
       const f = [...raw.frames].sort((a, b) => a - b);
       const r = {
         view: name,
+        ...(name === 'inference' ? { streams } : {}),
         throttle: rate,
         frames: f.length,
         fps: +(f.length / seconds).toFixed(1),

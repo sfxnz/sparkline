@@ -312,6 +312,7 @@
   "llm": [
     {
       "port": 8000,
+      "connect_host": "127.0.0.1",
       "adapter": "prometheus",
       "software": "serve_stats",
       "version": null,
@@ -320,7 +321,10 @@
       "models": [
         {
           "name": "DeepSeek-V4.1-Flash-EXL3",
-          "context_len": 65536,
+          "id_shortened": false,
+          "context_len": 262144,
+          "served_context_tokens": 262144,
+          "cache_tokens_at_limit": null,
           "size_bytes": null,
           "vram_bytes": null,
           "expires_ts": null

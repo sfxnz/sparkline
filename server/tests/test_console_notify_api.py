@@ -12,12 +12,15 @@ import pytest
 from fastapi.testclient import TestClient
 from netports import free_ports
 
-from sparkline.common.schema import Event
+from sparkline.agent.collectors.prom import Window, parse_exposition, reduce_scrape
+from sparkline.common.schema import BenchRun, Event
 from sparkline.console.app import create_app
+from sparkline.console.bench_store import BenchStore
 from sparkline.console.config import ConsoleConfig, NodeConfig
 from sparkline.console.demo import DemoModel
 from sparkline.console.nodes import NodeSource, classify
 from sparkline.console.notify import NotifyConfig
+from sparkline.console.onboarding import ChannelTests
 from sparkline.console.store import Store
 
 TOKEN = "s3cret-browser-token"
@@ -25,6 +28,7 @@ AUTH = {"Authorization": f"Bearer {TOKEN}"}
 CANARY = "s3cr3t-canary"
 CHANNELS = "/api/v1/notify/channels"
 RULES = "/api/v1/alerts/rules"
+FACTS = "/api/v1/onboarding/facts"
 
 
 @pytest.fixture
@@ -137,6 +141,94 @@ def test_send_test_delivers_to_the_channel_and_returns_its_row(tmp_path, sink):
         assert c.get(CHANNELS, headers=AUTH).json()[0]["last"] == row["last"]
 
 
+def test_guide_counts_only_accepted_tests_of_current_channels_across_restarts(tmp_path, sink):
+    channel = hook(sink, token=CANARY)
+    with TestClient(make(tmp_path, channel)) as c:
+        assert c.get(FACTS).status_code == 401
+        assert c.get(FACTS, headers=AUTH).json() == {
+            "notify_channels": 1,
+            "tested_channels": 0,
+            "success_id": None,
+            "baseline_id": None,
+        }
+        with c.websocket_connect("/api/v1/stream", headers=AUTH) as ws:
+            assert ws.receive_json()["type"] == "hello"
+            assert c.post(f"{CHANNELS}/relay/test", headers=AUTH).json()["last"]["ok"]
+            assert ws.receive_json() == {"type": "guide_changed"}
+        assert c.get(FACTS, headers=AUTH).json()["tested_channels"] == 1
+
+    with TestClient(make(tmp_path, channel)) as c:
+        assert c.get(FACTS, headers=AUTH).json()["tested_channels"] == 1
+        sink.status = 400
+        result = c.post(f"{CHANNELS}/relay/test", headers=AUTH)
+        assert result.status_code == 200 and not result.json()["last"]["ok"]
+        assert c.get(FACTS, headers=AUTH).json()["tested_channels"] == 0
+        sink.status = 204
+        assert c.post(f"{CHANNELS}/relay/test", headers=AUTH).json()["last"]["ok"]
+        assert c.get(FACTS, headers=AUTH).json()["tested_channels"] == 1
+
+    store = Store(tmp_path / "data" / "console.sqlite")
+    assert CANARY not in str(store.db.execute("SELECT * FROM kv").fetchall())
+    store.close()
+    with TestClient(make(tmp_path, hook(sink, token="changed"))) as c:
+        assert c.get(FACTS, headers=AUTH).json()["tested_channels"] == 0
+    with TestClient(make(tmp_path, channel)) as c:
+        assert c.get(FACTS, headers=AUTH).json()["tested_channels"] == 0
+
+
+def test_a_new_topic_on_the_same_host_needs_its_own_test_and_demo_does_not_reuse_old_tests():
+    store = Store(":memory:")
+    first = NotifyConfig(name="phone", kind="ntfy", url="https://ntfy.example/phone")
+    second = NotifyConfig(name="phone", kind="ntfy", url="https://ntfy.example/new-phone")
+    channels = ChannelTests(store, [first], TOKEN.encode())
+    assert not channels.record("phone", False)
+    assert channels.record("phone", True)
+    assert not channels.record("phone", True)
+    assert not ChannelTests(store, [second], TOKEN.encode()).tested
+    demo = ChannelTests(store, [first], b"")
+    assert demo.record("phone", True)
+    assert not ChannelTests(store, [first], b"").tested
+    store.close()
+
+
+def test_guide_finds_a_complete_run_and_its_baseline_beyond_recent_history(tmp_path):
+    with TestClient(make(tmp_path)) as c:
+        store = Store(tmp_path / "data" / "console.sqlite")
+        bench = BenchStore(store.db)
+        good = BenchRun(
+            id="good", nodes=["spark1"], params={}, bench_id="gpu-matmul", status="succeeded", created_ts=1
+        )
+        for i, status in enumerate(("running", "queued", "cancelled", "failed")):
+            bench.save(good.model_copy(update={"id": status, "status": status, "created_ts": 100 + i}))
+        partial = good.model_copy(
+            update={
+                "id": "partial",
+                "bench_id": "llm-inference",
+                "created_ts": 3,
+                "metadata": {"baseline_issue": "One request failed"},
+            }
+        )
+        bench.save(partial)
+        assert c.get(FACTS, headers=AUTH).json()["success_id"] is None
+        bench.save(good)
+        assert c.get(FACTS, headers=AUTH).json()["success_id"] == "good"
+        assert c.get(FACTS, headers=AUTH).json()["baseline_id"] is None
+        bench.set_baseline(good.bench_id, good.params_key, good.id)
+        bench.save(good.model_copy(update={"id": "new", "created_ts": 2}))
+        assert c.get(FACTS, headers=AUTH).json() == {
+            "notify_channels": 0,
+            "tested_channels": 0,
+            "success_id": "new",
+            "baseline_id": "good",
+        }
+        with c.websocket_connect("/api/v1/stream", headers=AUTH) as ws:
+            assert ws.receive_json()["type"] == "hello"
+            assert c.delete("/api/v1/bench/runs/good", headers=AUTH).status_code == 200
+            assert ws.receive_json() == {"type": "guide_changed"}
+        assert c.get(FACTS, headers=AUTH).json()["baseline_id"] is None
+        store.close()
+
+
 def test_a_test_that_cannot_be_delivered_is_a_200_with_the_problem_in_the_row(tmp_path):
     (closed,) = free_ports(1)
     down = NotifyConfig(name="down", kind="webhook", url=f"http://127.0.0.1:{closed}/{CANARY}", token=CANARY)
@@ -213,6 +305,48 @@ def test_an_alert_and_its_recovery_reach_the_channel(tmp_path, sink):
         assert sink.seen[0]["body"]["text"] == "96 °C for 10 s (threshold 95 °C)"
         last = c.get(CHANNELS, headers=AUTH).json()[0]["last"]
         assert (last["ok"], last["test"], last["notices"]) == (True, False, 1)
+        assert c.get(FACTS, headers=AUTH).json()["tested_channels"] == 0
+
+
+def test_model_server_error_counter_fires_and_recovers_through_the_webhook(tmp_path, sink):
+    rule = {
+        "id": "errors",
+        "name": "Failed requests",
+        "nodes": ["spark3"],
+        "metric": "llm.8001.failures_per_s",
+        "threshold": 0,
+        "for_s": 0,
+    }
+    with TestClient(make(tmp_path, hook(sink))) as c:
+        assert c.put(RULES, json=[rule], headers=AUTH).status_code == 200
+        cluster = c.app.state.cluster
+        src = NodeSource("spark3", "http://127.0.0.1:1", cluster)
+        c.portal.call(cluster.add_source, src)
+        model, window = DemoModel("spark3", time.time()), Window()
+
+        def collect(t, errors):
+            text = f'vllm:request_success_total{{finished_reason="error"}} {errors}\n'
+            window.push(reduce_scrape(parse_exposition(text), "vllm:", t))
+            sample = model.sample_at(time.time(), seq=t)
+            [server] = sample.llm
+            server.values = {"up": 1, **window.derive()}
+            c.portal.call(src.got_sample, sample)
+
+        collect(0, 100)  # the counter itself tells us nothing about recent failures
+        assert c.get("/api/v1/events", headers=AUTH).json() == []
+        collect(2, 101)
+        until(lambda: len(sink.seen) == 1)
+        assert sink.seen[0]["body"]["text"] == "0.5 failures/s (threshold 0 failures/s)"
+        collect(12, 101)  # ten measured seconds with no new errors
+        until(lambda: len(sink.seen) == 2)
+        assert heard(sink) == [
+            ("firing", "warning", "Failed requests on spark3 · port 8001"),
+            ("resolved", "warning", "Resolved: Failed requests on spark3 · port 8001"),
+        ]
+        recovered, alert = c.get("/api/v1/events?node=spark3", headers=AUTH).json()
+        assert alert["resolved_ts"] == recovered["ts"]
+        assert alert["metric"] == recovered["metric"] == rule["metric"]
+        assert (alert["value"], recovered["value"]) == (0.5, 0)
 
 
 def test_disabling_a_rule_whose_alert_is_firing_tells_the_channel_the_alert_ended(tmp_path, sink):

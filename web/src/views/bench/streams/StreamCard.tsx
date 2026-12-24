@@ -2,8 +2,7 @@
 // answer, newest line at the bottom), and tokens against the output limit. A card is a button: it opens the stream
 // large in a dialog that stays live. Text types itself (typewriter.ts); everything else re-renders with the snapshot.
 import { Check, CircleX, Copy, Pause, Play } from 'lucide-react';
-import { useState, type CSSProperties } from 'react';
-import { AnimatedNumber } from '../../../design/components/AnimatedNumber';
+import { memo, useState, type CSSProperties } from 'react';
 import { Badge } from '../../../design/components/Badge';
 import { Button } from '../../../design/components/Button';
 import { Dialog } from '../../../design/components/Dialog';
@@ -12,14 +11,13 @@ import '../../../design/components/StatusPill.css';
 import { useCopy } from '../../../design/copy';
 import { MODELLED_FIGURES, type Modelled } from '../model';
 import { ModelledNote } from '../parts';
-import { formatMs, formatTokS, slotLabel, STATE_LOOK, streamSummary, type CardState, type Density, type SlotText, type Stream } from './model';
+import { formatMs, formatTokS, keepTail, slotLabel, STATE_LOOK, streamSummary, type CardState, type Density, type SlotText, type Stream } from './model';
 import { useCountUp, useTypewriter } from './typewriter';
 
-const rateText = (n: number) => formatTokS(n);
 const waitText = (ms: number) => formatMs(ms);
 
 /** State as icon + word in its tone (the accent for decoding, which is activity rather than status). */
-export function StatePill({ state, iconOnly }: { state: CardState; iconOnly?: boolean }) {
+export const StatePill = memo(function StatePill({ state, iconOnly }: { state: CardState; iconOnly?: boolean }) {
   const look = STATE_LOOK[state];
   const Icon = look.icon;
   return (
@@ -28,11 +26,11 @@ export function StatePill({ state, iconOnly }: { state: CardState; iconOnly?: bo
       <span className={iconOnly ? 'visually-hidden' : 'status__label'}>{look.label}</span>
     </span>
   );
-}
+});
 
-function Typed({ text, added, id, live, className }: { text: string; added: number; id: string; live: boolean; className?: string }) {
-  const ref = useTypewriter(text, added, id, live);
-  return <span ref={ref} className={className} />;
+function Typed({ text, added, id, live, preview }: { text: string; added: number; id: string; live: boolean; preview?: number }) {
+  const ref = useTypewriter(text, added, id, live, preview);
+  return <span ref={ref} />;
 }
 
 function WaitCounter({ ms, id }: { ms: number | null; id: string }) {
@@ -48,19 +46,21 @@ interface TextProps {
 }
 
 /** Reasoning (muted, under a small label) then the answer, with a caret after whichever is being written. */
-function StreamText({ stream: s, text, state, live, oneLine }: TextProps & { oneLine?: boolean }) {
+function StreamText({ stream: s, text, state, live, preview, snapshotOnly }: TextProps & { preview?: Density; snapshotOnly?: boolean }) {
   const id = text?.key ?? `${s.slot}:${s.req}`;
   const think = text?.think ?? s.think;
   const answer = text?.answer ?? s.text;
   const thinking = !answer && !!think;
   const caret = state === 'decode' && live ? <span className="strm-caret" aria-hidden="true" /> : null;
-  if (oneLine) {
+  // Cards only lay out their visible tail. The dialog retains all accumulated text and full-rate typing.
+  const cap = preview === 'large' ? 1024 : preview === 'medium' ? 512 : undefined;
+  if (preview === 'compact') {
     return (
       <span className="strm-line">
         {thinking ? <span className="strm-line__tag">Thinking</span> : null}
         <span className={`strm-line__text${thinking ? ' is-think' : ''}`}>
           <span className="strm-line__inner">
-            <Typed text={thinking ? think : answer} added={(thinking ? text?.thinkAdded : text?.added) ?? 0} id={`${id}:${thinking ? 't' : 'a'}`} live={live} />
+            <span>{keepTail(thinking ? think : answer, 160)}</span>
             {caret}
           </span>
         </span>
@@ -72,13 +72,13 @@ function StreamText({ stream: s, text, state, live, oneLine }: TextProps & { one
       {think ? (
         <span className="strm-think">
           <span className="strm-think__label">Thinking</span>
-          <Typed text={think} added={text?.thinkAdded ?? 0} id={id} live={live} />
+          <Typed text={think} added={text?.thinkAdded ?? 0} id={id} live={live && !snapshotOnly} preview={cap} />
           {thinking ? caret : null}
         </span>
       ) : null}
       {answer || (caret && !thinking) ? (
         <span className="strm-answer">
-          <Typed text={answer} added={text?.added ?? 0} id={id} live={live} />
+          <Typed text={answer} added={text?.added ?? 0} id={id} live={live && !snapshotOnly} preview={cap} />
           {caret}
         </span>
       ) : null}
@@ -88,6 +88,7 @@ function StreamText({ stream: s, text, state, live, oneLine }: TextProps & { one
 
 interface CardProps extends TextProps {
   density: Density;
+  snapshotOnly?: boolean;
   /** Requests in this level, for "request 3 of 8". */
   requests: number;
   /** An llm-showcase stream: its prompt under the head instead of a request number. */
@@ -95,7 +96,7 @@ interface CardProps extends TextProps {
   onOpen: (slot: number) => void;
 }
 
-export function StreamCard({ stream: s, text, state, density, requests, showcase = false, live, onOpen }: CardProps) {
+export function StreamCard({ stream: s, text, state, density, snapshotOnly, requests, showcase = false, live, onOpen }: CardProps) {
   const rate = s.tok_s;
   const compact = density === 'compact';
   const fill = s.max ? Math.min(1, s.tokens / s.max) : state === 'done' ? 1 : 0;
@@ -118,7 +119,7 @@ export function StreamCard({ stream: s, text, state, density, requests, showcase
               <span className="strm-card__dash">—</span>
             ) : (
               <>
-                <AnimatedNumber value={rate} format={rateText} className="strm-card__num" />
+                <span className="num strm-card__num">{formatTokS(rate)}</span>
                 <span className="strm-card__unit">tok/s</span>
               </>
             )}
@@ -130,7 +131,7 @@ export function StreamCard({ stream: s, text, state, density, requests, showcase
           <span className="strm-body strm-body--wait">
             {compact ? null : <TextLines count={density === 'large' ? 4 : 2} />}
             <span className="strm-wait">
-              {compact ? 'Waiting' : 'Waiting for first token'} · {live ? <WaitCounter ms={s.elapsed_ms} id={id} /> : <span className="num">{formatMs(s.elapsed_ms)}</span>}
+              {compact ? 'Waiting' : 'Waiting for first token'} · {live && !snapshotOnly ? <WaitCounter ms={s.elapsed_ms} id={id} /> : <span className="num">{formatMs(s.elapsed_ms)}</span>}
             </span>
           </span>
         ) : state === 'idle' ? (
@@ -141,7 +142,7 @@ export function StreamCard({ stream: s, text, state, density, requests, showcase
           <span className="strm-body strm-body--empty strm-error">{s.error ?? 'Failed before the first token'}</span>
         ) : (
           <span className="strm-body" aria-live="off">
-            <StreamText stream={s} text={text} state={state} live={live} oneLine={compact} />
+            <StreamText stream={s} text={text} state={state} live={live} preview={density} snapshotOnly={snapshotOnly} />
             {state === 'error' && s.error && !compact ? (
               <span className="strm-error tone-crit">
                 <CircleX aria-hidden="true" />

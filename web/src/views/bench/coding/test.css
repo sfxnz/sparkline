@@ -1,0 +1,31 @@
+.coding-test { overflow-wrap: anywhere; }
+.coding-test header > h1 { font-size: var(--fs-title1); margin: 0 0 var(--space-2); }
+.coding-test header > p { margin: 0; color: var(--text-2); font-size: var(--fs-footnote); }
+.coding-test .ds-select, .coding-test .ds-select select { width: 100%; min-width: 0; text-overflow: ellipsis; }
+.coding-test .coding-tools .ds-select { width: auto; }
+.coding-test .coding-check { display: flex; align-items: center; gap: var(--space-2); max-width: none; cursor: pointer; min-height: 2.5rem; }
+.coding-test .coding-check input { width: 1.15rem; height: 1.15rem; flex: none; accent-color: var(--accent); }
+.coding-test strong { color: var(--text-1); }
+.coding-test progress { width: 100%; accent-color: var(--accent); }
+.coding-trial {
+  display: grid; gap: var(--space-3); align-items: center;
+  grid-template-columns: 1fr 1.3fr 1.15fr .85fr;
+  font-size: var(--fs-footnote); font-variant-numeric: tabular-nums;
+  border-block-end: var(--hairline) solid var(--separator);
+  padding-block: var(--space-2);
+}
+.coding-readings { overflow: auto; }
+.coding-readings table { width: 100%; border-collapse: collapse; font-size: var(--fs-footnote); font-variant-numeric: tabular-nums; }
+.coding-readings caption { text-align: start; font-weight: 600; padding-block: var(--space-2); }
+.coding-readings th, .coding-readings td { text-align: start; padding: var(--space-2); white-space: nowrap; border-block-end: var(--hairline) solid var(--separator); }
+.coding-readings .is-best { background: var(--fill-1); color: var(--accent-text); font-weight: 600; }
+@media (max-width: 660px) {
+  .coding-trial { grid-template-columns: 1fr 1fr; gap: var(--space-2); }
+  .coding-test .coding-profile__fields { grid-template-columns: 1fr; }
+  .coding-test .coding-tools .ds-select { width: 100%; }
+  .coding-test .coding-check { min-height: 44px; }
+}
+
+.bench-coding-links { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-block-start: var(--space-2); }
+
+.coding-balance { padding: var(--space-3); border-radius: var(--radius-md); background: var(--fill-1); }

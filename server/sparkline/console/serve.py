@@ -44,6 +44,7 @@ from ..common.schema import (
 )
 from .bench import BROADCAST_MIN_S, BenchManager, new_run_id
 from .cluster import Cluster
+from .fit import current_sample, host_available
 from .nodes import AuthRejected, classify
 from .recipes import Catalog, Head, ServeError
 from .serve_store import ServeStore
@@ -370,8 +371,8 @@ def check_memory(f: Facts) -> list[Check]:
                 _failed(
                     "memory",
                     n,
-                    f"{n} has not reported its memory yet",
-                    "The console has no sample from its agent to read MemAvailable from",
+                    f"{n} has no current memory reading",
+                    "The latest connection needs a fresh, successful memory sample",
                     "Check again in a few seconds",
                 )
             )
@@ -583,7 +584,7 @@ class ServeManager:
         for n in done_nodes:
             self.workload.release_serve_node(serve.id, n)
         if live_nodes:
-            self.workload.set_serve(serve.id, serve.name, serve.status, live_nodes)
+            self.workload.set_serve(serve.id, serve.name, serve.status, live_nodes, serve=serve)
 
     def _spawn(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task:
         t = asyncio.create_task(coro)
@@ -653,6 +654,16 @@ class ServeManager:
                     )
         return out
 
+    def _available_memory(self) -> dict[str, int]:
+        now = time.monotonic()
+        available = {}
+        for node, src in self.cluster.sources.items():
+            reading = current_sample(src, now, self.cluster.settings.stale_after_s)
+            free = host_available(reading)
+            if free is not None:
+                available[node] = free
+        return available
+
     async def _facts(self, head: Head) -> tuple[Facts, dict[str, list[PlannedStep]]]:
         m = head.manifest
         sources = self.cluster.sources
@@ -664,7 +675,7 @@ class ServeManager:
             owner=self.catalog.owner,
             manifest=m,
             cluster={n: src.state for n, src in sources.items()},
-            available={n: s.mem.available for n, src in sources.items() if (s := src.latest_sample())},
+            available=self._available_memory(),
             serve=dict(zip(sources, infos, strict=True)),
             gated=gated,
             taken=self._taken(),
@@ -683,7 +694,11 @@ class ServeManager:
                     refused[node] = e.problem
 
             await asyncio.gather(*(plan(n) for n in chosen))
-        f = replace(f, chosen=chosen, node_facts=node_facts, refused=refused)
+        # Planning can take several samples. Recheck the chosen ranks without rerouting
+        # a confirmed start to a different machine if their memory changed in that time.
+        f = replace(
+            f, chosen=chosen, node_facts=node_facts, refused=refused, available=self._available_memory()
+        )
         return f, {n: steps[n] for n in chosen if n in steps}
 
     def _request(self, serve_id: str, head: Head, facts: NodeFacts) -> ServeStart:
@@ -766,6 +781,9 @@ class ServeManager:
             head=head_node,
             status="starting",
             created_ts=now,
+            # A catalog refresh may already describe another commit. Only the verified manifest
+            # from this start can supply a profile, including after a console restart.
+            capacity=m.capacity.model_copy() if m.capacity else None,
             nodes={
                 n: NodeServeState(
                     serve_id=serve_id,

@@ -191,7 +191,8 @@ describe('joinSpanRefresh recovery, offline energy 503 skip, and reactive Update
   });
 
   it('UpdatedAgo subscribes reactively to cluster clockOffset', () => {
-    const nowSec = Math.floor(Date.now() / 1000);
+    const nowSec = 1_700_000_000;
+    vi.useFakeTimers({ now: nowSec * 1000 });
     useCluster.setState({ clockOffset: 0 });
     render(createElement(UpdatedAgo, { ts: nowSec - 10 }));
     expect(screen.getByText(/Updated 10\s*s ago/)).toBeInTheDocument();

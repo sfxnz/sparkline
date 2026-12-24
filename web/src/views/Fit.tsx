@@ -29,6 +29,8 @@ import {
   headroomBar,
   KV_DTYPES,
   maxContextOf,
+  parseContext,
+  parseStreams,
   rangeText,
   readFrom,
   refusalOf,
@@ -42,6 +44,10 @@ import {
   type ReadFrom,
   type SizeUnit,
 } from './fit/model';
+import { CodingPlanner } from './fit/CodingPlanner';
+import { deepSeekSource } from './fit/deepseekSource';
+import { AGENT_DEFAULTS, tokenLabel } from './fit/goals';
+import { ModelSources } from './fit/ModelSources';
 import './fit/fit.css';
 import './views.css';
 
@@ -57,7 +63,7 @@ const NOT_COUNTED = "A second model the repo loads, a draft model's target and t
 type Lookup = { status: 'idle' } | { status: 'loading' } | { status: 'error'; problem: Problem };
 type Run = { status: 'idle' } | { status: 'loading' } | { status: 'error'; problem: Problem } | { status: 'done'; from: ReadFrom; request: FitRequest; response: FitResponse };
 
-function useFitPresets(focusNode: string | null): FitPreset[] {
+function useFitPresets(focusNode: string | null) {
   const order = useCluster((s) => s.order);
   const serves = useServes((s) => s.serves);
   const canFetchRecipes = useConnection((s) => s.everLive && s.status === 'live');
@@ -79,40 +85,67 @@ function useFitPresets(focusNode: string | null): FitPreset[] {
     () => '',
   );
 
-  return useMemo(
+  const presets = useMemo(
     () =>
       collectFitPresets({
         order,
         latestByNode: (id) => liveStore.latest(id),
         serves,
-        recipes,
+        recipes: recipes.filter((r) => !r.capacity && r.models.length === 1),
         focusNode,
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [order, serves, recipes, focusNode, sampleRev],
   );
+  return { presets, recipes, loading: recipesLoad.state === 'loading', unavailable: recipesLoad.state !== 'ready' || !!recipesLoad.data.problem };
 }
 
 export default function Fit() {
+  const params = new URLSearchParams(useSearch());
+  const { presets, ...sources } = useFitPresets(params.get('node')?.trim() || null);
+  // Keep numeric links self-contained. File and recipe sources never fall through to a public lookup.
+  return (
+    <ModelSources {...sources}>
+      <ModelForm key={JSON.stringify([params.get('context'), params.get('streams')])} presets={presets} />
+    </ModelSources>
+  );
+}
+
+function ModelForm({ presets }: { presets: FitPreset[] }) {
   const search = useSearch();
   const [pathname, navigate] = useLocation();
   const params = useMemo(() => new URLSearchParams(search), [search]);
   const urlRepo = params.get('repo')?.trim() ?? '';
   const focusNode = params.get('node')?.trim() || null;
+  const urlContext = params.get('context');
+  const urlStreams = params.get('streams');
 
-  const [draft, setDraft] = useState<Draft>(() => (urlRepo ? { ...EMPTY_DRAFT, repo: urlRepo } : EMPTY_DRAFT));
+  const [draft, setDraft] = useState<Draft>(() => ({
+    ...EMPTY_DRAFT,
+    repo: urlRepo,
+    context: urlContext ?? EMPTY_DRAFT.context,
+    streams: urlStreams ?? EMPTY_DRAFT.streams,
+  }));
+  const explicitContext = useRef(urlContext !== null);
   const [lookup, setLookup] = useState<Lookup>({ status: 'idle' });
   const [run, setRun] = useState<Run>({ status: 'idle' });
   const [submitted, setSubmitted] = useState(false);
   // Counts the lookups that have answered. An estimate asked for before one of them is for a model the form
   // no longer holds, so its answer is dropped.
   const lookups = useRef(0);
-  const syncedUrlRepoRef = useRef<string>('');
-  const presets = useFitPresets(focusNode);
+  const syncedUrlRepoRef = useRef('');
+  const pending = useRef(0);
 
   const parsed = toRequest(draft);
   const errors = submitted && !parsed.ok ? parsed.errors : {};
-  const set = (patch: Partial<Draft>) => { setDraft((d) => ({ ...d, ...patch })); };
+  const set = (patch: Partial<Draft>) => {
+    if (patch.context !== undefined) explicitContext.current = true;
+    if (patch.repo !== undefined && lookup.status === 'loading') {
+      pending.current++;
+      setLookup({ status: 'idle' });
+    }
+    setDraft((d) => ({ ...d, ...patch }));
+  };
   // A fact the user types is the user's, so it is held with no repo on it and the form stops naming one.
   const typeShape = (patch: Partial<{ layers: string; kvHeads: string; headDim: string }>) => {
     setDraft((d) => ({ ...d, shape: { from: 'hand', layers: d.shape.layers, kvHeads: d.shape.kvHeads, headDim: d.shape.headDim, ...patch } }));
@@ -124,7 +157,9 @@ export default function Fit() {
   const weights = draft.weights;
   const shape = draft.shape;
   const from = readFrom(draft);
-  const context = parsed.ok ? parsed.request.context_tokens : null;
+  const context = parseContext(draft.context);
+  const streams = parseStreams(draft.streams);
+  const totalTokens = context !== null && streams !== null ? context * streams : 0;
   const maxContext = maxContextOf(draft);
   const staleResult = run.status === 'done' && (!parsed.ok || !sameRequest(parsed.request, run.request));
 
@@ -137,21 +172,19 @@ export default function Fit() {
   );
 
   const performLookup = useCallback(
-    async (targetRepo: string, opts?: { syncToUrl?: boolean; isCancelled?: () => boolean; contextOverride?: number | null }) => {
+    async (targetRepo: string) => {
       const clean = targetRepo.trim();
-      if (!clean) return;
-      if (opts?.syncToUrl) {
-        syncedUrlRepoRef.current = clean;
-        syncUrl({ repo: clean });
-      }
+      // ModelSources handles these links locally, including typed IDs and Quick fill.
+      if (!clean || deepSeekSource(clean)) return;
+      const requestId = ++pending.current;
       setLookup({ status: 'loading' });
       let read: ModelFacts | ModelShape | null;
       try {
         read = await api.fitLookup(clean);
-        if (opts?.isCancelled?.()) return;
+        if (requestId !== pending.current) return;
         setLookup({ status: 'idle' });
       } catch (e) {
-        if (opts?.isCancelled?.()) return;
+        if (requestId !== pending.current) return;
         setLookup({ status: 'error', problem: problemOf(e, 'look up the model') });
         // An answer given without a lookup is about no model, so the model on the form and its result stay.
         const refusal = refusalOf(e);
@@ -160,46 +193,51 @@ export default function Fit() {
         // stay on a form that now names this one.
         read = refusal.shape;
       }
-      setDraft((d) => {
-        const next = fromLookup({ ...d, repo: clean }, clean, read);
-        return opts?.contextOverride && opts.contextOverride > 0 ? { ...next, context: String(opts.contextOverride) } : next;
-      });
+      setDraft((d) => fromLookup({ ...d, repo: clean }, clean, read));
       // Reset validation state so freshly cleared fields from a lookup/refusal don't immediately show red errors.
       setSubmitted(false);
       // The result on the page was built from the model this lookup has just replaced, so it goes too.
       lookups.current += 1;
       setRun({ status: 'idle' });
     },
-    [syncUrl],
+    [],
   );
 
   useEffect(() => {
-    if (!urlRepo) return;
+    // Explicit lookups also update the address bar. Back/forward and direct links can
+    // replace a slow lookup, even when React replays this effect in development.
     if (urlRepo === syncedUrlRepoRef.current) return;
-    syncedUrlRepoRef.current = urlRepo;
-    let cancelled = false;
-    setDraft((d) => (d.repo.trim() === urlRepo ? d : { ...d, repo: urlRepo }));
-    void performLookup(urlRepo, { isCancelled: () => cancelled });
-    return () => {
-      cancelled = true;
-    };
+    const id = ++pending.current;
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (!active || id !== pending.current) return;
+      syncedUrlRepoRef.current = urlRepo;
+      setDraft((d) => d.repo.trim() === urlRepo ? d : { ...d, repo: urlRepo });
+      if (urlRepo) void performLookup(urlRepo);
+      else setLookup({ status: 'idle' });
+    });
+    return () => { active = false; };
   }, [urlRepo, performLookup]);
 
   const lookUp = () => {
     if (!repo || lookup.status === 'loading') return;
-    void performLookup(repo, { syncToUrl: true });
+    syncedUrlRepoRef.current = repo;
+    syncUrl({ repo });
+    void performLookup(repo);
   };
 
   const applyPreset = (preset: FitPreset) => {
     if (lookup.status === 'loading') return;
     syncedUrlRepoRef.current = preset.repo;
     syncUrl({ repo: preset.repo, node: preset.nodeId ?? focusNode ?? null });
+    // A linked, typed or preset workload takes priority over the running server's current window.
+    const useServerContext = !explicitContext.current && preset.contextLen !== null && preset.contextLen > 0;
     setDraft((d) => ({
       ...d,
       repo: preset.repo,
-      context: preset.contextLen && preset.contextLen > 0 ? String(preset.contextLen) : d.context,
+      context: useServerContext ? String(preset.contextLen) : d.context,
     }));
-    void performLookup(preset.repo, { contextOverride: preset.contextLen });
+    void performLookup(preset.repo);
   };
 
   const submit = async (e: SyntheticEvent) => {
@@ -217,10 +255,22 @@ export default function Fit() {
     if (lookups.current === asked) setRun(answer);
   };
 
+  // The manual one-shot estimate has its own workload. The planner only consumes validated model facts.
+  const model = toRequest({ ...draft, streams: '1', context: '1' });
+  const current = lookup.status !== 'loading' && !(lookup.status === 'error' && from.size) && (!from.shape || from.shape === repo) && (!from.size || from.size === repo);
+
+  const lookedUp = weights.from === 'lookup' && shape.from === 'lookup';
+  const planner = current && model.ok ? (
+    <CodingPlanner
+      key={JSON.stringify([model.request.facts, from.size, from.shape])}
+      source={{ facts: model.request.facts, kv_dtype: model.request.kv_dtype }}
+      label={model.request.facts.repo ?? 'Manual model details'}
+    />
+  ) : null;
+
   return (
-    <div className="view view--narrow fit-view">
-      <h1 className="visually-hidden">Will it fit?</h1>
-      <Panel title="Model" subtitle="Weights plus a KV cache that grows with context length. Look a repo up, or enter its facts.">
+    <>
+      <Panel title="Model" subtitle="Look up a public repo or enter the model details below. The coding plan updates with available memory.">
         {presets.length > 0 ? (
           <div className="fit-presets" role="group" aria-label="Active model presets">
             <span className="fit-presets__label">Quick fill</span>
@@ -241,12 +291,12 @@ export default function Fit() {
           </div>
         ) : null}
 
-        <form className="fit-form" onSubmit={(e) => { void submit(e); }} noValidate>
+        <div className="fit-form fit-source-inputs">
           <FormField
             id="fit-repo"
             label="Hugging Face repo"
             hint="Optional public repo ID — press Enter or Look up to fill facts (safetensors only)."
-            className="fit-wide fit-field"
+            className="fit-field"
           >
             {(props) => (
               <>
@@ -275,8 +325,20 @@ export default function Fit() {
               </>
             )}
           </FormField>
+          <FormField id="fit-kv-dtype" label="KV cache dtype" hint="fp8 halves the KV cache where supported." className="fit-field">
+            {(props) => (
+              <Select id={props.id} aria-describedby={props['aria-describedby']} value={draft.kvDtype} onChange={(e) => { set({ kvDtype: e.target.value as KvDtype }); }}>
+                {KV_DTYPES.map((k) => <option key={k.value} value={k.value}>{k.label}</option>)}
+              </Select>
+            )}
+          </FormField>
           {lookup.status === 'error' ? <div className="fit-wide"><ProblemBanner problem={lookup.problem} /></div> : null}
 
+        </div>
+      </Panel>
+      {lookedUp ? planner : null}
+      <Panel title="Model details and single-GPU estimate" subtitle="Check a specific stream count and context on each node. These two settings are separate from the coding plan.">
+        <form className="fit-form" onSubmit={(e) => { void submit(e); }} noValidate>
           {weights.from === 'lookup' ? (
             <FormField
               id="fit-weights"
@@ -312,7 +374,7 @@ export default function Fit() {
               )}
             </FormField>
           )}
-          <FormField id="fit-layers" label="Layers" hint="num_hidden_layers from the model config." className="fit-field">
+          <FormField id="fit-layers" label="Layers" hint={shape.from === 'lookup' && shape.hybrid ? `${shape.hybrid.attention_layers} of ${shape.layers} layers store KV. Editing the shape switches to uniform attention.` : 'num_hidden_layers from the model config.'} className="fit-field">
             {(props) => (
               <NumberField id={props.id} describedBy={props['aria-describedby']} value={shape.layers} onChange={(layers) => { typeShape({ layers }); }} error={errors.layers} />
             )}
@@ -335,26 +397,50 @@ export default function Fit() {
           <FormField
             id="fit-context"
             label="Context length"
-            hint={
-              maxContext === null
-                ? 'Tokens the server is started with, for example 32768.'
+            hint={<>
+              1K = 1,024 tokens.{' '}
+              <span>{maxContext === null
+                ? 'Per stream, including the prompt and reply.'
                 : context !== null && context > maxContext
                   ? `More than this model supports (${maxContext.toLocaleString('en')} tokens).`
-                  : `This model supports up to ${maxContext.toLocaleString('en')} tokens.`
-            }
+                  : `This model supports up to ${maxContext.toLocaleString('en')} tokens.`}</span>
+            </>}
             className="fit-field"
           >
             {(props) => (
               <NumberField id={props.id} describedBy={props['aria-describedby']} unit="tokens" value={draft.context} onChange={(v) => { set({ context: v }); }} error={errors.context} width="11rem" />
             )}
           </FormField>
-          <FormField id="fit-kv-dtype" label="KV cache dtype" hint="fp8 halves the KV cache where supported." className="fit-field">
+          <FormField id="fit-streams" label="Concurrent streams" hint="1–32 simultaneous requests, each with its own context." className="fit-field">
             {(props) => (
-              <Select id={props.id} aria-describedby={props['aria-describedby']} value={draft.kvDtype} onChange={(e) => { set({ kvDtype: e.target.value as KvDtype }); }}>
-                {KV_DTYPES.map((k) => <option key={k.value} value={k.value}>{k.label}</option>)}
-              </Select>
+              <NumberField id={props.id} describedBy={props['aria-describedby']} value={draft.streams} onChange={(streams) => { set({ streams }); }} error={errors.streams} />
             )}
           </FormField>
+          <div className="fit-wide fit-workload" role="group" aria-label="Coding workload presets">
+            <div className="fit-presets__list">
+              <span className="fit-presets__label">Local coding</span>
+              {[AGENT_DEFAULTS.min_context, AGENT_DEFAULTS.goal_context].map((tokens) => {
+                const selected = context === tokens && streams === AGENT_DEFAULTS.max_agents;
+                return (
+                  <Button
+                    key={tokens}
+                    size="sm"
+                    variant={selected ? 'primary' : 'secondary'}
+                    aria-pressed={selected}
+                    onClick={() => { set({ streams: String(AGENT_DEFAULTS.max_agents), context: String(tokens) }); }}
+                  >
+                    {tokenLabel(tokens)} × {AGENT_DEFAULTS.max_agents} streams
+                  </Button>
+                );
+              })}
+            </div>
+            {context !== null && streams !== null && Number.isSafeInteger(totalTokens) ? (
+              <p>
+                {streams} {streams === 1 ? 'stream' : 'streams'} × {context.toLocaleString('en')} tokens = {totalTokens.toLocaleString('en')} total KV tokens.
+                Each context includes the prompt and reply.
+              </p>
+            ) : null}
+          </div>
           <div className="fit-wide fit-actions">
             <Button type="submit" variant="primary" disabled={run.status === 'loading' || lookup.status === 'loading'}>
               {run.status === 'loading' ? 'Estimating…' : 'Estimate'}
@@ -363,6 +449,7 @@ export default function Fit() {
         </form>
       </Panel>
 
+      {!lookedUp ? planner : null}
       {run.status === 'error' ? <ProblemBanner problem={run.problem} /> : null}
       {run.status === 'done' ? (
         <Result
@@ -379,12 +466,14 @@ export default function Fit() {
         <summary>Model architecture caveats</summary>
         <ul className="fit-caveats__list">
           <li><strong>Activation overhead:</strong> Total range adds 10–20% above weights and KV cache for activations and the compute graph.</li>
-          <li><strong>Uniform attention:</strong> KV cache models every layer at one width (KV heads × head size) run once per token; looked-up shapes match vLLM defaults unless attention is windowed.</li>
+          <li><strong>Uniform attention</strong> assumes one KV entry of the same width in every layer for each token. Manual shapes use this estimate.</li>
+          <li>Recognized Qwen hybrid text models count KV only for full attention layers and add fixed state for linear attention. Use engine limits for extra checkpoints, speculative decoding or image inputs.</li>
           <li><strong>MLA, windowed &amp; hybrid models:</strong> May overestimate models sharing a latent KV cache (MLA, e.g. DeepSeek/Kimi), sliding-window attention, or non-attention layers (Mamba, convolution, linear attention), and may underestimate wider or repeated layers.</li>
-          <li><strong>Not modelled:</strong> GGUF files, multi-GPU tensor/pipeline splits, draft or adapter models, AMD GTT limits, and macOS wired-memory limits.</li>
+          <li>Open local files for supported GGUF models. The manual estimate covers one copy on one GPU. The coding plan also compares independent copies and two-Spark TP2. Use engine limits for nonuniform caches or offloaded weights.</li>
+          <li>Draft or adapter models, AMD GTT limits and macOS wired-memory limits need separate checks.</li>
         </ul>
       </details>
-    </div>
+    </>
   );
 }
 
@@ -455,7 +544,10 @@ function Result({
   onClearFocusNode: () => void;
 }) {
   const { estimate, nodes } = response;
-  const what = `${request.facts.repo ?? 'This model'} at ${request.context_tokens.toLocaleString('en')} tokens of context, ${request.kv_dtype} KV cache`;
+  const streams = request.streams ?? 1;
+  const context = request.context_tokens.toLocaleString('en');
+  const workload = streams === 1 ? `${context} tokens of context` : `${streams} streams × ${context} tokens each`;
+  const what = `${request.facts.repo ?? 'This model'} at ${workload}, ${request.kv_dtype} KV cache`;
   const allTyped = from.size === null && from.shape === null;
   const workedOut = request.facts.head_dim_worked_out;
   const overMaxContext = request.facts.max_context !== null && request.context_tokens > request.facts.max_context;
@@ -464,7 +556,7 @@ function Result({
   return (
     <Panel
       title="Result"
-      subtitle={`${what}${allTyped ? ', from facts typed by hand' : ''}. Free memory is each node's latest sample.`}
+      subtitle={`${what}${allTyped ? ', from facts typed by hand' : ''}. This estimates a fresh load using each node's latest free memory. It cannot measure room in a running server's live KV cache.`}
       actions={
         focusNode ? (
           <Button size="sm" variant="ghost" onClick={onClearFocusNode}>
@@ -487,7 +579,7 @@ function Result({
           <Banner
             tone="warn"
             title={`Context length exceeds this model's ${request.facts.max_context.toLocaleString('en')}-token limit`}
-            text={`Requested ${request.context_tokens.toLocaleString('en')} tokens. Memory estimates still model the full KV cache, though the model may reject or degrade past its supported context window.`}
+            text={`Requested ${context} tokens${streams > 1 ? ' per stream' : ''}. A memory fit does not establish model support. The model may reject this context or give lower-quality replies.`}
           />
         </div>
       ) : null}
@@ -502,7 +594,11 @@ function Result({
         <div>
           <dt>KV cache</dt>
           <dd className="num">{formatBytes(estimate.kv_bytes)}</dd>
+          {streams > 1 ? <dd className="fit-sums__detail">{(request.context_tokens * streams).toLocaleString('en')} tokens across {streams} streams</dd> : null}
           <dd className="fit-sums__detail">{formatBytes(estimate.kv_bytes_per_token)} per token</dd>
+          {request.facts.hybrid && estimate.state_bytes ? (
+            <dd className="fit-sums__detail">{request.facts.hybrid.attention_layers} KV layers plus {formatBytes(estimate.state_bytes)} of recurrent state across {streams === 1 ? 'one stream' : `${streams} streams`}</dd>
+          ) : null}
           <dd className="fit-sums__detail">{from.shape === null ? 'shape typed by hand' : `shape ${shapeSource(from.shape, workedOut)}`}</dd>
           {from.shape === null ? <dd className="fit-sums__detail">{TYPED_SHAPE}</dd> : null}
         </div>

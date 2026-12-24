@@ -181,8 +181,21 @@ test.describe.serial('benchmark flows', () => {
   });
 
   test('LLM inference shows every concurrent stream live, then the sweep, the timeline and the final outputs', async ({ page }) => {
-    test.setTimeout(120_000);
-    await runLlmSweep(page);
+    test.setTimeout(150_000);
+    await page.goto('/node/spark1');
+    const server = page.getByRole('region', { name: 'Model server on port 8000' });
+    const model = await server.getByRole('heading').innerText();
+    await server.getByRole('link', { name: 'Benchmark this model' }).click();
+    const configure = page.getByRole('dialog', { name: 'Configure LLM inference' });
+    await expect(configure.getByLabel('Endpoint', { exact: true })).toHaveValue('http://127.0.0.1:8000');
+    await expect(configure.getByLabel('Model', { exact: true })).toHaveValue(model);
+    await expect(configure.getByLabel('Workload preset')).toHaveValue('chat');
+    await expect(configure.getByLabel('Run mode')).toHaveValue('8');
+    await configure.getByRole('button', { name: /Review & run/ }).click();
+    const review = page.getByRole('dialog', { name: 'Run LLM inference?' });
+    await expect(review).toContainText('32 requests');
+    await expect(review).toContainText(model);
+    await review.getByRole('button', { name: 'Run benchmark' }).click();
     const streams = page.getByRole('region', { name: 'Concurrency streams' });
     await expect(streams).toBeVisible({ timeout: 15_000 });
     const rail = streams.getByRole('list', { name: 'Concurrency levels' });
@@ -213,6 +226,83 @@ test.describe.serial('benchmark flows', () => {
     await outputs.getByText('Show 8 streams').click();
     await expect(outputs.getByRole('list', { name: 'Final outputs' }).getByRole('listitem')).toHaveCount(8);
     await axeBothThemes(page, 'sweep finished');
+
+    const planner = sweep.getByRole('region', { name: 'Capacity planner' });
+    await expect(planner).toContainText('Highest match');
+    await planner.getByLabel(/First token p95, max/).fill('1');
+    await expect(planner).toContainText('No recorded match');
+    await planner.getByLabel(/First token p95, max/).fill('850');
+    await expect(planner).toContainText('Highest match');
+    const runUrl = page.url();
+    await page.getByRole('link', { name: 'Results and baseline' }).click();
+    const results = page.getByRole('region', { name: 'Results' });
+    await results.getByRole('button', { name: 'Set as baseline' }).click();
+    await expect(results).toContainText('This run is the baseline');
+    await page.reload();
+    await expect(results).toContainText('This run is the baseline');
+    await expect(planner.getByLabel(/First token p95, max/)).toHaveValue('850');
+    await results.getByRole('button', { name: 'Share card' }).click();
+    const share = page.getByRole('dialog', { name: 'Share card' });
+    const image = share.getByRole('img');
+    await expect(image).toHaveAttribute('alt', /Simulated.*Highest match.*First token p95 ≤ 850 ms/);
+    const description = await image.getAttribute('alt');
+    expect(description?.split(model)).toHaveLength(2);
+    expect(description).not.toContain('127.0.0.1');
+    const download = page.waitForEvent('download');
+    await share.getByRole('link', { name: 'Download PNG' }).click();
+    expect((await download).suggestedFilename()).toMatch(/^sparkline-llm-inference-.*\.png$/);
+    await page.keyboard.press('Escape');
+    await planner.getByRole('link', { name: 'Review validation run' }).click();
+    await expect(configure.getByLabel('Run mode')).toHaveValue('128');
+    await expect(configure.getByLabel('Model', { exact: true })).toHaveValue(model);
+    await expect(configure).toContainText('512 requests');
+    await page.goto(runUrl);
+    await page.getByRole('link', { name: 'Configure alerts for spark1 port 8000' }).click();
+    const picker = page.getByRole('group', { name: 'Model server alerts' });
+    await expect(picker.getByRole('combobox')).toHaveValue(JSON.stringify(['spark1', 8000]));
+    await expect(picker).toContainText('850 ms');
+  });
+
+  test('a dense live grid fits a phone and preserves the full stream when paused and copied', async ({ page, context }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    const res = await page.request.post('/api/v1/bench/runs', {
+      data: {
+        bench_id: 'llm-inference', nodes: ['spark2'], confirm: true,
+        params: { sweep: false, concurrency: 24, requests: 256, prompt_tokens: 512, max_tokens: 512 },
+      },
+    });
+    expect(res.ok()).toBe(true);
+    const { id } = await res.json() as RunRow;
+    const path = `/api/v1/bench/runs/${id}`;
+    try {
+      await page.setViewportSize({ width: 360, height: 800 });
+      await page.goto(`/benchmarks/runs/${id}`);
+      const panel = page.getByRole('region', { name: 'Concurrency streams' });
+      const cards = panel.getByRole('list', { name: /^Streams: / }).getByRole('button');
+      await expect(cards).toHaveCount(24);
+      const fits = () => panel.locator('.strm-card__head').evaluateAll((heads) =>
+        heads.length === 24 && heads.every((h) => h.scrollWidth <= h.clientWidth + 1 && h.scrollHeight <= h.clientHeight + 1));
+      await expect.poll(fits).toBe(true);
+      await panel.getByRole('radio', { name: /^Text/ }).click();
+      await expect(cards.first().locator('.strm-flow')).toBeVisible();
+      await expect.poll(fits).toBe(true);
+      await panel.getByRole('radio', { name: /^Compact/ }).click();
+      await expect(cards.first().locator('.strm-line__inner')).toHaveText(/[\s\S]{140}/, { timeout: 10_000 });
+      await cards.first().click();
+      const dialog = page.getByRole('dialog', { name: 'Stream #01' });
+      await expect(dialog.locator('.strm-dialog__text')).toHaveText(/[\s\S]{200}/, { timeout: 10_000 });
+      await dialog.getByRole('button', { name: 'Pause follow' }).click();
+      const frozen = await dialog.locator('.strm-dialog__text').textContent();
+      await dialog.getByRole('button', { name: 'Copy' }).click();
+      await expect(dialog.getByRole('status')).toHaveText('Copied stream #01');
+      expect((await page.evaluate(() => navigator.clipboard.readText())).length).toBeGreaterThan(160);
+      expect(await dialog.locator('.strm-dialog__text').textContent()).toBe(frozen);
+      await page.keyboard.press('Escape');
+      await expect(cards.first()).toBeFocused();
+    } finally {
+      await page.request.post(`${path}/cancel`);
+      await expect.poll(async () => ((await (await page.request.get(path)).json()) as RunRow).status).toBe('cancelled');
+    }
   });
 
   test('a cancelled LLM sweep says it stopped and keeps what it recorded', async ({ page }) => {

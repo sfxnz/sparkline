@@ -16,13 +16,15 @@ import psutil
 from ...common.netutil import rails
 from ...common.schema import Problem, Sample
 from ...common.throttle import LIMITING_MASK, POWER_CAP_BIT, REASONS
-from . import metadata
+from . import efficiency, metadata
 from .parsers import parse_fio_json, parse_perftest_bw, parse_perftest_lat
 from .runner import BenchError, Job, JobFn
 from .specs import (
     CpuThroughputParams,
     GpuMatmulParams,
+    LlmDecodeParams,
     LlmInferenceParams,
+    LlmPrefillParams,
     LlmShowcaseParams,
     MemBandwidthParams,
     NcclAllreduceParams,
@@ -419,12 +421,21 @@ async def _procs_sample(job: Job, seen: Sample | None) -> Sample | None:
 
 
 async def llm_inference(job: Job, p: LlmInferenceParams) -> None:
+    parts = urlsplit(p.base_url)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    local = parts.hostname in ("127.0.0.1", "localhost", "::1")
+    if not local:
+        with contextlib.suppress(psutil.Error, OSError):
+            local = parts.hostname in await asyncio.to_thread(_local_ips)
+    recipe = efficiency.local_recipe(job, port) if local and parts.path in ("", "/") else None
     before = job.runner.latest()
     peak_used, peak_gpu = 0, None
     with_procs: list[Sample] = [before] if before is not None and before.procs is not None else []
 
     def track(s: Sample) -> None:
         nonlocal peak_used, peak_gpu
+        if meter is not None:
+            meter.add(s)
         peak_used = max(peak_used, s.mem.used)
         if s.mem.gpu is not None:
             peak_gpu = max(peak_gpu or 0, s.mem.gpu)
@@ -444,16 +455,48 @@ async def llm_inference(job: Job, p: LlmInferenceParams) -> None:
         args += ["--model", p.model]
     if p.sweep:
         args.append("--sweep")
+    meter = efficiency.RailEnergy(time.time(), before) if recipe and before is not None else None
     await _with_sampling(job, job.run(job.host_argv("llm_inference.py", args)), track)
+    end = time.time()
     if not job.state.results:
         return
     extras = dict(job.state.results[0].extras)
     labels = {k: extras.get(k) for k in ("engine", "model")}  # in extras: result labels stay short
-    parts = urlsplit(p.base_url)
-    port = parts.port or (443 if parts.scheme == "https" else 80)
+    if not recipe:
+        job.state.metadata["efficiency_note"] = (
+            "Estimating tokens per joule requires a local, single-node GB10 recipe launched by this agent."
+        )
+    elif not (tokens := efficiency.completion_tokens(job.state.detail, p)):
+        job.state.metadata["efficiency_note"] = (
+            "To estimate tokens per joule, every request must succeed and report its output token count."
+        )
+    else:
+        joules = await meter.finish(job, end) if meter is not None else None
+        if recipe != efficiency.local_recipe(job, port):
+            job.state.metadata["efficiency_note"] = "The serving recipe changed during the benchmark."
+        elif joules is None or meter is None:
+            job.state.metadata["efficiency_note"] = (
+                "Estimating tokens per joule requires continuous GPU power data over three or more intervals."
+            )
+        else:
+            job.add_result(
+                metric="output_tok_per_joule",
+                label="Output per joule · GB10 GPU rail estimate",
+                value=tokens / joules,
+                unit="tok/J",
+                extras={
+                    **labels,
+                    "completion_tokens": tokens,
+                    "completion_tokens_source": "usage",
+                    "method": "gpu_power_trapezoid_v1",
+                    "power_scope": "gpu_rail",
+                    "energy_j": joules,
+                    "duration_s": end - meter.start,
+                    "samples": meter.samples,
+                },
+            )
     serving, how = (None, "endpoint is on another host")
-    local_ips = await asyncio.to_thread(_local_ips)
-    if parts.hostname in ("127.0.0.1", "localhost") or parts.hostname in local_ips:
+    if local:
         latest = await _procs_sample(job, with_procs[0] if with_procs else None)
         serving, how = await asyncio.to_thread(serving_gpu_mem, port, latest, labels["model"])
     if serving is None:
@@ -483,6 +526,47 @@ async def llm_inference(job: Job, p: LlmInferenceParams) -> None:
                 "serving_gpu_mem_note": None if serving is not None else how,
             },
         )
+
+
+async def llm_decode(job: Job, p: LlmDecodeParams) -> None:
+    """Concurrent non-greedy prose decode ladder with unmeasured warm-up."""
+    args = [
+        "--base-url",
+        p.base_url,
+        "--levels",
+        ",".join(p.levels),
+        "--max-tokens",
+        str(p.max_tokens),
+        "--temperature",
+        str(p.temperature),
+        "--thinking",
+    ]
+    if p.model:
+        args += ["--model", p.model]
+    if p.fill_to_max:
+        args.append("--fill-to-max")
+    if p.warmup:
+        args.append("--warmup")
+    await job.run(job.host_argv("llm_decode.py", args))
+
+
+async def llm_prefill(job: Job, p: LlmPrefillParams) -> None:
+    """Context-length prefill ladder with salted prompts and cache-hit exclusion."""
+    args = [
+        "--base-url",
+        p.base_url,
+        "--contexts",
+        ",".join(p.contexts),
+        "--max-tokens",
+        str(p.max_tokens),
+    ]
+    if p.model:
+        args += ["--model", p.model]
+    if p.warmup:
+        args.append("--warmup")
+    if p.cap_to_model_len:
+        args.append("--cap-to-model-len")
+    await job.run(job.host_argv("llm_prefill.py", args))
 
 
 async def llm_showcase(job: Job, p: LlmShowcaseParams) -> None:
@@ -601,6 +685,8 @@ JOBS: dict[str, JobFn] = {
     "nccl-allreduce": nccl_allreduce,
     "rdma-bw-lat": rdma_bw_lat,
     "storage-fio": storage,
+    "llm-decode": llm_decode,
+    "llm-prefill": llm_prefill,
     "llm-inference": llm_inference,
     "llm-showcase": llm_showcase,
     "tool-eval": tool_eval,

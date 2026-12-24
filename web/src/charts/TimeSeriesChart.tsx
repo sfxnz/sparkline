@@ -688,8 +688,11 @@ export function TimeSeriesChart({
       over.addEventListener('touchcancel', onTouchCancel);
     }
 
+    // A cached uPlot callback must not keep the plot's former page alive through this scope.
     const ro = new ResizeObserver(() => {
-      u.setSize({ width: Math.max(100, el.clientWidth), height });
+      const target = plotRef.current;
+      if (!target || uRef.current !== u) return;
+      u.setSize({ width: Math.max(100, target.clientWidth), height });
       wakeRef.current();
     });
     ro.observe(el);
@@ -711,7 +714,8 @@ export function TimeSeriesChart({
     };
   }, [keys, labels, seriesGpu, range, live, height, yMin, yMax, yIncrsStable, yGroup, thresholdsId, layersId, themeVersion, isUnsupported, isStale, reducedMotion, plotted, paintLegend]);
 
-  // Effect 2: Data binding, continuous live scroll, and history refresh (no uPlot teardown on retry/title change).
+  // Effect 2: Data binding, continuous live scroll, and history refresh. Rebind whenever
+  // effect 1 replaces the plot, including a stale transition or a change in reduced motion.
   useEffect(() => {
     const el = plotRef.current;
     const u = uRef.current;
@@ -807,7 +811,7 @@ export function TimeSeriesChart({
         setX(edge - liveWindowS, edge);
       };
       const start = () => {
-        if (!raf && !timer && visible && !document.hidden) raf = requestAnimationFrame(frame);
+        if (active && !raf && !timer && visible && !document.hidden) raf = requestAnimationFrame(frame);
       };
       const wake = () => {
         if (timer) clearTimeout(timer);
@@ -878,7 +882,7 @@ export function TimeSeriesChart({
       cancelled = true;
       stop();
     };
-  }, [node, keys, labels, seriesGpu, range, live, liveWindowS, height, yMin, yMax, yIncrsStable, yGroup, thresholdsId, themeVersion, store, reloadKey, dataId, isUnsupported, plotted, updateLoad, paintLegend]);
+  }, [node, keys, labels, seriesGpu, range, live, liveWindowS, height, yMin, yMax, yIncrsStable, yGroup, thresholdsId, layersId, themeVersion, store, reloadKey, dataId, isUnsupported, isStale, reducedMotion, plotted, updateLoad, paintLegend]);
 
   const forcedColors = readChartTheme().forcedColors;
   const swatches = stack

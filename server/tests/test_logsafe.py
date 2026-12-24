@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import logging
 
+from netports import free_ports
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 
 from sparkline.common import logsafe
 from sparkline.console.main import container_hint
-from tests.netports import free_ports
 
 TOKEN = "SECRET-AGENT-TOKEN-abcdef123456"
 SESSION = "SESSION-COOKIE-zyx987"

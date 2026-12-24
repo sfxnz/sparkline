@@ -34,6 +34,7 @@ interface PlotStandIn {
 
 // uPlot needs a real canvas.
 const plots = { created: 0, destroyed: 0 };
+const setSize = vi.fn();
 const newest: { plot?: PlotStandIn; all: PlotStandIn[] } = { all: [] };
 vi.mock('uplot', () => {
   class FakePlot {
@@ -75,7 +76,7 @@ vi.mock('uplot', () => {
       this.select = sel;
       this.setSelectCalls.push({ sel, fireHook });
     }
-    setSize() {}
+    setSize = setSize;
     valToPos() { return 0; }
     destroy() { plots.destroyed++; }
   }
@@ -84,8 +85,14 @@ vi.mock('uplot', () => {
 
 let frames: FrameRequestCallback[] = [];
 let framesRequested = 0;
+let resizePlot: () => void;
 beforeAll(() => {
-  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(callback: () => void) { resizePlot = callback; }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  });
   vi.stubGlobal('IntersectionObserver', class { observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } });
   vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
     frames.push(cb);
@@ -105,10 +112,16 @@ describe('TimeSeriesChart', () => {
     const { rerender, unmount } = render(<TimeSeriesChart node="spark1" title="eth0 throughput" series={series()} format={fmt} range="live" store={store} />);
     for (let i = 0; i < 5; i++) rerender(<TimeSeriesChart node="spark1" title="eth0 throughput" series={series()} format={fmt} range="live" store={store} />);
     expect(plots).toEqual({ created: 1, destroyed: 0 });
+    const firstResize = resizePlot;
+    firstResize();
+    expect(setSize).toHaveBeenCalledOnce();
     // A real change of series does rebuild it.
     rerender(<TimeSeriesChart node="spark1" title="eth0 throughput" series={[{ key: 'net.eth0.rx_bps', label: 'Receive' }]} format={fmt} range="live" store={store} />);
     expect(plots).toEqual({ created: 2, destroyed: 1 });
+    firstResize();
     unmount();
+    resizePlot();
+    expect(setSize).toHaveBeenCalledOnce();
     expect(plots.destroyed).toBe(2);
   });
 });
@@ -180,6 +193,46 @@ describe('live chart, as lines or as stacked layers', () => {
   afterEach(() => { vi.useRealTimers(); });
 
   describe.each(['lines', 'stacked'] as const)('%s', (mode) => {
+    it('feeds new samples to the replacement plot after a node recovers', () => {
+      const now = Date.now() / 1000;
+      seed([now - 2], [[1], [2], [3]]);
+      charts[mode]();
+      runFrames(2);
+      const initial = newest.plot;
+      const draws = initial?.setDataCalls.length;
+      act(() => { useCluster.setState({ nodes: { [NODE]: node('stale') } }); });
+      const stale = newest.plot;
+      expect(stale).not.toBe(initial);
+      act(() => { useCluster.setState({ nodes: { [NODE]: node('online') } }); });
+      expect(newest.plot).not.toBe(stale);
+      act(() => { seed([now - 1], [[7], [8], [9]]); });
+      runFrames(2);
+      expect(newest.plot?.data[1]?.at(-1)).toBe(7);
+      expect(initial?.setDataCalls).toHaveLength(draws ?? 0);
+    });
+
+    it('reconnects the live feed when the motion preference changes', () => {
+      const original = window.matchMedia.bind(window);
+      const media = { matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() };
+      vi.stubGlobal('matchMedia', (q: string) => q.includes('prefers-reduced-motion') ? media : original(q));
+      try {
+        const now = Date.now() / 1000;
+        seed([now - 2], [[1], [2], [3]]);
+        const { unmount } = charts[mode]();
+        const initial = newest.plot;
+        const change = media.addEventListener.mock.calls[0]?.[1] as () => void;
+        act(() => { media.matches = true; change(); });
+        expect(newest.plot).not.toBe(initial);
+        act(() => { seed([now - 1], [[7], [8], [9]]); });
+        runFrames(2);
+        expect(newest.plot?.data[1]?.at(-1)).toBe(7);
+        unmount();
+        expect(media.removeEventListener).toHaveBeenCalledWith('change', change);
+      } finally {
+        vi.stubGlobal('matchMedia', original);
+      }
+    });
+
     it('sleeps between half-pixel scroll steps instead of requesting every display frame', () => {
       const now = Date.now() / 1000;
       seed([now - 2, now - 1], [[1, 1], [2, 2], [3, 3]]);

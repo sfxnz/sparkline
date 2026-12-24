@@ -9,6 +9,7 @@ Bytes counted as read + written: copy 2 x N, triad 3 x N. Runs inside the PyTorc
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import threading
 import time
@@ -87,10 +88,11 @@ def cpu_side(cores: list[int], mib: int, iters: int) -> dict[str, float]:
                     errors.append(f"core {core} ({op}): {e}")
                 a = b = c = None
             finally:
-                try:
+                # Leave finally normally so an in-flight exception still propagates.
+                with contextlib.suppress(BrokenBarrierError):
                     end.wait()
-                except BrokenBarrierError:
-                    return
+            if end.broken:
+                return
 
     threads = [threading.Thread(target=worker, args=(core,), daemon=True) for core in cores]
     for t in threads:

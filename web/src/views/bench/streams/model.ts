@@ -50,11 +50,22 @@ export interface LevelStats {
   out_tok_s: number | null;
   decode_tok_s_p50: number | null;
   decode_tok_s_p10: number | null;
+  /** A reply needs at least two tokens to contribute a decode rate. Older runs lack this count. */
+  decode_samples: number | null;
+  /** Peak distinct streams between first and last text arrivals. Older runs lack this count. */
+  overlap_streams?: number | null;
+  completion_tokens_source: 'usage' | 'estimate' | 'simulated' | null;
   itl_p50_ms: number | null;
   ttft_p50_ms: number | null;
   ttft_p95_ms: number | null;
   prefill_tok_s_p50: number | null;
   prompt_tokens: number | null;
+  /** Per-request bounds across successful requests, independent of the aggregate prompt_tokens. */
+  prompt_tokens_min?: number | null;
+  prompt_tokens_max?: number | null;
+  prompt_tokens_source?: 'usage' | 'mixed' | 'estimate' | 'simulated' | null;
+  /** The endpoint's reported per-request window for this model at benchmark time. */
+  served_context_tokens?: number | null;
   completion_tokens: number | null;
 }
 
@@ -99,11 +110,21 @@ function parseStream(raw: unknown, i: number): Stream | null {
   };
 }
 
+function positiveCount(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
 function parseLevel(raw: unknown): LevelStats | null {
   const o = obj(raw);
-  const level = count(o?.level);
-  if (!o || level < 1) return null;
+  const level = num(o?.level);
+  if (!o || level === null || !Number.isSafeInteger(level) || level < 1) return null;
   const n = (k: string) => num(o[k]);
+  const peak = n('overlap_streams');
+  const source = o.completion_tokens_source;
+  const promptSource = o.prompt_tokens_source;
+  const min = positiveCount(o.prompt_tokens_min);
+  const max = positiveCount(o.prompt_tokens_max);
+  const complete = (promptSource === 'usage' || promptSource === 'simulated') && min !== null && max !== null && min <= max;
   return {
     level,
     requests: n('requests'),
@@ -113,11 +134,18 @@ function parseLevel(raw: unknown): LevelStats | null {
     out_tok_s: n('out_tok_s'),
     decode_tok_s_p50: n('decode_tok_s_p50'),
     decode_tok_s_p10: n('decode_tok_s_p10'),
+    decode_samples: n('decode_samples'),
+    overlap_streams: peak !== null && Number.isSafeInteger(peak) && peak >= 0 && peak <= level ? peak : null,
+    completion_tokens_source: source === 'usage' || source === 'estimate' || source === 'simulated' ? source : null,
     itl_p50_ms: n('itl_p50_ms'),
     ttft_p50_ms: n('ttft_p50_ms'),
     ttft_p95_ms: n('ttft_p95_ms'),
     prefill_tok_s_p50: n('prefill_tok_s_p50'),
     prompt_tokens: n('prompt_tokens'),
+    prompt_tokens_min: complete ? min : null,
+    prompt_tokens_max: complete ? max : null,
+    prompt_tokens_source: promptSource === 'usage' || promptSource === 'mixed' || promptSource === 'estimate' || promptSource === 'simulated' ? promptSource : null,
+    served_context_tokens: positiveCount(o.served_context_tokens),
     completion_tokens: n('completion_tokens'),
   };
 }
@@ -127,6 +155,11 @@ function byLevel<T extends { level: number }>(items: readonly (T | null)[]): T[]
   const m = new Map<number, T>();
   for (const x of items) if (x) m.set(x.level, x);
   return [...m.values()].sort((a, b) => a.level - b.level);
+}
+
+/** Same shape in live snapshots, saved detail and the compact comparison response. */
+export function parseLevels(raw: unknown): LevelStats[] {
+  return Array.isArray(raw) ? byLevel(raw.map(parseLevel)) : [];
 }
 
 /** The payload's live snapshot, or null when `raw` is not one (another benchmark's, an older agent's, garbage). */
@@ -154,7 +187,7 @@ export function parseLive(raw: unknown): LiveSnapshot | null {
     tok_s: num(o.tok_s),
     tok_s_hist: (Array.isArray(o.tok_s_hist) ? o.tok_s_hist : []).slice(-240).map(num),
     ttft_p50_ms: num(o.ttft_p50_ms),
-    completed_levels: byLevel((Array.isArray(o.completed_levels) ? o.completed_levels : []).map(parseLevel)),
+    completed_levels: parseLevels(o.completed_levels),
     streams,
     showcase: o.showcase === true,
     server_tok_s: num(o.server_tok_s),
@@ -172,6 +205,8 @@ export interface TimelineRequest {
   end: number;
   tokens: number;
   ok: boolean;
+  /** Undefined only on older runs without this column. Null means no measurable decode interval. */
+  decode_tok_s?: number | null;
 }
 
 export interface LevelTimeline {
@@ -192,6 +227,7 @@ function parseTimeline(level: number, raw: unknown): LevelTimeline | null {
   const cols = Array.isArray(o.cols) ? o.cols.map(str) : [];
   const at = (name: string) => cols.indexOf(name);
   const [slot, req, sent, first, end, tokens, ok] = ['slot', 'req', 'sent', 'first', 'end', 'tokens', 'ok'].map(at);
+  const decode = at('decode_tok_s');
   if (slot === undefined || sent === undefined || end === undefined || slot < 0 || sent < 0 || end < 0) return null;
   // The payload keeps at most 256 rows per level; anything far beyond that is not one of its timelines.
   const requests = (Array.isArray(o.rows) ? o.rows : []).slice(0, 1024).flatMap((row): TimelineRequest[] => {
@@ -205,7 +241,11 @@ function parseTimeline(level: number, raw: unknown): LevelTimeline | null {
     const okCell = cell(ok);
     const lane = count(cell(slot));
     if (lane >= MAX_STREAMS) return [];
-    return [{ slot: lane, req: count(cell(req)), sent: s, first: firstAt, end: e, tokens: count(cell(tokens)), ok: okCell === undefined ? firstAt !== null : okCell === 1 || okCell === true }];
+    return [{
+      slot: lane, req: count(cell(req)), sent: s, first: firstAt, end: e, tokens: count(cell(tokens)),
+      ok: ok === undefined || ok < 0 ? firstAt !== null : okCell === 1 || okCell === true,
+      ...(decode >= 0 ? { decode_tok_s: num(cell(decode)) } : {}),
+    }];
   });
   return { level, requests, truncated: o.truncated === true };
 }
@@ -216,7 +256,7 @@ export function parseDetail(raw: unknown): LlmDetail | null {
   if (!llm) return null;
   const tl = obj(llm.timeline) ?? {};
   return {
-    levels: byLevel((Array.isArray(llm.levels) ? llm.levels : []).map(parseLevel)),
+    levels: parseLevels(llm.levels),
     timelines: byLevel(Object.entries(tl).map(([k, v]) => parseTimeline(count(Number(k)), v))).filter((t) => t.requests.length > 0),
   };
 }
@@ -416,7 +456,7 @@ export function appendedText(tail: string, prevChars: number, chars: number): { 
 }
 
 /** The last `cap` UTF-16 units of `s`, never starting inside a surrogate pair. */
-function keepTail(s: string, cap: number): string {
+export function keepTail(s: string, cap: number): string {
   if (s.length <= cap) return s;
   const cut = s.length - cap;
   const c = s.charCodeAt(cut);
@@ -498,17 +538,27 @@ export function niceTicks(max: number, target = 6): { step: number; top: number;
   return { step, top, ticks };
 }
 
-/** A finished request's decode speed: (tokens − 1) from its first token to its end. */
+/** Prefer the agent's token interval. Only legacy timelines require estimating from request end. */
 export function requestRate(r: TimelineRequest): number | null {
+  if (!r.ok) return null;
+  if (r.decode_tok_s !== undefined) {
+    const rate = r.decode_tok_s;
+    return rate !== null && Number.isFinite(rate) && rate >= 0 ? rate : null;
+  }
   if (r.first === null || r.tokens < 2 || r.end <= r.first) return null;
   return (r.tokens - 1) / (r.end - r.first);
+}
+
+export function formatRequestRate(r: TimelineRequest): string | null {
+  const rate = requestRate(r);
+  return rate === null ? null : `${r.decode_tok_s === undefined ? '≈' : ''}${formatTokS(rate)}`;
 }
 
 /** "Request 5 · TTFT 210 ms · 128 tokens · 46.0 tok/s", or "Request 7 · failed after 1.20 s". */
 export function requestText(r: TimelineRequest): string {
   if (!r.ok) return `Request ${r.req} · failed after ${formatMs((r.end - r.sent) * 1000)}`;
-  const rate = requestRate(r);
-  return [`Request ${r.req}`, r.first !== null ? `TTFT ${formatMs((r.first - r.sent) * 1000)}` : null, `${r.tokens} ${r.tokens === 1 ? 'token' : 'tokens'}`, rate !== null ? `${formatTokS(rate)} tok/s` : null]
+  const rate = formatRequestRate(r);
+  return [`Request ${r.req}`, r.first !== null ? `TTFT ${formatMs((r.first - r.sent) * 1000)}` : null, `${r.tokens} ${r.tokens === 1 ? 'token' : 'tokens'}`, rate !== null ? `${rate} tok/s` : null]
     .filter(Boolean)
     .join(' · ');
 }

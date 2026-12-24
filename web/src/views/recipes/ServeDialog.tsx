@@ -18,6 +18,7 @@ import type { Check, PlannedStep, Preflight, Problem, Recipe, Serve } from '../.
 import { useQuery } from '../../lib/useQuery';
 import { useCluster } from '../../store/cluster';
 import { useServes } from '../../store/serve';
+import { RecipeCapacity } from '../fit/RecipeCapacity';
 import { checkLabel, checkLevel, commandText, commitDate, rankLabel, recipeName, shortSha, sortedChecks, stepLabel, swapAssignmentRank, type CheckLevel } from './model';
 
 export function ServeDialog({ recipe, onClose, onStarted }: { recipe: Recipe; onClose: () => void; onStarted: (serve: Serve) => void }) {
@@ -212,6 +213,7 @@ function Plan({
         ) : null}
       </section>
 
+      {pre.recipe.capacity ? <RecipeCapacity recipe={pre.recipe} assigned={nodes.map(([node]) => node)} /> : null}
       <section className="serve-sec">
         <h3 className="serve-sec__h">Checks <span className="serve-sec__note">{summary}</span></h3>
         <ul className="serve-checks" aria-label="Checks">

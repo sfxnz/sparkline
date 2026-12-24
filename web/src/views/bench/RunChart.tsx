@@ -42,10 +42,12 @@ interface Props {
 
 const fmtHms = uPlot.fmtDate('{HH}:{mm}:{ss}');
 const fmtHm = uPlot.fmtDate('{HH}:{mm}');
+const NO_MARKERS: readonly Marker[] = [];
 
-export function RunChart({ title, ts, series, format, xRange, markers = [], height = 160, yMin, yMax, ySpan, loading, emptyText = 'No samples for this run' }: Props) {
+export function RunChart({ title, ts, series, format, xRange, markers = NO_MARKERS, height = 160, yMin, yMax, ySpan, loading, emptyText = 'No samples for this run' }: Props) {
   const plotRef = useRef<HTMLDivElement>(null);
   const uRef = useRef<uPlot | null>(null);
+  const visible = useRef(true);
   const legendRefs = useRef<(HTMLSpanElement | null)[]>([]);
   const formatRef = useRef(format);
   const rangeRef = useRef(xRange);
@@ -241,7 +243,9 @@ export function RunChart({ title, ts, series, format, xRange, markers = [], heig
     const initialWidth = Math.max(100, el.clientWidth);
     let lastWidth = initialWidth;
     const ro = new ResizeObserver(() => {
-      const w = el.clientWidth;
+      const target = plotRef.current;
+      if (!target || uRef.current !== u) return;
+      const w = target.clientWidth;
       // Hidden / display:none container: never shrink the plot to 100px.
       if (w <= 0) return;
       const next = Math.max(100, w);
@@ -250,7 +254,18 @@ export function RunChart({ title, ts, series, format, xRange, markers = [], heig
       u.setSize({ width: next, height });
     });
     ro.observe(el);
+    // During inference the grid can push all four canvases below the fold. Keep summaries and
+    // legends current, then paint the latest samples once when the chart scrolls back into view.
+    visible.current = true;
+    const io = typeof IntersectionObserver === 'function' ? new IntersectionObserver((entries) => {
+      if (uRef.current !== u) return;
+      const show = entries.at(-1)?.isIntersecting ?? true;
+      if (show && !visible.current) u.setData(dataRef.current, true);
+      visible.current = show;
+    }, { rootMargin: '80px' }) : null;
+    io?.observe(el);
     return () => {
+      io?.disconnect();
       ro.disconnect();
       u.destroy();
       uRef.current = null;
@@ -259,15 +274,15 @@ export function RunChart({ title, ts, series, format, xRange, markers = [], heig
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [labelsId, height, yMin, yMax, ySpan, themeVersion]);
 
-  // Feed data (and re-apply the range: it moves with the ETA while the run is live).
+  // Feed samples and redraw for ETA steps or run markers that arrive between samples.
   useEffect(() => {
     dataRef.current = [Array.from(ts), ...series.map((s) => Array.from(s.values, (v) => (v == null ? null : v)))] as uPlot.AlignedData;
     const u = uRef.current;
     if (!u) return;
-    u.setData(dataRef.current, true);
-    if (u.cursor.idx == null) paintLegend(null);
+    if (visible.current) u.setData(dataRef.current, true);
+    if (!visible.current || u.cursor.idx == null) paintLegend(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ts, series, xRange?.[0], xRange?.[1], themeVersion, labelsId]);
+  }, [ts, series, xRange?.[0], xRange?.[1], markers, themeVersion, labelsId]);
 
   const summary = useMemo(() => {
     const parts = series.map((s) => {

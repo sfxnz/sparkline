@@ -114,6 +114,63 @@ def refusal(text: str):
     return e.value.problem
 
 
+CAPACITY = """
+[capacity]
+ranks = 2
+bytes_per_rank = 103079215104
+context_tokens = 262144
+max_sequences = 8
+pool_tokens = 1179648
+"""
+
+
+def test_a_serving_profile_covers_the_complete_recipe_without_changing_its_commands():
+    plain = parse(TWO_NODES)
+    profiled = parse(TWO_NODES + CAPACITY)
+    assert plain.capacity is None
+    assert [m.repo for m in profiled.models] == ["nvidia/Model-A", "Qwen/Model-B"]
+    assert profiled.capacity.model_dump() == {
+        "ranks": 2,
+        "bytes_per_rank": 96 * 2**30,
+        "context_tokens": 262144,
+        "max_sequences": 8,
+        "pool_tokens": 1179648,
+        "partitions": 1,
+        "block_tokens": 1,
+        "whole_windows": False,
+    }
+    for rank in (HEAD, WORKER):
+        for token in (True, False):
+            assert plan(profiled, rank, PATHS, LABELS, token) == plan(plain, rank, PATHS, LABELS, token)
+
+
+@pytest.mark.parametrize(
+    ("profile", "key", "detail"),
+    [
+        (CAPACITY.replace("ranks = 2", "ranks = 1"), "capacity", "nodes"),
+        (CAPACITY.replace("103079215104", "103079215105"), "capacity", "101"),
+        (CAPACITY.replace("103079215104", "0"), "capacity.bytes_per_rank", "greater than 0"),
+        (CAPACITY.replace("103079215104", str(2**53)), "capacity.bytes_per_rank", "less than"),
+        (CAPACITY.replace("262144", '"262144"'), "capacity.context_tokens", "integer"),
+        (CAPACITY.replace("262144", str(2**24 + 1)), "capacity.context_tokens", "less than"),
+        (CAPACITY.replace("max_sequences = 8", "max_sequences = true"), "capacity.max_sequences", "integer"),
+        (CAPACITY.replace("max_sequences = 8", "max_sequences = 0"), "capacity.max_sequences", "greater"),
+        (CAPACITY.replace("pool_tokens = 1179648", ""), "capacity.pool_tokens", "missing"),
+        (CAPACITY.replace("1179648", "-1"), "capacity.pool_tokens", "greater"),
+        (CAPACITY + "partitions = 0", "capacity.partitions", "greater"),
+        (CAPACITY + "block_tokens = 0", "capacity.block_tokens", "greater"),
+        (CAPACITY + "whole_windows = 1", "capacity.whole_windows", "boolean"),
+        (CAPACITY + "whole_windows = true\npartitions = 2", "capacity", "whole_windows"),
+        (CAPACITY + "block_tokens = 4096\npartitions = 289", "capacity", "block"),
+        (CAPACITY + 'args = ["--privileged"]', "capacity.args", "block_tokens"),
+    ],
+)
+def test_invalid_recipe_capacity_is_refused(profile, key, detail):
+    problem = refusal(TWO_NODES + profile)
+    assert f"`{key}`" in problem.message
+    assert detail in problem.message or detail in problem.fix
+
+
 def test_a_single_node_recipe_pulls_downloads_runs_and_waits_for_the_api():
     m = parse(ONE_NODE)
     assert (m.name, m.nodes, m.port, m.min_available_gib, m.disk_gib) == ("Qwen3 8B", 1, 8000, 60, 25)
