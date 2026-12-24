@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-label="Sparkline: Live GPU telemetry, capacity planning and reproducible LLM benchmarks">
+  <defs>
+    <radialGradient id="bg-glow-1" cx="18%" cy="22%" r="60%">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.22" />
+      <stop offset="55%" stop-color="#6366f1" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#0b0c0f" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="bg-glow-2" cx="84%" cy="76%" r="55%">
+      <stop offset="0%" stop-color="#7286ff" stop-opacity="0.16" />
+      <stop offset="60%" stop-color="#4b5ee4" stop-opacity="0.04" />
+      <stop offset="100%" stop-color="#0b0c0f" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="brand-fill" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7286ff" />
+      <stop offset="100%" stop-color="#4b5ee4" />
+    </linearGradient>
+    <linearGradient id="wave-stroke" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#4b5ee4" stop-opacity="0.5" />
+      <stop offset="45%" stop-color="#6366f1" stop-opacity="1" />
+      <stop offset="100%" stop-color="#98a7ff" stop-opacity="1" />
+    </linearGradient>
+    <linearGradient id="wave-area" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0" />
+    </linearGradient>
+    <linearGradient id="wave-secondary" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3fcf82" stop-opacity="0.15" />
+      <stop offset="100%" stop-color="#3fcf82" stop-opacity="0.65" />
+    </linearGradient>
+  </defs>
+
+  <!-- Base obsidian canvas -->
+  <rect width="1280" height="640" fill="#0b0c0f" />
+  <rect width="1280" height="640" fill="url(#bg-glow-1)" />
+  <rect width="1280" height="640" fill="url(#bg-glow-2)" />
+
+  <!-- Subtle telemetry grid -->
+  <g stroke="#ffffff" stroke-opacity="0.05" stroke-width="1">
+    <line x1="72" y1="120" x2="1208" y2="120" />
+    <line x1="72" y1="240" x2="1208" y2="240" />
+    <line x1="72" y1="360" x2="1208" y2="360" />
+    <line x1="72" y1="480" x2="1208" y2="480" />
+    <line x1="260" y1="64" x2="260" y2="576" />
+    <line x1="540" y1="64" x2="540" y2="576" />
+    <line x1="820" y1="64" x2="820" y2="576" />
+    <line x1="1100" y1="64" x2="1100" y2="576" />
+  </g>
+
+  <!-- Outer card frame -->
+  <rect x="44" y="44" width="1192" height="552" rx="24" fill="#141519" fill-opacity="0.72" stroke="#ffffff" stroke-opacity="0.10" stroke-width="1.25" />
+
+  <!-- Telemetry sparkline panel on right -->
+  <g transform="translate(740, 128)">
+    <rect x="0" y="0" width="448" height="328" rx="18" fill="#18191e" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1" />
+    <!-- Panel header -->
+    <circle cx="24" cy="28" r="5" fill="#3fcf82" />
+    <text x="38" y="33" fill="#a8acb5" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, monospace" font-size="13" font-weight="600" letter-spacing="0.04em">CLUSTER TELEMETRY · 1 HZ</text>
+    <text x="424" y="33" text-anchor="end" fill="#62db9a" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, monospace" font-size="13" font-weight="600">ONLINE</text>
+    <line x1="20" y1="50" x2="428" y2="50" stroke="#ffffff" stroke-opacity="0.07" stroke-width="1" />
+
+    <!-- Chart grid lines -->
+    <g stroke="#ffffff" stroke-opacity="0.05" stroke-width="1" stroke-dasharray="3 5">
+      <line x1="24" y1="104" x2="424" y2="104" />
+      <line x1="24" y1="164" x2="424" y2="164" />
+      <line x1="24" y1="224" x2="424" y2="224" />
+    </g>
+
+    <!-- Secondary subtle green wave (memory/RoCE) -->
+    <path d="M 24 218 L 64 214 L 104 206 L 144 212 L 184 198 L 224 194 L 264 188 L 304 196 L 344 182 L 384 176 L 424 170"
+          fill="none" stroke="url(#wave-secondary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+
+    <!-- Primary indigo sparkline wave + fill -->
+    <path d="M 24 208 L 58 202 L 92 184 L 126 192 L 160 144 L 194 162 L 228 118 L 262 134 L 296 92 L 330 112 L 364 84 L 398 96 L 424 76 L 424 246 L 24 246 Z"
+          fill="url(#wave-area)" />
+    <path d="M 24 208 L 58 202 L 92 184 L 126 192 L 160 144 L 194 162 L 228 118 L 262 134 L 296 92 L 330 112 L 364 84 L 398 96 L 424 76"
+          fill="none" stroke="url(#wave-stroke)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" />
+
+    <!-- Live point glow -->
+    <circle cx="424" cy="76" r="10" fill="#7286ff" fill-opacity="0.26" />
+    <circle cx="424" cy="76" r="4.5" fill="#ffffff" stroke="#6366f1" stroke-width="2" />
+
+    <!-- Metric pills at bottom of panel -->
+    <g transform="translate(20, 264)">
+      <rect x="0" y="0" width="126" height="44" rx="10" fill="#141519" stroke="#ffffff" stroke-opacity="0.07" />
+      <text x="12" y="17" fill="#9498a3" font-family="ui-monospace, 'SF Mono', monospace" font-size="10.5">GPU UTIL</text>
+      <text x="12" y="34" fill="#f3f4f6" font-family="ui-monospace, 'SF Mono', monospace" font-size="14" font-weight="700">94.2%</text>
+
+      <rect x="140" y="0" width="128" height="44" rx="10" fill="#141519" stroke="#ffffff" stroke-opacity="0.07" />
+      <text x="152" y="17" fill="#9498a3" font-family="ui-monospace, 'SF Mono', monospace" font-size="10.5">CX7 ROCE</text>
+      <text x="152" y="34" fill="#98a7ff" font-family="ui-monospace, 'SF Mono', monospace" font-size="14" font-weight="700">185 Gb/s</text>
+
+      <rect x="282" y="0" width="126" height="44" rx="10" fill="#141519" stroke="#ffffff" stroke-opacity="0.07" />
+      <text x="294" y="17" fill="#9498a3" font-family="ui-monospace, 'SF Mono', monospace" font-size="10.5">UNIFIED MEM</text>
+      <text x="294" y="34" fill="#62db9a" font-family="ui-monospace, 'SF Mono', monospace" font-size="14" font-weight="700">212 GiB</text>
+    </g>
+  </g>
+
+  <!-- Left brand column -->
+  <g transform="translate(96, 128)">
+    <!-- Sparkline brand mark (matching favicon.svg) -->
+    <rect x="0" y="0" width="68" height="68" rx="18" fill="url(#brand-fill)" />
+    <path d="M 14.5 41.5 H 23 L 28.5 26.5 L 37 52 L 43.5 33 L 46.8 41.5 H 53.5"
+          fill="none" stroke="#ffffff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+
+    <!-- Eyebrow tag -->
+    <rect x="88" y="18" width="224" height="32" rx="16" fill="#6366f1" fill-opacity="0.16" stroke="#7286ff" stroke-opacity="0.35" />
+    <text x="200" y="39" text-anchor="middle" fill="#98a7ff" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', monospace" font-size="13" font-weight="600" letter-spacing="0.04em">DGX SPARK · LINUX GPU</text>
+
+    <!-- Title -->
+    <text x="0" y="156" fill="#f3f4f6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="76" font-weight="700" letter-spacing="-0.03em">Sparkline</text>
+
+    <!-- Subtitle -->
+    <text x="0" y="214" fill="#a8acb5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif" font-size="26" font-weight="400">Live GPU telemetry, capacity planning</text>
+    <text x="0" y="250" fill="#a8acb5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif" font-size="26" font-weight="400">&amp; reproducible LLM benchmarks</text>
+
+    <!-- Feature badges -->
+    <g transform="translate(0, 294)" font-family="ui-monospace, 'SF Mono', monospace" font-size="13" font-weight="500">
+      <rect x="0" y="0" width="154" height="34" rx="8" fill="#1e1f25" stroke="#ffffff" stroke-opacity="0.10" />
+      <text x="77" y="22" text-anchor="middle" fill="#f3f4f6">Honest Hardware</text>
+
+      <rect x="166" y="0" width="144" height="34" rx="8" fill="#1e1f25" stroke="#ffffff" stroke-opacity="0.10" />
+      <text x="238" y="22" text-anchor="middle" fill="#f3f4f6">Will It Fit?</text>
+
+      <rect x="322" y="0" width="184" height="34" rx="8" fill="#1e1f25" stroke="#ffffff" stroke-opacity="0.10" />
+      <text x="414" y="22" text-anchor="middle" fill="#f3f4f6">Shareable Cards</text>
+    </g>
+  </g>
+
+  <!-- Footer bar -->
+  <line x1="96" y1="518" x2="1184" y2="518" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1" />
+  <text x="96" y="556" fill="#98a7ff" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', monospace" font-size="18" font-weight="600">github.com/sfxnz/sparkline</text>
+  <text x="1184" y="556" text-anchor="end" fill="#9498a3" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', monospace" font-size="15">MIT License · Self-Hosted · LAN-Only</text>
+</svg>
