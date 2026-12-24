@@ -56,12 +56,23 @@ function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: numbe
 
 const BRAND_ACCENTS = ['#818cf8', '#d6c7b2', '#a5b4fc', '#34d399'] as const;
 
+function maybeGradient(g: unknown): CanvasGradient | null {
+  if (g && typeof (g as { addColorStop?: unknown }).addColorStop === 'function') {
+    return g as CanvasGradient;
+  }
+  return null;
+}
+
 function drawBrandDarkSurface(ctx: CanvasRenderingContext2D, w: number, h: number) {
-  const bgGrad = ctx.createLinearGradient(0, 0, w, h);
-  bgGrad.addColorStop(0, '#0b0d12');
-  bgGrad.addColorStop(0.52, '#111521');
-  bgGrad.addColorStop(1, '#171422');
-  ctx.fillStyle = bgGrad;
+  const bgGrad = typeof ctx.createLinearGradient === 'function' ? maybeGradient(ctx.createLinearGradient(0, 0, w, h)) : null;
+  if (bgGrad) {
+    bgGrad.addColorStop(0, '#0b0d12');
+    bgGrad.addColorStop(0.52, '#111521');
+    bgGrad.addColorStop(1, '#171422');
+    ctx.fillStyle = bgGrad;
+  } else {
+    ctx.fillStyle = '#0b0d12';
+  }
   ctx.fillRect(0, 0, w, h);
 
   // Subtle 40x40 obsidian grid.
@@ -81,41 +92,57 @@ function drawBrandDarkSurface(ctx: CanvasRenderingContext2D, w: number, h: numbe
   ctx.restore();
 
   // Dual radial glows: indigo top-left, warm stone top-right.
-  const g1 = ctx.createRadialGradient(w * 0.1, -16, 10, w * 0.1, -16, 440);
-  g1.addColorStop(0, 'rgba(99,102,241,0.28)');
-  g1.addColorStop(1, 'rgba(0,0,0,0)');
-  ctx.fillStyle = g1;
-  ctx.fillRect(0, 0, w, h);
+  if (typeof ctx.createRadialGradient === 'function') {
+    const g1 = maybeGradient(ctx.createRadialGradient(w * 0.1, -16, 10, w * 0.1, -16, 440));
+    if (g1) {
+      g1.addColorStop(0, 'rgba(99,102,241,0.28)');
+      g1.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = g1;
+      ctx.fillRect(0, 0, w, h);
+    }
 
-  const g2 = ctx.createRadialGradient(w * 0.92, -16, 10, w * 0.92, -16, 360);
-  g2.addColorStop(0, 'rgba(214,199,178,0.14)');
-  g2.addColorStop(1, 'rgba(0,0,0,0)');
-  ctx.fillStyle = g2;
-  ctx.fillRect(0, 0, w, h);
+    const g2 = maybeGradient(ctx.createRadialGradient(w * 0.92, -16, 10, w * 0.92, -16, 360));
+    if (g2) {
+      g2.addColorStop(0, 'rgba(214,199,178,0.14)');
+      g2.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = g2;
+      ctx.fillRect(0, 0, w, h);
+    }
+  }
 
   // Subtle cubic Bezier telemetry waves in the header/background.
-  ctx.save();
-  ctx.lineCap = 'round';
-  const wave1 = ctx.createLinearGradient(0, 0, w, 0);
-  wave1.addColorStop(0, 'rgba(129,140,248,0.18)');
-  wave1.addColorStop(1, 'rgba(214,199,178,0.18)');
-  ctx.strokeStyle = wave1;
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.moveTo(0, 108);
-  ctx.bezierCurveTo(w * 0.25, 76, w * 0.52, 134, w, 86);
-  ctx.stroke();
+  if (typeof ctx.bezierCurveTo === 'function') {
+    ctx.save();
+    ctx.lineCap = 'round';
+    const wave1 = typeof ctx.createLinearGradient === 'function' ? maybeGradient(ctx.createLinearGradient(0, 0, w, 0)) : null;
+    if (wave1) {
+      wave1.addColorStop(0, 'rgba(129,140,248,0.18)');
+      wave1.addColorStop(1, 'rgba(214,199,178,0.18)');
+      ctx.strokeStyle = wave1;
+    } else {
+      ctx.strokeStyle = 'rgba(129,140,248,0.18)';
+    }
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(0, 108);
+    ctx.bezierCurveTo(w * 0.25, 76, w * 0.52, 134, w, 86);
+    ctx.stroke();
 
-  const wave2 = ctx.createLinearGradient(0, 0, w, 0);
-  wave2.addColorStop(0, 'rgba(99,102,241,0.12)');
-  wave2.addColorStop(1, 'rgba(165,180,252,0.12)');
-  ctx.strokeStyle = wave2;
-  ctx.lineWidth = 1.25;
-  ctx.beginPath();
-  ctx.moveTo(0, 122);
-  ctx.bezierCurveTo(w * 0.3, 146, w * 0.65, 92, w, 114);
-  ctx.stroke();
-  ctx.restore();
+    const wave2 = typeof ctx.createLinearGradient === 'function' ? maybeGradient(ctx.createLinearGradient(0, 0, w, 0)) : null;
+    if (wave2) {
+      wave2.addColorStop(0, 'rgba(99,102,241,0.12)');
+      wave2.addColorStop(1, 'rgba(165,180,252,0.12)');
+      ctx.strokeStyle = wave2;
+    } else {
+      ctx.strokeStyle = 'rgba(99,102,241,0.12)';
+    }
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.moveTo(0, 122);
+    ctx.bezierCurveTo(w * 0.3, 146, w * 0.65, 92, w, 114);
+    ctx.stroke();
+    ctx.restore();
+  }
 }
 
 function fit(ctx: CanvasRenderingContext2D, text: string, max: number): string {
@@ -651,11 +678,15 @@ export function drawShareCard(
     ctx.fillRect(0, 0, CARD_W, height);
   } else {
     drawBrandDarkSurface(ctx, CARD_W, height);
-    const topGrad = ctx.createLinearGradient(0, 0, CARD_W, 0);
-    topGrad.addColorStop(0, '#6366f1');
-    topGrad.addColorStop(0.55, '#818cf8');
-    topGrad.addColorStop(1, '#d6c7b2');
-    ctx.fillStyle = topGrad;
+    const topGrad = typeof ctx.createLinearGradient === 'function' ? maybeGradient(ctx.createLinearGradient(0, 0, CARD_W, 0)) : null;
+    if (topGrad) {
+      topGrad.addColorStop(0, '#6366f1');
+      topGrad.addColorStop(0.55, '#818cf8');
+      topGrad.addColorStop(1, '#d6c7b2');
+      ctx.fillStyle = topGrad;
+    } else {
+      ctx.fillStyle = '#6366f1';
+    }
     ctx.fillRect(0, 0, CARD_W, 2.5);
   }
   ctx.restore();
