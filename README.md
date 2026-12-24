@@ -75,12 +75,12 @@ Open the sign-in link printed by the console installer. For manual multi-node se
 
 ## Export & Share Verified Benchmarks
 
-Export any saved benchmark run from the CLI for bug reports, model cards, or recipe READMEs:
+Export any saved benchmark run from the CLI as a redacted evidence bundle (`manifest.json`, `card.svg`, and `snippet.md`) for bug reports, model cards, or recipe READMEs:
 
 ```sh
-sparkline export <run_id> --format json       # Redacted JSON with full hardware & token provenance
-sparkline export <run_id> --format svg        # Standalone shareable SVG benchmark card
-sparkline export <run_id> --format markdown   # Copy-paste GitHub / Hugging Face Markdown snippet
+sparkline export <run.json> --out-dir <dir>
+sparkline export --db /var/lib/sparkline/console.sqlite --run-id <run_id> --out-dir <dir>
+sparkline export --verify <dir>
 ```
 
 Every run also exposes a chromeless card view at `/benchmarks/runs/<run_id>/card?theme=dark` (or `theme=light`) for headless 2x PNG capture using a scoped `bench_token`. See [Automated CLI benchmarks and card screenshots](docs/reference.md#automated-cli-benchmarks-and-card-screenshots).

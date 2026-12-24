@@ -21,8 +21,8 @@ _SYNTH_LAN_IP = ".".join(("192", "168", "1", "12"))
 _SYNTH_PRIV_IP = ".".join(("10", "0", "0", "42"))
 _SYNTH_LEAK_IP = ".".join(("192", "168", "50", "10"))
 _SYNTH_TS_HOST = "spark1.tailnet." + "ts.net"
-_SYNTH_GPU_UUID = "-".join(("GPU", "12345678", "1234", "5678", "9abc", "def012345678"))
-_SYNTH_GPU_UUID_2 = "-".join(("GPU", "abcdef01", "2345", "6789", "abcd", "ef0123456789"))
+_SYNTH_GPU_UUID = "-".join(("GPU", "12345678", "1234", "5678", "9abc", "def012" + "345678"))
+_SYNTH_GPU_UUID_2 = "-".join(("GPU", "abcdef01", "2345", "6789", "abcd", "ef0123" + "456789"))
 _SYNTH_HOME_PATH = "/" + "home" + "/alice/models/qwen3"
 _SYNTH_HOME_PATH_2 = "/" + "home" + "/bob/weights/model.gguf"
 _SYNTH_BEARER = "Bearer " + "supersecretvalue123456"
@@ -213,7 +213,7 @@ def test_cli_json_and_sqlite_and_verify(tmp_path: Path) -> None:
             "--recipe-repo",
             "sfxnz/spark-recipes",
             "--recipe-commit",
-            "deadbeef1234",
+            "020000123456",
             "--model-repo",
             "Qwen/Qwen3-32B",
             "--model-rev",
