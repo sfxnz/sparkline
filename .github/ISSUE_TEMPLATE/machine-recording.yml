@@ -1,0 +1,65 @@
+name: Machine Recording
+description: Share a redacted sparkline-capture recording so Sparkline can support your Linux hardware.
+title: "Recording: "
+labels: ["hardware-recording"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping Sparkline support more Linux hardware.
+
+        Run `sparkline-capture` as your normal user (do not use `sudo`):
+
+        ```sh
+        uvx --from 'git+https://github.com/sfxnz/sparkline#subdirectory=server' sparkline-capture
+        ```
+
+        Read [docs/record-your-machine.md](https://github.com/sfxnz/sparkline/blob/main/docs/record-your-machine.md) to see what the tool collects, how it redacts identifiers, and which files to inspect before attaching `recording.tgz`.
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware summary
+      description: CPU model, GPU model(s) and count, interconnect (if any), and OS/kernel.
+      placeholder: "Example: AMD Threadripper 7975WX, 2x RTX 4090, Ubuntu 24.04 (kernel 6.8)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: capture_summary
+    attributes:
+      label: sparkline-capture summary output
+      description: Paste the summary lines printed by sparkline-capture when it finished.
+      placeholder: |
+        Replaced: ...
+        Omitted: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: attachment
+    attributes:
+      label: Recording archive (recording.tgz)
+      description: Drag and drop the recording.tgz file created by sparkline-capture here (up to 25 MB). Do not run tar manually.
+      placeholder: "Drag recording.tgz here"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: redaction_check
+    attributes:
+      label: Redaction check
+      description: Confirm that you reviewed the recording before sharing it publicly.
+      options:
+        - label: I reviewed mount points, GPU process names, network interface names, kernel release, and OS name in the recording directory.
+          required: true
+        - label: I attached the recording.tgz archive created directly by sparkline-capture (not a manually created tar archive).
+          required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional notes (optional)
+      description: Any sensors, GPUs, NICs, or quirks you want Sparkline to handle.
+    validations:
+      required: false
