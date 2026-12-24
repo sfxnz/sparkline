@@ -398,27 +398,37 @@ def _truncate(text: str, max_len: int) -> str:
 
 
 def render_card_svg(manifest: Mapping[str, Any]) -> str:
-    """Render a 1200x630 standalone SVG benchmark card in Sparkline's obsidian + indigo palette."""
+    """Render a 1200x630 standalone SVG benchmark card in Sparkline's obsidian/indigo/warm-stone palette."""
     model = html.escape(_truncate(str(manifest.get("model", "Unknown model")), 52), quote=True)
-    hardware = html.escape(_truncate(str(manifest.get("hardware", "Unknown hardware")), 64), quote=True)
-    bench_id = html.escape(str(manifest.get("bench_id", "benchmark")), quote=True)
+    hardware_raw = str(manifest.get("hardware", "Unknown hardware"))
+    hardware = html.escape(_truncate(hardware_raw, 64), quote=True)
+    hardware_box = html.escape(_truncate(hardware_raw, 40), quote=True)
+    bench_id_raw = str(manifest.get("bench_id", "benchmark"))
+    bench_id = html.escape(bench_id_raw, quote=True)
     nodes = manifest.get("nodes", [])
     node_count = len(nodes) if isinstance(nodes, list) else 0
+    node_label = f"{node_count} node" if node_count == 1 else f"{node_count} nodes"
     subtitle_parts = [hardware, f"bench: {bench_id}"]
     if node_count > 0:
-        subtitle_parts.append(f"{node_count} node" if node_count == 1 else f"{node_count} nodes")
+        subtitle_parts.append(node_label)
     subtitle = "  |  ".join(subtitle_parts)
 
+    terminal_meta_parts = [f"bench: {bench_id_raw}"]
+    if node_count > 0:
+        terminal_meta_parts.append(node_label)
+    terminal_meta = html.escape(_truncate("  |  ".join(terminal_meta_parts), 44), quote=True)
+
+    card_accents = ("#818cf8", "#d6c7b2", "#a5b4fc", "#34d399")
     metrics = manifest.get("metrics", [])
     metric_cards: list[str] = []
     if isinstance(metrics, list) and metrics:
         cols = 3
-        card_w = 344
-        card_h = 132
-        gap_x = 24
+        card_w = 346
+        card_h = 136
+        gap_x = 25
         gap_y = 22
-        start_x = 60
-        start_y = 228
+        start_x = 56
+        start_y = 230
         for idx, item in enumerate(metrics[:6]):
             if not isinstance(item, Mapping):
                 continue
@@ -426,29 +436,35 @@ def render_card_svg(manifest: Mapping[str, Any]) -> str:
             col = idx % cols
             x = start_x + col * (card_w + gap_x)
             y = start_y + row * (card_h + gap_y)
+            accent = card_accents[idx % len(card_accents)]
             label = html.escape(_truncate(str(item.get("label", item.get("metric", ""))), 28).upper())
             val = item.get("value")
             val_str = html.escape(_format_number(val) if isinstance(val, int | float) else str(val))
             unit = html.escape(_truncate(str(item.get("unit", "")), 16))
             metric_cards.append(
-                f'  <g transform="translate({x},{y})">\n'
-                f'    <rect width="{card_w}" height="{card_h}" rx="12" '
-                f'fill="#13151c" stroke="#232736" stroke-width="1.5"/>\n'
-                f'    <text x="22" y="36" fill="#9ca3af" font-size="13" font-weight="600" '
-                f'letter-spacing="1">{label}</text>\n'
-                f'    <text x="22" y="88" fill="#f3f4f6" font-size="40" font-weight="700">'
+                f'    <g transform="translate({x},{y})">\n'
+                f'      <rect width="{card_w}" height="{card_h}" rx="12" '
+                f'fill="#0b0c0f" fill-opacity="0.88" stroke="#a5b4fc" stroke-opacity="0.16" '
+                f'stroke-width="1.2"/>\n'
+                f'      <rect x="0" y="14" width="4" height="{card_h - 28}" rx="2" fill="{accent}"/>\n'
+                f'      <text x="22" y="36" fill="#94a3b8" '
+                f'font-family="ui-monospace, SFMono-Regular, Menlo, monospace" '
+                f'font-size="12" font-weight="600" letter-spacing="1.1">{label}</text>\n'
+                f'      <text x="22" y="88" fill="#f8fafc" font-size="38" font-weight="700">'
                 f"{val_str}</text>\n"
-                f'    <text x="22" y="114" fill="#818cf8" font-size="15" font-weight="600">'
-                f"{unit}</text>\n"
-                f"  </g>"
+                f'      <text x="22" y="116" fill="{accent}" '
+                f'font-family="ui-monospace, SFMono-Regular, Menlo, monospace" '
+                f'font-size="14" font-weight="600">{unit}</text>\n'
+                f"    </g>"
             )
     else:
         metric_cards.append(
-            '  <g transform="translate(60,228)">\n'
-            '    <rect width="1080" height="132" rx="12" fill="#13151c" stroke="#232736" '
-            'stroke-width="1.5"/>\n'
-            '    <text x="24" y="74" fill="#9ca3af" font-size="20">No numeric metrics recorded.</text>\n'
-            "  </g>"
+            '    <g transform="translate(56,230)">\n'
+            '      <rect width="1088" height="136" rx="12" fill="#0b0c0f" fill-opacity="0.88" '
+            'stroke="#a5b4fc" stroke-opacity="0.16" stroke-width="1.2"/>\n'
+            '      <rect x="0" y="14" width="4" height="108" rx="2" fill="#818cf8"/>\n'
+            '      <text x="24" y="76" fill="#94a3b8" font-size="20">No numeric metrics recorded.</text>\n'
+            "    </g>"
         )
 
     provenance = manifest.get("provenance", {})
@@ -471,30 +487,85 @@ def render_card_svg(manifest: Mapping[str, Any]) -> str:
         '<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" '
         'role="img" aria-label="Sparkline benchmark card">\n'
         "  <defs>\n"
-        '    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">\n'
+        '    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">\n'
+        '      <stop offset="0%" stop-color="#0b0d12"/>\n'
+        '      <stop offset="52%" stop-color="#111521"/>\n'
+        '      <stop offset="100%" stop-color="#171422"/>\n'
+        "    </linearGradient>\n"
+        '    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">\n'
+        '      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#e7e5e4" '
+        'stroke-opacity="0.045" stroke-width="1"/>\n'
+        "    </pattern>\n"
+        '    <radialGradient id="glowIndigo" cx="18%" cy="16%" r="55%">\n'
+        '      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.28"/>\n'
+        '      <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>\n'
+        "    </radialGradient>\n"
+        '    <radialGradient id="glowStone" cx="84%" cy="82%" r="50%">\n'
+        '      <stop offset="0%" stop-color="#d6c7b2" stop-opacity="0.14"/>\n'
+        '      <stop offset="100%" stop-color="#d6c7b2" stop-opacity="0"/>\n'
+        "    </radialGradient>\n"
+        '    <linearGradient id="wavePrimary" x1="0%" y1="0%" x2="100%" y2="0%">\n'
+        '      <stop offset="0%" stop-color="#818cf8"/>\n'
+        '      <stop offset="100%" stop-color="#d6c7b2"/>\n'
+        "    </linearGradient>\n"
+        '    <linearGradient id="waveSecondary" x1="0%" y1="0%" x2="100%" y2="0%">\n'
         '      <stop offset="0%" stop-color="#6366f1"/>\n'
-        '      <stop offset="100%" stop-color="#818cf8"/>\n'
+        '      <stop offset="100%" stop-color="#a5b4fc"/>\n'
         "    </linearGradient>\n"
         "  </defs>\n"
-        '  <rect width="1200" height="630" fill="#0b0c0f"/>\n'
-        '  <rect x="0" y="0" width="1200" height="6" fill="url(#accent)"/>\n'
+        '  <rect width="1200" height="630" fill="url(#bg)"/>\n'
+        '  <rect width="1200" height="630" fill="url(#grid)"/>\n'
+        '  <rect width="1200" height="630" fill="url(#glowIndigo)"/>\n'
+        '  <rect width="1200" height="630" fill="url(#glowStone)"/>\n'
+        '  <rect x="0" y="0" width="1200" height="3" fill="url(#wavePrimary)"/>\n'
+        '  <g fill="none" stroke-linecap="round">\n'
+        '    <path d="M -30 330 C 190 272, 380 388, 630 318 C 860 254, 1020 356, 1230 288" '
+        'stroke="url(#wavePrimary)" stroke-width="1.8" stroke-opacity="0.18"/>\n'
+        '    <path d="M -30 368 C 210 318, 430 412, 680 352 C 910 296, 1060 382, 1230 330" '
+        'stroke="url(#waveSecondary)" stroke-width="1.4" stroke-opacity="0.13"/>\n'
+        "  </g>\n"
         '  <g font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif">\n'
-        '    <rect x="60" y="42" width="12" height="12" rx="3" fill="#6366f1"/>\n'
-        '    <text x="82" y="53" fill="#f3f4f6" font-size="16" font-weight="700" '
-        'letter-spacing="2">SPARKLINE</text>\n'
-        '    <rect x="954" y="34" width="186" height="28" rx="14" fill="#13151c" '
-        'stroke="#6366f1" stroke-width="1"/>\n'
-        '    <circle cx="972" cy="48" r="4" fill="#10b981"/>\n'
-        '    <text x="984" y="53" fill="#e5e7eb" font-size="12" font-weight="600" '
-        'letter-spacing="1">VERIFIED EVIDENCE</text>\n'
-        f'    <text x="60" y="132" fill="#f3f4f6" font-size="42" font-weight="700">{model}</text>\n'
-        f'    <text x="60" y="170" fill="#9ca3af" font-size="18">{subtitle}</text>\n'
-        '    <line x1="60" y1="198" x2="1140" y2="198" stroke="#1f2330" stroke-width="1"/>\n'
+        '    <rect x="56" y="42" width="234" height="30" rx="15" fill="#1e1b4b" '
+        'stroke="#6366f1" stroke-opacity="0.55" stroke-width="1.2"/>\n'
+        '    <circle cx="74" cy="57" r="3.5" fill="#818cf8"/>\n'
+        '    <text x="86" y="61" fill="#c7d2fe" '
+        'font-family="ui-monospace, SFMono-Regular, Menlo, monospace" '
+        'font-size="11.5" font-weight="600" letter-spacing="1.2">SPARKLINE // BENCHMARK</text>\n'
+        '    <g transform="translate(712,32)">\n'
+        '      <rect width="432" height="82" rx="12" fill="#0b0c0f" fill-opacity="0.88" '
+        'stroke="#a5b4fc" stroke-opacity="0.22" stroke-width="1.2"/>\n'
+        '      <circle cx="18" cy="15" r="4" fill="#818cf8"/>\n'
+        '      <circle cx="32" cy="15" r="4" fill="#d6c7b2"/>\n'
+        '      <circle cx="46" cy="15" r="4" fill="#52525b"/>\n'
+        '      <text x="62" y="19" fill="#c7d2fe" '
+        'font-family="ui-monospace, SFMono-Regular, Menlo, monospace" '
+        'font-size="10.5" font-weight="600" letter-spacing="0.9">VERIFIED EVIDENCE</text>\n'
+        '      <circle cx="344" cy="15" r="3.5" fill="#34d399"/>\n'
+        '      <text x="408" y="19" text-anchor="end" fill="#34d399" '
+        'font-family="ui-monospace, SFMono-Regular, Menlo, monospace" '
+        'font-size="10.5" font-weight="700" letter-spacing="0.8">SHA-256</text>\n'
+        '      <line x1="0" y1="30" x2="432" y2="30" stroke="#a5b4fc" stroke-opacity="0.14" '
+        'stroke-width="1"/>\n'
+        f'      <text x="18" y="51" fill="#f8fafc" '
+        f'font-family="ui-monospace, SFMono-Regular, Menlo, monospace" '
+        f'font-size="12.5" font-weight="600">{hardware_box}</text>\n'
+        f'      <text x="18" y="70" fill="#94a3b8" '
+        f'font-family="ui-monospace, SFMono-Regular, Menlo, monospace" '
+        f'font-size="11">{terminal_meta}</text>\n'
+        "    </g>\n"
+        f'    <text x="56" y="156" fill="#f8fafc" font-size="38" font-weight="700">{model}</text>\n'
+        f'    <text x="56" y="188" fill="#94a3b8" font-size="16">{subtitle}</text>\n'
+        '    <line x1="56" y1="208" x2="1144" y2="208" stroke="#e7e5e4" stroke-opacity="0.10" '
+        'stroke-width="1"/>\n'
         f"{cards_svg}\n"
-        '    <line x1="60" y1="548" x2="1140" y2="548" stroke="#1f2330" stroke-width="1"/>\n'
-        f'    <text x="60" y="586" fill="#6b7280" font-size="14">{footer_left}</text>\n'
-        f'    <text x="1140" y="586" text-anchor="end" fill="#818cf8" font-size="14" '
-        f'font-weight="600">{SPARKLINE_SHORT_URL}</text>\n'
+        '    <line x1="56" y1="556" x2="1144" y2="556" stroke="#e7e5e4" stroke-opacity="0.10" '
+        'stroke-width="1"/>\n'
+        f'    <text x="56" y="592" fill="#94a3b8" '
+        f'font-family="ui-monospace, SFMono-Regular, Menlo, monospace" '
+        f'font-size="13">{footer_left}</text>\n'
+        f'    <text x="1144" y="592" text-anchor="end" fill="#a5b4fc" '
+        f'font-family="ui-monospace, SFMono-Regular, Menlo, monospace" '
+        f'font-size="14" font-weight="600">{SPARKLINE_SHORT_URL}</text>\n'
         "  </g>\n"
         "</svg>\n"
     )
