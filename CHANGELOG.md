@@ -7,6 +7,44 @@ version. [docs/RELEASING.md](docs/RELEASING.md) says how to cut a release.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-25
+
+### Upgrading
+
+Upgrade the console first, then the agents. Agents on 0.6.0 can still report telemetry over the standard
+JSON WebSocket stream while upgraded browsers negotiate the new `SPK1` binary stream automatically. Existing
+`r10` and `r60` SQLite history tables remain readable alongside the new columnar chunk tables, and the
+optional native Rust `sparkline-core` accelerator falls back automatically to pure Python when not built.
+
+### Added
+
+- **Columnar history storage (`r10`/`r60`) and typed `SampleRing`.** Stores 10-second and 60-second rollups
+  in columnar binary SQLite chunks (`metric_dict`, `col_meta`, `col_chunks`) with exact bucket alignment
+  (`180s`, `1020s`, `4320s`), exact `covered_s` weighting, partial boundary buckets, and mixed SQLite plus
+  live-ring merges. Replaces per-row Python dicts in `SampleRing` with contiguous float64 `array('d')`
+  columns (6.2x lower ring RAM).
+- **`SPK1` binary delta stream and coalesced console fan-out.** Browsers negotiate
+  `/api/v1/stream?proto=bin&batch_ms=250` to receive compact binary metric batches decoded directly into
+  `LiveStore` via `DataView` without `JSON.parse` or `flatten()`. Legacy JSON WebSocket clients remain fully
+  supported.
+- **Optional native Rust data plane (`native/sparkline-core`).** Provides `libsparkline_core.so` for
+  zero-copy streaming SQLite history queries (including live 900s ring-tail merging on `GET /api/v1/history`,
+  68x to 90x faster on 30d queries) and prefix-filtered Prometheus exposition parsing wired into
+  `llm._series` (46.6x faster on 2,500-line vLLM scrapes), plus a standalone `sparkline-core` binary.
+- **Append-only benchmark telemetry storage.** Moves active benchmark time-series points into an append-only
+  `bench_telemetry` table instead of rewriting the full run JSON on each flush.
+
+### Changed
+
+- **Compiled per-node `AlertEngine` and console/agent hot-path caches.** Replaces global alert-state scans
+  and per-sample wildcard regexes with per-node state indexing and a precompiled metric-to-rule dispatch
+  table. Adds in-memory session caching, singleflight history and recommendations caches, zero-reparse
+  console history proxying, Prometheus `latest_flat()` reuse, and cached off-loop agent `NodeInfo`.
+- **Frontend multi-node rendering and memory efficiency.** Replaces per-cell `Heatmap` `fillRect` loops with
+  a single `ImageData` + `Uint32Array` palette pass, switches `sumWindow`/`peakWindow` to `lowerBound` binary
+  searches, caches `useDerived`/`useAcross` by store revision, restyles stale `TimeSeriesChart` instances in
+  place, and consolidates icon chunks via Vite `manualChunks`.
+
 ## [0.6.0] - 2026-12-20
 
 ### Upgrading
@@ -616,7 +654,8 @@ gives the upgrade commands.
 - The web tests' copy of undici, which jsdom pulls in, moves from 8.11.2 to 8.12.3 and gets the security fixes
   of undici 8.12.2. The built web app does not include undici (#73).
 
-[Unreleased]: https://github.com/sfxnz/sparkline/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/sfxnz/sparkline/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/sfxnz/sparkline/releases/tag/v0.7.0
 [0.6.0]: https://github.com/sfxnz/sparkline/releases/tag/v0.6.0
 [0.5.0]: https://github.com/sfxnz/sparkline/releases/tag/v0.5.0
 [0.4.0]: https://github.com/sfxnz/sparkline/releases/tag/v0.4.0

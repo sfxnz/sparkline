@@ -205,7 +205,7 @@ test('Tooltip toggles open on tap and dismisses on outside tap', async ({ page }
   await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: { ok: true } }));
   await page.route('**/api/v1/live**', (route) => route.fulfill({ status: 404, body: '' }));
   await page.route('**/api/v1/events**', (route) => route.fulfill({ json: [] }));
-  await page.routeWebSocket('**/api/v1/stream', (ws) => {
+  await page.routeWebSocket('**/api/v1/stream*', (ws) => {
     ws.send(JSON.stringify({
       type: 'hello',
       cluster: {

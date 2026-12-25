@@ -3,6 +3,7 @@ import { create } from 'zustand';
 import { ApiError, api, benchApi, onUnauthorized, recipesApi, streamUrl } from '../lib/api';
 import { INITIAL_CONN_STATE, ReconnectingSocket, type AuthResult } from '../lib/ws';
 import type { WsMessage } from '../lib/types';
+import type { DecodedBatchSample } from '../lib/wire';
 import { announce } from '../design/components/LiveAnnouncer';
 import { useBench } from './bench';
 import { invalidateGuideFacts } from './guide';
@@ -15,6 +16,11 @@ import { liveStore } from './live';
 import { useServes } from './serve';
 
 export type AuthScope = 'full' | 'bench' | null;
+
+export interface SampleBatchMessage {
+  type: 'sample_batch';
+  samples: DecodedBatchSample[];
+}
 
 /** What /auth/me last said about this console. `firstRun`: nobody has signed in to it yet. */
 export const useAuthInfo = create<{ firstRun: boolean; scope: AuthScope }>()(() => ({ firstRun: false, scope: null }));
@@ -45,7 +51,7 @@ export async function checkAuth(): Promise<AuthResult> {
 
 let sessionGeneration = 0;
 
-export function dispatch(msg: WsMessage): void {
+export function dispatch(msg: WsMessage | SampleBatchMessage): void {
   switch (msg.type) {
     case 'hello': {
       const gen = ++sessionGeneration;
@@ -93,6 +99,9 @@ export function dispatch(msg: WsMessage): void {
     }
     case 'sample':
       liveStore.pushSample(msg.sample);
+      break;
+    case 'sample_batch':
+      liveStore.pushBinaryBatch(msg.samples);
       break;
     case 'node_status':
       if (msg.node.status !== 'online') liveStore.endRun(msg.node.node_id);
@@ -275,7 +284,12 @@ export function broadcastAuth(type: 'signed-in' | 'signed-out'): void {
 
 export function startSession(): ReconnectingSocket {
   if (socket) return socket;
-  const s = new ReconnectingSocket({ url: () => streamUrl(), checkAuth, onMessage: dispatch });
+  const s = new ReconnectingSocket({
+    url: () => streamUrl(),
+    checkAuth,
+    onMessage: dispatch,
+    onBatch: (samples) => { dispatch({ type: 'sample_batch', samples }); },
+  });
   let lost = false;
   wasUnauthorized = s.getState().status === 'unauthorized';
   s.subscribe((state) => {

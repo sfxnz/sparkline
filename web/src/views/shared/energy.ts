@@ -4,7 +4,7 @@ import { andList, DASH, type Formatter } from '../../lib/format';
 import { gpuIndexes, gpuList } from '../../lib/gpu';
 import { gpuKey } from '../../lib/metrics';
 import type { NodeInfo, Sample } from '../../lib/types';
-import type { LiveStore } from '../../store/live';
+import type { LiveStore, NodeBuffer } from '../../store/live';
 
 const J_PER_KWH = 3.6e6;
 const NBSP = '\u00a0';
@@ -116,9 +116,40 @@ export function lastMove(ts: readonly number[], values: readonly (number | null)
   return null;
 }
 
-export function gpuStops(store: Pick<LiveStore, 'window'>, node: string, quiet: readonly number[]): GpuStop[] {
+function lastMoveInRing(b: NodeBuffer, key: string, lo: number): number | null {
+  const ring = b.values.get(key);
+  if (!ring || lo >= b.length) return null;
+  let held: number | null = null;
+  let since: number | null = null;
+  for (let n = b.length - 1; n >= lo; n--) {
+    const i = b.index(n);
+    const v = ring[i];
+    if (v === undefined || Number.isNaN(v)) continue;
+    if (held === null) held = v;
+    else if (v !== held) return since;
+    since = b.ts[i] ?? null;
+  }
+  return null;
+}
+
+const GPU_STOPS_FALLBACK_WINDOW_S = 900;
+
+export function gpuStops(
+  store: Pick<LiveStore, 'window'> & Partial<Pick<LiveStore, 'buffer' | 'lastTs'>>,
+  node: string,
+  quiet: readonly number[],
+  fromTs?: number,
+): GpuStop[] {
+  if (store.buffer) {
+    const b = store.buffer(node);
+    if (!b || b.length === 0) return quiet.map((index) => ({ index, at: null }));
+    const lo = fromTs !== undefined ? b.lowerBound(fromTs) : 0;
+    return quiet.map((index) => ({ index, at: lastMoveInRing(b, gpuKey(index, 'energy_j'), lo) }));
+  }
+  const last = store.lastTs?.(node);
+  const bound = fromTs ?? (last != null ? last - GPU_STOPS_FALLBACK_WINDOW_S : undefined);
   return quiet.map((index) => {
-    const w = store.window(node, [gpuKey(index, 'energy_j')]);
+    const w = store.window(node, [gpuKey(index, 'energy_j')], bound);
     return { index, at: lastMove(w.ts, w.values[0] ?? []) };
   });
 }

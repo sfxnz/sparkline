@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from functools import lru_cache
 from typing import NamedTuple
 
@@ -212,7 +212,11 @@ def _number(v: float) -> str:
     return str(int(v)) if v.is_integer() else repr(v)
 
 
-def render(nodes: Iterable[NodeState], samples: Iterable[Sample]) -> str:
+def render(
+    nodes: Iterable[NodeState],
+    samples: Iterable[Sample],
+    flattened: Mapping[str, Mapping[str, float]] | None = None,
+) -> str:
     """One scrape. ``samples`` holds each node's latest sample. A node that is not online exports only
     node_up and its last sample time, so its other series go stale in Prometheus instead of freezing."""
     latest = {s.node_id: s for s in samples}
@@ -232,7 +236,10 @@ def render(nodes: Iterable[NodeState], samples: Iterable[Sample]) -> str:
         s = latest.get(n.node_id)
         if s is None or n.status != "online":
             continue
-        for key, value in flatten(s).items():
+        flat = flattened.get(n.node_id) if flattened is not None else None
+        if flat is None:
+            flat = flatten(s)
+        for key, value in flat.items():
             if hit := _match(key):
                 rule, labels = hit
                 add(rule.family, node + labels, value * rule.scale)

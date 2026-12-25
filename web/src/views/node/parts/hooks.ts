@@ -64,21 +64,33 @@ export function useDerived<T extends number | string | boolean | null>(
   derive: (get: KeyGetter) => T,
   store: LiveStore = liveStore,
 ): T {
+  const cache = useRef<{ store: LiveStore; node: string; revision: number; derive: (get: KeyGetter) => T; value: T } | null>(null);
   const sub = useCallback((cb: () => void) => store.subscribeSample(node, cb), [store, node]);
-  const get = () => derive((key) => lastKnown(store, node, key)?.value ?? null);
+  const keyGetter = useCallback<KeyGetter>((key) => lastKnown(store, node, key)?.value ?? null, [store, node]);
+  const get = () => {
+    const revision = store.revision(node);
+    const prev = cache.current;
+    if (prev && prev.store === store && prev.node === node && prev.revision === revision && prev.derive === derive) {
+      return prev.value;
+    }
+    const next = derive(keyGetter);
+    const value = prev && Object.is(prev.value, next) ? prev.value : next;
+    cache.current = { store, node, revision, derive, value };
+    return value;
+  };
   return useSyncExternalStore(sub, get, get);
 }
 
 /** Last known value of a flattened key, optionally rounded to `step` (fewer re-renders for coarse displays). */
 export function useLastKnown(node: string, key: string, step = 0, store: LiveStore = liveStore): number | null {
-  return useDerived(
-    node,
-    (get) => {
+  const derive = useCallback(
+    (get: KeyGetter) => {
       const v = get(key);
       return v === null || !step ? v : Math.round(v / step) * step;
     },
-    store,
+    [key, step],
   );
+  return useDerived(node, derive, store);
 }
 
 const noop = () => () => undefined;

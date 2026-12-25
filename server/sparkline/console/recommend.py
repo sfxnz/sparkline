@@ -23,6 +23,12 @@ from .demo import DemoSource
 from .http_client import AgentHttpClient, AgentHttpError, agent_problem, node_unreachable_problem
 
 Verb = Literal["apply", "undo"]
+REC_CACHE_TTL_S = 5.0
+
+
+def _consume_future_exc(fut: asyncio.Future[NodeRecommendations]) -> None:
+    if not fut.cancelled():
+        fut.exception()
 
 
 class RecError(Exception):
@@ -193,16 +199,77 @@ class DemoRecs:
         items[rec_id] = self._state(node, rec_id, verb == "apply", verb == "apply", done)
 
 
-def recommend_router(cluster: Cluster, backend: RecBackend, dependencies: list) -> APIRouter:
+class RecCache:
+    """Short-TTL + singleflight cache per node for ``backend.node(node)`` GET calls."""
+
+    def __init__(self, backend: RecBackend, ttl_s: float = REC_CACHE_TTL_S) -> None:
+        self._backend = backend
+        self._ttl_s = ttl_s
+        self._entries: dict[str, tuple[float, NodeRecommendations]] = {}
+        self._inflight: dict[str, asyncio.Future[NodeRecommendations]] = {}
+        self._gen: dict[str, int] = {}
+
+    def invalidate(self, node: str) -> None:
+        self._gen[node] = self._gen.get(node, 0) + 1
+        self._entries.pop(node, None)
+
+    def clear_cache(self) -> None:
+        for node in list(self._gen) + list(self._entries) + list(self._inflight):
+            self._gen[node] = self._gen.get(node, 0) + 1
+        self._entries.clear()
+
+    async def get(self, node: str) -> NodeRecommendations:
+        now = time.monotonic()
+        cached = self._entries.get(node)
+        if cached is not None:
+            exp, value = cached
+            if exp > now:
+                return value
+            self._entries.pop(node, None)
+        inflight = self._inflight.get(node)
+        if inflight is not None:
+            return await asyncio.shield(inflight)
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[NodeRecommendations] = loop.create_future()
+        fut.add_done_callback(_consume_future_exc)
+        self._inflight[node] = fut
+        gen = self._gen.get(node, 0)
+        try:
+            value = await self._backend.node(node)
+        except BaseException as exc:
+            if not fut.done():
+                fut.set_exception(exc)
+            raise
+        else:
+            if self._gen.get(node, 0) == gen:
+                self._entries[node] = (time.monotonic() + self._ttl_s, value)
+            if not fut.done():
+                fut.set_result(value)
+            return value
+        finally:
+            self._inflight.pop(node, None)
+
+
+def recommend_router(
+    cluster: Cluster,
+    backend: RecBackend,
+    dependencies: list,
+    *,
+    cache: RecCache | None = None,
+) -> APIRouter:
     r = APIRouter(prefix="/api/v1/recommendations", dependencies=dependencies)
+    rec_cache = cache if cache is not None else RecCache(backend)
 
     def unreachable(node: str) -> Problem | None:
         """Set while the console has no connection to the node: asking it would only wait for a timeout."""
         return node_unreachable_problem(cluster.sources[node])
 
     async def one(node: str) -> NodeRecommendations | Problem:
+        if (problem := unreachable(node)) is not None:
+            rec_cache.invalidate(node)
+            return problem
         try:
-            return unreachable(node) or await backend.node(node)
+            return await rec_cache.get(node)
         except RecError as e:
             return e.problem
 
@@ -250,7 +317,10 @@ def recommend_router(cluster: Cluster, backend: RecBackend, dependencies: list) 
             )
         if (problem := unreachable(body.node)) is not None:
             raise RecError(503, problem)
-        await backend.change(body.node, rec.id, verb)
+        try:
+            await backend.change(body.node, rec.id, verb)
+        finally:
+            rec_cache.invalidate(body.node)
 
     async def answer(rec_id: str, verb: Verb, body: RecAction) -> dict | JSONResponse:
         try:

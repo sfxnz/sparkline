@@ -193,22 +193,19 @@ describe('live chart, as lines or as stacked layers', () => {
   afterEach(() => { vi.useRealTimers(); });
 
   describe.each(['lines', 'stacked'] as const)('%s', (mode) => {
-    it('feeds new samples to the replacement plot after a node recovers', () => {
+    it('keeps the same plot instance across stale transitions and feeds new samples after recovery', () => {
       const now = Date.now() / 1000;
       seed([now - 2], [[1], [2], [3]]);
       charts[mode]();
       runFrames(2);
       const initial = newest.plot;
-      const draws = initial?.setDataCalls.length;
       act(() => { useCluster.setState({ nodes: { [NODE]: node('stale') } }); });
-      const stale = newest.plot;
-      expect(stale).not.toBe(initial);
+      expect(newest.plot).toBe(initial);
       act(() => { useCluster.setState({ nodes: { [NODE]: node('online') } }); });
-      expect(newest.plot).not.toBe(stale);
+      expect(newest.plot).toBe(initial);
       act(() => { seed([now - 1], [[7], [8], [9]]); });
       runFrames(2);
       expect(newest.plot?.data[1]?.at(-1)).toBe(7);
-      expect(initial?.setDataCalls).toHaveLength(draws ?? 0);
     });
 
     it('reconnects the live feed when the motion preference changes', () => {

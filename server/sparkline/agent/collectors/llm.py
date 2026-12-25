@@ -45,7 +45,17 @@ from .llm_find import (
     published_ports,
 )
 from .procs import ProcsCollector
-from .prom import KNOWN_NAMESPACES, Series, Window, parse_exposition, pick_namespace, reduce_scrape
+from .prom import (
+    INFO_GAUGES,
+    KNOWN_NAMESPACES,
+    SLEEP_GAUGES,
+    START_GAUGE,
+    Series,
+    Window,
+    parse_exposition_fast,
+    pick_namespace,
+    reduce_scrape,
+)
 
 log = logging.getLogger(__name__)
 
@@ -78,6 +88,10 @@ HEALTH_PATH = "/health"
 UP_STATES: tuple[ServerState, ...] = ("ready", "sleeping")
 
 
+_BARE_METRIC_PREFIXES: tuple[str, ...] = (*INFO_GAUGES, START_GAUGE, *SLEEP_GAUGES)
+_LLM_METRIC_PREFIXES: tuple[str, ...] = (*KNOWN_NAMESPACES, *_BARE_METRIC_PREFIXES)
+
+
 @dataclass(frozen=True)
 class Identity:
     software: str | None
@@ -85,6 +99,7 @@ class Identity:
     metrics_path: str | None
     problem: str | None
     verified_vllm_limit: bool = False  # last model listing had one exact ID with an explicit max_model_len
+    namespace: str | None = None
 
 
 @dataclass(frozen=True)
@@ -184,8 +199,10 @@ def _listed(reply: HttpReply) -> tuple[str, tuple[LoadedModel, ...], bool] | Non
     return owner, tuple(models), verified
 
 
-def _series(reply: HttpReply) -> dict[str, list[Series]]:
-    return parse_exposition(reply.body.decode(errors="replace")) if reply.status == 200 else {}
+def _series(
+    reply: HttpReply, prefixes: Sequence[str] | None = _LLM_METRIC_PREFIXES
+) -> dict[str, list[Series]]:
+    return parse_exposition_fast(reply.body, prefixes) if reply.status == 200 else {}
 
 
 def _vllm_cache_tokens(series: dict[str, list[Series]], model: LoadedModel) -> int | None:
@@ -264,11 +281,11 @@ class PrometheusAdapter:
         for path in paths:
             got = http(_url(at, path), auth)
             metrics_locked |= got.status in REFUSED
-            ns = pick_namespace(_series(got), need_proof=locked)
+            ns = pick_namespace(_series(got, prefixes=None), need_proof=locked)
             if ns is not None:
                 named = software or KNOWN_NAMESPACES.get(ns) or owner or ns.rstrip(":_") or None
                 problem = f"Its model list {key_fix}" if locked else None
-                return Identity(named, models, path, problem, verified)
+                return Identity(named, models, path, problem, verified, namespace=ns)
         if software is None:
             # No metrics and no known owner. Ollama, LM Studio and mlx_lm answer /v1/models with the models
             # on disk, not the loaded ones, so they wait for adapters of their own.
@@ -306,7 +323,12 @@ class PrometheusAdapter:
         if ident.metrics_path is None or state == "loading":
             window.clear()
             return sample
-        series = _series(reply)
+        if ident.namespace is None or ident.namespace in KNOWN_NAMESPACES:
+            series = _series(reply)
+        elif ident.namespace:
+            series = _series(reply, prefixes=(ident.namespace, *_BARE_METRIC_PREFIXES))
+        else:
+            series = _series(reply, prefixes=None)
         ns = pick_namespace(series)
         if ns is None:
             window.clear()

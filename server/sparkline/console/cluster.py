@@ -137,6 +137,7 @@ class Cluster:
         for t in self._tasks:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await t
+        await self.hub.close()
 
     # -- state --------------------------------------------------------------------------------------
     def cluster_state(self) -> ClusterState:
@@ -197,11 +198,25 @@ class Cluster:
         self.hub.broadcast({"type": "node_status", "node": src.state.model_dump(mode="json")})
 
     def on_sample(self, src: NodeSource, s: Sample) -> None:
-        if self.hub.clients:
-            self.hub.broadcast_text(
-                f'{{"type":"sample","node_id":{json.dumps(src.node_id)},"sample":{s.model_dump_json()}}}',
-                droppable=True,
-            )
+        has_text = self.hub.has_text_clients()
+        has_bin = self.hub.has_binary_clients()
+        if has_text or has_bin:
+            sample_json = s.model_dump_json()
+            if has_text:
+                self.hub.broadcast_text(
+                    f'{{"type":"sample","node_id":{json.dumps(src.node_id)},"sample":{sample_json}}}',
+                    droppable=True,
+                    text_only=True,
+                )
+            if has_bin:
+                self.hub.enqueue_sample(
+                    src.node_id,
+                    s.ts,
+                    s.seq,
+                    s.interval_ms,
+                    src.latest_flat(),
+                    sample_json.encode("utf-8"),
+                )
         try:
             self.alerts.evaluate_sample(
                 src.node_id, s, src.state.info, flat=src.latest_flat(), now_mono=src.last_sample_mono
@@ -276,7 +291,8 @@ class Cluster:
                 )
             elif age > max(self.settings.stale_after_s, floor) and st.status == "online":
                 src.set_status("stale", None, None)
-        self._evaluate_status(src, now, now_mono)
+        if src.state.status != "online" or self.alerts.has_offline_state(src.node_id):
+            self._evaluate_status(src, now, now_mono)
 
     async def _housekeeping(self) -> None:
         while True:

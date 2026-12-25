@@ -27,7 +27,7 @@ async function partialCluster(page: Page, linked: boolean) {
       ? route.fulfill({ json: { node_id: 'spark1', resolution_s: 60, ts: [now - 120, now - 60], series: { 'gpu0.energy_j': [123_000_000, 123_100_000] }, min: {}, max: {} } })
       : route.fulfill({ status: 502, body: '' }),
   );
-  await page.routeWebSocket('**/api/v1/stream', (ws) => {
+  await page.routeWebSocket('**/api/v1/stream*', (ws) => {
     ws.send(JSON.stringify({
       type: 'hello',
       cluster: {
@@ -93,7 +93,7 @@ async function stubbed(page: Page, nodes: StubNode[]) {
   await page.route('**/api/**', (route) => route.fulfill({ status: 502, body: '' }));
   await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: { ok: true } }));
   await page.route('**/api/v1/live**', (route) => route.fulfill({ status: 404, body: '' }));
-  await page.routeWebSocket('**/api/v1/stream', (ws) => {
+  await page.routeWebSocket('**/api/v1/stream*', (ws) => {
     ws.send(JSON.stringify({
       type: 'hello',
       cluster: {

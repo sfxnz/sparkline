@@ -17,14 +17,13 @@ from typing import Annotated
 from urllib.parse import urlsplit
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 
 from ..common.recommendations import BY_ID
 from ..common.schema import (
     BenchSpec,
     BenchStartRequest,
-    HistoryResponse,
     NodeBenchState,
     NodeInfo,
     NodeRecommendations,
@@ -42,6 +41,7 @@ from .workload import WorkloadCoordinator
 
 PING_EVERY_S = 15.0
 WS_SEND_TIMEOUT_S = 10.0
+INFO_CACHE_TTL_S = 30.0
 FAIL_LIMIT = 10  # wrong bearer tokens per minute per client IP (the console's sign-in limit)
 FAIL_WINDOW_S = 60.0
 MAX_FAILURE_HOSTS = 4096
@@ -201,9 +201,32 @@ def create_app(
         latest = sampler.latest
         return {"ok": True, "node_id": sampler.node_id, "last_sample_ts": latest.ts if latest else None}
 
-    @app.get("/api/v1/info", dependencies=[Depends(auth_read)])
-    async def get_info() -> NodeInfo:
-        return info()
+    info_lock = asyncio.Lock()
+    info_cache: tuple[float, NodeInfo, bytes, str] | None = None
+
+    def _build_info() -> tuple[NodeInfo, str]:
+        node_info = info()
+        return node_info, node_info.model_dump_json()
+
+    async def _get_cached_info() -> tuple[NodeInfo, bytes, str]:
+        nonlocal info_cache
+        now = time.monotonic()
+        if info_cache is not None and info_cache[0] > now:
+            return info_cache[1], info_cache[2], info_cache[3]
+        async with info_lock:
+            now = time.monotonic()
+            if info_cache is not None and info_cache[0] > now:
+                return info_cache[1], info_cache[2], info_cache[3]
+            node_info, raw_json = await asyncio.to_thread(_build_info)
+            hello_payload = '{"type":"hello","info":' + raw_json + "}"
+            raw_bytes = raw_json.encode()
+            info_cache = (time.monotonic() + INFO_CACHE_TTL_S, node_info, raw_bytes, hello_payload)
+            return node_info, raw_bytes, hello_payload
+
+    @app.get("/api/v1/info", dependencies=[Depends(auth_read)], response_model=None)
+    async def get_info() -> Response:
+        _, raw_bytes, _ = await _get_cached_info()
+        return Response(raw_bytes, media_type="application/json")
 
     @app.get("/api/v1/snapshot", dependencies=[Depends(auth_read)], response_model=None)
     async def snapshot() -> Sample | JSONResponse:
@@ -211,17 +234,18 @@ def create_app(
             return JSONResponse({"detail": "No sample collected yet"}, status_code=503)
         return sampler.latest
 
-    @app.get("/api/v1/history", dependencies=[Depends(auth_read)])
+    @app.get("/api/v1/history", dependencies=[Depends(auth_read)], response_model=None)
     async def history(
         keys: str = "",
         from_: float | None = Query(None, alias="from"),
         to: float | None = None,
         points: int = Query(600, ge=1, le=5000),
-    ) -> HistoryResponse:
+    ) -> Response:
         key_list = [k for k in (s.strip() for s in keys.split(",")) if k] or None
         if from_ is not None and to is not None and from_ >= to:
             raise HTTPException(400, "'from' must be earlier than 'to'")
-        return await sampler.history(key_list, from_, to, points)
+        raw_json = await sampler.history_json(key_list, from_, to, points)
+        return Response(raw_json, media_type="application/json")
 
     @app.delete("/api/v1/history", dependencies=[Depends(auth)])
     async def delete_history(body: Annotated[dict, Body()]) -> dict:
@@ -432,7 +456,8 @@ def create_app(
 
         reader = asyncio.create_task(drain())
         try:
-            await send_bounded('{"type":"hello","info":' + info().model_dump_json() + "}")
+            _, _, hello_payload = await _get_cached_info()
+            await send_bounded(hello_payload)
             next_ping = time.monotonic() + PING_EVERY_S
             while not reader.done():
                 try:

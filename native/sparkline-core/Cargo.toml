@@ -1,0 +1,26 @@
+[package]
+name = "sparkline-core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "sparkline_core"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "sparkline-core"
+path = "src/main.rs"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+flate2 = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "fs"] }
+axum = { version = "0.8", features = ["ws"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bytes = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
