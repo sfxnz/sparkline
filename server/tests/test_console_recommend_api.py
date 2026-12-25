@@ -54,7 +54,8 @@ def env(tmp_path_factory):
             "web_dist": str(tmp / "nodist"),
         }
     )
-    console = ServerThread(create_app(cfg, tmp / "data"), CONSOLE).start()
+    console_app = create_app(cfg, tmp / "data")
+    console = ServerThread(console_app, CONSOLE).start()
     http = httpx.Client(base_url=f"http://127.0.0.1:{CONSOLE}", headers=BROWSER, timeout=15)
 
     def settled() -> bool:
@@ -62,7 +63,7 @@ def env(tmp_path_factory):
         return status == {"n1": "online", "old": "online", "ghost": "offline"}
 
     wait_for(settled, 10, "n1 and old online, ghost offline")
-    yield {"apps": apps, "http": http}
+    yield {"apps": apps, "http": http, "console_app": console_app}
     http.close()
     console.stop()
     for t in threads:
@@ -71,6 +72,7 @@ def env(tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def reset_agents(env):
+    env["console_app"].state.rec_cache.clear_cache()
     for name, a in env["apps"].items():
         a.state.recs = recs_defaults()
         a.state.rec_requests.clear()

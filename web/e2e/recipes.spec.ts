@@ -90,7 +90,7 @@ async function stubConsole(page: Page) {
     posts.push({ path: '/api/v1/serves/sv1/stop', body: null });
     return route.fulfill({ status: 202, json: serve('stopping', 'Removing the containers') });
   });
-  await page.routeWebSocket('**/api/v1/stream', (ws) => {
+  await page.routeWebSocket('**/api/v1/stream*', (ws) => {
     stream = ws;
     ws.send(JSON.stringify({
       type: 'hello',

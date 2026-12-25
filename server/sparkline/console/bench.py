@@ -613,6 +613,8 @@ class _Active:
     notes: list[str] = field(default_factory=list)
     tele_last: dict[str, float] = field(default_factory=dict)
     tele_prev: dict[str, dict[str, float]] = field(default_factory=dict)
+    tele_flushed: dict[str, int] = field(default_factory=dict)
+    tele_flushed_len: int = 0
     last_broadcast: float = 0.0  # monotonic
     flush: asyncio.TimerHandle | None = None
     last_persist: float = 0.0  # monotonic
@@ -1563,7 +1565,10 @@ class BenchManager:
     # -- persistence / fan-out --------------------------------------------------------------------
     def _persist(self, act: _Active) -> None:
         act.last_persist = time.monotonic()
-        self.store.save(act.run)
+        self.store.save_meta(act.run)
+        act.tele_flushed_len = self.store.save_telemetry_delta(
+            act.run, act.tele_flushed_len, offsets=act.tele_flushed
+        )
 
     def _changed(self, act: _Active) -> None:
         since = time.monotonic() - act.last_broadcast
@@ -1581,11 +1586,19 @@ class BenchManager:
         """Live updates leave out the recorded telemetry (browsers have the live samples); the terminal one
         carries everything."""
         act.last_broadcast = time.monotonic()
+        if not self.cluster.hub.clients:
+            return
         run = act.run
         if not full:
-            series = {k: v for k, v in run.series.items() if not k.startswith("telemetry.")}
-            run = run.model_copy(update={"series": series})
-        self.cluster.hub.broadcast({"type": "bench", "run": run.model_dump(mode="json")})
+            orig_series = run.series
+            try:
+                run.series = {k: v for k, v in orig_series.items() if not k.startswith("telemetry.")}
+                run_json = run.model_dump_json()
+            finally:
+                run.series = orig_series
+        else:
+            run_json = run.model_dump_json()
+        self.cluster.hub.broadcast_text(f'{{"type":"bench","run":{run_json}}}', droppable=False)
 
     def _event(self, run: BenchRun, title: str, detail: str) -> None:
         self.cluster.add_event(

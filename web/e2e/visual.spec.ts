@@ -109,7 +109,7 @@ async function stubDeterministicConsole(page: Page) {
     }),
   );
   await page.route('**/api/v1/notify/channels', (route) => route.fulfill({ json: [] }));
-  await page.routeWebSocket('**/api/v1/stream', (ws) => {
+  await page.routeWebSocket('**/api/v1/stream*', (ws) => {
     ws.send(JSON.stringify({
       type: 'hello',
       cluster: {

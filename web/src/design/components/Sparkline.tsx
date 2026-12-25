@@ -54,6 +54,8 @@ export function Sparkline({ label, format, values, ts, source, store = liveStore
   const cursorTs = useRef<number | null>(null);
   const width = useRef(0);
   const rectRef = useRef<DOMRect | null>(null);
+  const gradCacheRef = useRef<{ ctx: CanvasRenderingContext2D; width: number; height: number; color: string; grad: CanvasGradient } | null>(null);
+  const runBufRef = useRef<Float64Array>(new Float64Array(512));
   const formatRef = useRef(format);
   const [summary, setSummary] = useState('');
   const [scrubAnnouncement, setScrubAnnouncement] = useState<{ text: string; n: number }>({ text: '', n: 0 });
@@ -95,38 +97,56 @@ export function Sparkline({ label, format, values, ts, source, store = liveStore
     const y = (v: number) => PAD_Y + (1 - (v - lo) / (hi - lo)) * (height - PAD_Y * 2);
 
     // Area + line, broken at gaps.
-    const grad = ctx.createLinearGradient(0, 0, 0, height);
-    grad.addColorStop(0, withAlpha(color, 0.22));
-    grad.addColorStop(1, withAlpha(color, 0));
-    let run: [number, number][] = [];
+    let grad: CanvasGradient;
+    const cachedGrad = gradCacheRef.current;
+    if (cachedGrad && cachedGrad.ctx === ctx && cachedGrad.width === w && cachedGrad.height === height && cachedGrad.color === color) {
+      grad = cachedGrad.grad;
+    } else {
+      grad = ctx.createLinearGradient(0, 0, 0, height);
+      grad.addColorStop(0, withAlpha(color, 0.22));
+      grad.addColorStop(1, withAlpha(color, 0));
+      gradCacheRef.current = { ctx, width: w, height, color, grad };
+    }
+    let runBuf = runBufRef.current;
+    if (runBuf.length < n * 2) {
+      runBuf = new Float64Array(Math.max(n * 2, runBuf.length * 2));
+      runBufRef.current = runBuf;
+    }
+    let runLen = 0;
     const flush = () => {
-      if (run.length > 1) {
-        const first = run[0] as [number, number];
-        const last = run[run.length - 1] as [number, number];
+      if (runLen > 1) {
+        const end = runLen * 2;
+        const firstX = runBuf[0] ?? 0;
+        const firstY = runBuf[1] ?? 0;
+        const lastX = runBuf[end - 2] ?? 0;
         ctx.beginPath();
-        ctx.moveTo(first[0], height);
-        for (const [px, py] of run) ctx.lineTo(px, py);
-        ctx.lineTo(last[0], height);
+        ctx.moveTo(firstX, height);
+        for (let k = 0; k < end; k += 2) ctx.lineTo(runBuf[k] ?? 0, runBuf[k + 1] ?? 0);
+        ctx.lineTo(lastX, height);
         ctx.closePath();
         ctx.fillStyle = grad;
         ctx.fill();
         ctx.beginPath();
-        run.forEach(([px, py], k) => {
-          if (k === 0) ctx.moveTo(px, py);
-          else ctx.lineTo(px, py);
-        });
+        ctx.moveTo(firstX, firstY);
+        for (let k = 2; k < end; k += 2) ctx.lineTo(runBuf[k] ?? 0, runBuf[k + 1] ?? 0);
         ctx.strokeStyle = color;
         ctx.lineWidth = 1.5;
         ctx.lineJoin = 'round';
         ctx.lineCap = 'round';
         ctx.stroke();
       }
-      run = [];
+      runLen = 0;
     };
     for (let i = 0; i < n; i++) {
       const v = vs[i];
-      if (v == null || Number.isNaN(v)) flush();
-      else run.push([x(i), y(v)]);
+      if (v == null || Number.isNaN(v)) {
+        flush();
+      } else {
+        const off = runLen * 2;
+        runBuf[off] = x(i);
+        runBuf[off + 1] = y(v);
+        runLen++;
+      }
     }
     flush();
 

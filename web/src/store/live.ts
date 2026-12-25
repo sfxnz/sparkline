@@ -7,6 +7,7 @@ import { useCallback, useRef, useSyncExternalStore } from 'react';
 import { answeredIndexes, HELD_READINGS } from '../lib/gpu';
 import { flatten, gpuKey } from '../lib/metrics';
 import type { HistoryResponse, Sample } from '../lib/types';
+import type { DecodedBatchSample } from '../lib/wire';
 
 export const DEFAULT_CAPACITY = 3600;
 export const KEY_CAP_FLOOR = 512;
@@ -128,6 +129,45 @@ export class NodeBuffer {
     return true;
   }
 
+  /** Append one pre-flattened tick directly from parallel key/value arrays without allocating a Map. */
+  pushFlat(ts: number, keys: readonly string[], values: Float64Array, count: number): boolean {
+    if (this.length > 0 && ts <= this.lastTs()) return false; // out-of-order or duplicate tick
+    const i = (this.start + this.length) % this.capacity;
+    if (this.length < this.capacity) this.length++;
+    else this.start = (this.start + 1) % this.capacity;
+    this.ts[i] = ts;
+    this.largestTick = Math.max(this.largestTick, count);
+    const keyCap = Math.max(KEY_CAP_FLOOR, 2 * this.largestTick);
+    for (const ring of this.values.values()) {
+      ring[i] = NaN;
+    }
+    let incomingSet: Set<string> | null = null;
+    const oldestTs = this.ts[this.start] ?? -Infinity;
+    for (let j = 0; j < count; j++) {
+      const key = keys[j];
+      const v = values[j];
+      if (key === undefined || v === undefined || !Number.isFinite(v)) continue;
+      let ring = this.values.get(key);
+      if (ring !== undefined) {
+        ring[i] = v;
+        this.keyLastSeen.set(key, ts);
+        continue;
+      }
+      if (this.values.size >= keyCap) {
+        const incoming = (incomingSet ??= new Set(keys.slice(0, count)));
+        const reused = this.evictDeadKey(oldestTs, (k) => incoming.has(k));
+        if (!reused) continue;
+        ring = reused;
+      } else {
+        ring = new Float64Array(this.capacity).fill(NaN);
+      }
+      ring[i] = v;
+      this.values.set(key, ring);
+      this.keyLastSeen.set(key, ts);
+    }
+    return true;
+  }
+
   /** Find the oldest key whose values have all rolled out of the ring (strictly older than `oldestTs`). */
   private findDeadKey(oldestTs: number, incoming: ReadonlyMap<string, number>): string | null {
     let victim: string | null = null;
@@ -163,6 +203,33 @@ export class NodeBuffer {
     }
     return lo;
   }
+
+  /**
+   * Physical index of the newest non-NaN value of `key` within the last `maxBack` ticks, or -1 if none.
+   * Uses an O(1) latest-tick fast path and jumps past trailing gaps via `keyLastSeen` + `lowerBound`.
+   */
+  lastKnownIndex(key: string, maxBack = Infinity): number {
+    const ring = this.values.get(key);
+    if (!ring || this.length === 0 || maxBack <= 0) return -1;
+    const last = this.length - 1;
+    const lastIdx = this.index(last);
+    const lastVal = ring[lastIdx];
+    if (lastVal !== undefined && !Number.isNaN(lastVal)) return lastIdx;
+    const minN = maxBack >= this.length ? 0 : Math.max(0, this.length - maxBack);
+    if (last <= minN) return -1;
+    const seen = this.keyLastSeen.get(key);
+    let n = last - 1;
+    if (seen !== undefined) {
+      if (seen < (this.ts[this.index(minN)] ?? -Infinity)) return -1;
+      n = Math.min(last - 1, this.lowerBound(seen));
+    }
+    for (; n >= minN; n--) {
+      const i = this.index(n);
+      const v = ring[i];
+      if (v !== undefined && !Number.isNaN(v)) return i;
+    }
+    return -1;
+  }
 }
 
 /** Aligned arrays for charts. `values[k][i]` is null where there is no data (uPlot gap). */
@@ -171,12 +238,18 @@ export interface Window {
   values: (number | null)[][];
 }
 
+/** Caller-owned target buffers for zero-allocation `windowInto` reads. */
+export interface WindowIntoTarget {
+  ts: number[] | Float64Array;
+  values: ((number | null)[] | Float64Array)[];
+}
+
 export class LiveStore {
   private readonly nodes = new Map<string, NodeBuffer>();
   private readonly sampleListeners = new Map<string, Set<Listener>>();
-  private readonly keyListeners = new Map<string, Set<Listener>>();
+  private readonly keyListeners = new Map<string, Map<string, Set<Listener>>>();
   private readonly dirtyNodes = new Set<string>();
-  private readonly dirtyKeys = new Set<string>();
+  private readonly dirtyKeys = new Map<string, Set<string>>();
   private scheduled = false;
   private visibilityListening = false;
   private readonly schedule: (cb: () => void) => void;
@@ -260,6 +333,48 @@ export class LiveStore {
     b.runEnded = false;
     b.revision = ++this.revisions;
     this.markDirty(sample.node_id, flat.keys());
+  }
+
+  /** Ingest a coalesced SPK1 binary batch directly into node rings (zero flatten() calls, single rAF flush). */
+  pushBinaryBatch(items: readonly DecodedBatchSample[]): void {
+    if (!items.length) return;
+    let anyDirty = false;
+    for (let idx = 0; idx < items.length; idx++) {
+      const item = items[idx];
+      if (!item) continue;
+      const b = this.ensure(item.node_id);
+      if (b.length > 0 && item.ts <= b.lastTs()) {
+        if (item.sample && item.ts < b.lastTs()) {
+          const streak = b.backwardStreak;
+          const prev = streak[streak.length - 1];
+          if (!prev || item.ts > prev.ts) streak.push(item.sample);
+          else b.backwardStreak = [item.sample];
+          if (b.backwardStreak.length >= 3) {
+            const jumped = b.backwardStreak;
+            b.backwardStreak = [];
+            const first = jumped[0];
+            if (first) {
+              b.rewindBefore(first.ts);
+              for (const s of jumped) this.applySample(b, s);
+            }
+          }
+        }
+        continue;
+      }
+      b.backwardStreak = [];
+      const { keys, values, length } = item.metrics;
+      if (!b.pushFlat(item.ts, keys, values, length)) continue;
+      if (item.sample) {
+        const sample = item.sample;
+        b.latest = sample.procs == null && b.latest?.procs ? { ...sample, procs: b.latest.procs } : sample;
+        for (const gpuIdx of answeredIndexes(sample)) b.gpuSeen.set(gpuIdx, sample.ts);
+      }
+      b.runEnded = false;
+      b.revision = ++this.revisions;
+      this.recordDirty(item.node_id, keys, length);
+      anyDirty = true;
+    }
+    if (anyDirty) this.scheduleFlush();
   }
 
   /** Back-fill a node from a HistoryResponse, merged column-wise by timestamp without per-tick Map allocations:
@@ -512,12 +627,81 @@ export class LiveStore {
     return { ts, values };
   }
 
+  /**
+   * Fill caller-owned `out.ts` and `out.values` buffers in-place with ticks where ts >= from, returning the number
+   * of ticks written. Missing values are written as `NaN` for Float64Array columns and `null` for plain array columns.
+   */
+  windowInto(node: string, keys: readonly string[], from: number, out: WindowIntoTarget): number {
+    const b = this.nodes.get(node);
+    const kLen = Math.min(keys.length, out.values.length);
+    if (!b?.length) {
+      if (Array.isArray(out.ts)) out.ts.length = 0;
+      for (let k = 0; k < kLen; k++) {
+        const col = out.values[k];
+        if (Array.isArray(col)) col.length = 0;
+      }
+      return 0;
+    }
+    const lo = b.lowerBound(from);
+    const n = b.length - lo;
+    const maxLen = Array.isArray(out.ts) ? n : Math.min(n, out.ts.length);
+    if (Array.isArray(out.ts)) out.ts.length = maxLen;
+    for (let j = 0; j < maxLen; j++) {
+      out.ts[j] = b.ts[b.index(lo + j)] ?? 0;
+    }
+    for (let k = 0; k < kLen; k++) {
+      const col = out.values[k];
+      if (!col) continue;
+      const key = keys[k];
+      const ring = key !== undefined ? b.values.get(key) : undefined;
+      if (col instanceof Float64Array) {
+        const colLen = Math.min(maxLen, col.length);
+        if (!ring) {
+          col.fill(NaN, 0, colLen);
+        } else {
+          for (let j = 0; j < colLen; j++) {
+            const v = ring[b.index(lo + j)];
+            col[j] = v === undefined ? NaN : v;
+          }
+        }
+      } else {
+        col.length = maxLen;
+        if (!ring) {
+          for (let j = 0; j < maxLen; j++) col[j] = null;
+        } else {
+          for (let j = 0; j < maxLen; j++) {
+            const v = ring[b.index(lo + j)];
+            col[j] = v === undefined || Number.isNaN(v) ? null : v;
+          }
+        }
+      }
+    }
+    return maxLen;
+  }
+
   subscribeSample(node: string, cb: Listener): () => void {
     return this.add(this.sampleListeners, node, cb);
   }
 
   subscribe(node: string, key: string, cb: Listener): () => void {
-    return this.add(this.keyListeners, `${node}\u0000${key}`, cb);
+    let nodeMap = this.keyListeners.get(node);
+    if (!nodeMap) {
+      nodeMap = new Map();
+      this.keyListeners.set(node, nodeMap);
+    }
+    let set = nodeMap.get(key);
+    if (!set) {
+      set = new Set();
+      nodeMap.set(key, set);
+    }
+    set.add(cb);
+    return () => {
+      if (!set.delete(cb)) return;
+      if (!set.size) {
+        nodeMap.delete(key);
+        if (!nodeMap.size) this.keyListeners.delete(node);
+      }
+    };
   }
 
   private add(map: Map<string, Set<Listener>>, id: string, cb: Listener): () => void {
@@ -533,9 +717,35 @@ export class LiveStore {
     };
   }
 
-  private markDirty(node: string, keys: Iterable<string>): void {
+  private recordDirty(node: string, keys: Iterable<string>, limit?: number): void {
     this.dirtyNodes.add(node);
-    if (this.keyListeners.size) for (const k of keys) this.dirtyKeys.add(`${node}\u0000${k}`);
+    const nodeKeyListeners = this.keyListeners.get(node);
+    if (nodeKeyListeners?.size) {
+      let dirty = this.dirtyKeys.get(node);
+      if (Array.isArray(keys) && limit !== undefined) {
+        for (let j = 0; j < limit; j++) {
+          const k = keys[j] as string | undefined;
+          if (k === undefined || !nodeKeyListeners.has(k)) continue;
+          if (!dirty) {
+            dirty = new Set();
+            this.dirtyKeys.set(node, dirty);
+          }
+          dirty.add(k);
+        }
+      } else {
+        for (const k of keys) {
+          if (!nodeKeyListeners.has(k)) continue;
+          if (!dirty) {
+            dirty = new Set();
+            this.dirtyKeys.set(node, dirty);
+          }
+          dirty.add(k);
+        }
+      }
+    }
+  }
+
+  private scheduleFlush(): void {
     if (typeof document !== 'undefined' && document.hidden) {
       this.listenVisibility();
       return;
@@ -552,23 +762,37 @@ export class LiveStore {
     });
   }
 
+  private markDirty(node: string, keys: Iterable<string>): void {
+    this.recordDirty(node, keys);
+    this.scheduleFlush();
+  }
+
   /** Deliver pending notifications now (normally called once per animation frame). */
   flush(): void {
     this.scheduled = false;
     this.unlistenVisibility();
     const nodes = [...this.dirtyNodes];
-    const keys = [...this.dirtyKeys];
     this.dirtyNodes.clear();
+    const dirtyKeyEntries: [string, string[]][] = [];
+    for (const [node, set] of this.dirtyKeys) {
+      if (set.size) dirtyKeyEntries.push([node, [...set]]);
+    }
     this.dirtyKeys.clear();
     for (const n of nodes) this.sampleListeners.get(n)?.forEach((cb) => { cb(); });
-    for (const k of keys) this.keyListeners.get(k)?.forEach((cb) => { cb(); });
+    for (const [node, keys] of dirtyKeyEntries) {
+      const nodeMap = this.keyListeners.get(node);
+      if (!nodeMap) continue;
+      for (const k of keys) nodeMap.get(k)?.forEach((cb) => { cb(); });
+    }
   }
 
   /** Active subscriptions (sample + key), for the leak tests. */
   listenerCount(): number {
     let n = 0;
     for (const set of this.sampleListeners.values()) n += set.size;
-    for (const set of this.keyListeners.values()) n += set.size;
+    for (const nodeMap of this.keyListeners.values()) {
+      for (const set of nodeMap.values()) n += set.size;
+    }
     return n;
   }
 

@@ -8,17 +8,21 @@ import json
 import logging
 import math
 import time
+from array import array
+from bisect import bisect_right
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from enum import StrEnum
+from typing import cast
 
 import psutil
 
+from ..common import native
 from ..common.metrics import flatten
 from ..common.ring import SampleRing
 from ..common.schema import CpuSample, HistoryResponse, MemSample, Sample
 from .collectors import Collector
-from .store import Rollup, Store, bucket_width, choose_resolution, downsample
+from .store import Rollup, Store, agg_code, bucket_width, choose_resolution, downsample, downsample_columns
 
 log = logging.getLogger(__name__)
 
@@ -292,6 +296,81 @@ class Sampler:
             q.put_nowait(msg)
 
     # -- history -----------------------------------------------------------------------------------------
+    def _query_store(self, res: int, t0: float, t1: float, keys: list[str] | None) -> tuple[str, object]:
+        assert self.store is not None
+        if self.store.has_legacy_in_range(res, t0, t1):
+            return "legacy", self.store.query(res, t0, t1, keys)
+        return "columnar", self.store.query_columns(res, t0, t1, keys)
+
+    def _pack_ring_tail(
+        self,
+        ring_oldest: float,
+        interval: float,
+        t_from: float,
+        t_to: float,
+        keys: list[str] | None,
+    ) -> bytes:
+        r_ts, r_cols = self.ring.columns(max(t_from, ring_oldest), t_to, keys)
+        return native.pack_ring_tail(ring_oldest, interval, r_ts, r_cols)
+
+    def _try_native_history(
+        self,
+        res: int,
+        t0: float,
+        t1: float,
+        points: int,
+        keys: list[str] | None,
+        tail_bytes: bytes | None = None,
+    ) -> str | None:
+        assert self.store is not None
+        if self.store.has_legacy_in_range(res, t0, t1):
+            return None
+        if tail_bytes is None:
+            return native.query_history_json(self.store.path, self.node_id, res, t0, t1, points, keys)
+        return native.query_history_with_tail_json(
+            self.store.path, self.node_id, res, t0, t1, points, keys, tail_bytes
+        )
+
+    async def _query_native_history(
+        self,
+        res: int,
+        t_from: float,
+        t_to: float,
+        points: int,
+        keys: list[str] | None,
+        interval: float,
+        ring_oldest: float | None,
+    ) -> str | None:
+        tail_bytes = (
+            await asyncio.to_thread(self._pack_ring_tail, ring_oldest, interval, t_from, t_to, keys)
+            if ring_oldest is not None and t_to > ring_oldest
+            else None
+        )
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            self._db, self._try_native_history, res, t_from, t_to, points, keys, tail_bytes
+        )
+
+    async def history_json(
+        self, keys: list[str] | None, t_from: float | None, t_to: float | None, points: int = 600
+    ) -> str:
+        """Return HistoryResponse JSON, using the zero-copy native SQLite path when eligible."""
+        now = time.time()
+        t_to = t_to if t_to is not None else now
+        t_from = t_from if t_from is not None else t_to - 900
+        points = max(1, min(points, 5000))
+        interval = self.interval_ms / 1000
+        ring_oldest = self.ring.oldest_ts()
+        res = choose_resolution(t_from, t_to, now, ring_oldest, interval, self.retention[10], points)
+        if res != interval and self.store is not None and native.is_available():
+            raw = await self._query_native_history(
+                int(res), t_from, t_to, points, keys, interval, ring_oldest
+            )
+            if raw is not None:
+                return raw
+        resp = await self._history_python(keys, t_from, t_to, points, interval, ring_oldest, res)
+        return resp.model_dump_json()
+
     async def history(
         self, keys: list[str] | None, t_from: float | None, t_to: float | None, points: int = 600
     ) -> HistoryResponse:
@@ -299,51 +378,125 @@ class Sampler:
         t_to = t_to if t_to is not None else now
         t_from = t_from if t_from is not None else t_to - 900
         points = max(1, min(points, 5000))
-        ring = self.ring.rows()
         interval = self.interval_ms / 1000
         # The ring's oldest sample (not its nominal window) decides: just after an agent restart the ring
         # holds a minute or two, and older data in the range is read from SQLite instead of being dropped.
-        ring_oldest = ring[0][0] if ring else None
+        ring_oldest = self.ring.oldest_ts()
         res = choose_resolution(t_from, t_to, now, ring_oldest, interval, self.retention[10], points)
+        if res != interval and self.store is not None and native.is_available():
+            raw = await self._query_native_history(
+                int(res), t_from, t_to, points, keys, interval, ring_oldest
+            )
+            if raw is not None:
+                return HistoryResponse.model_validate_json(raw)
+        return await self._history_python(keys, t_from, t_to, points, interval, ring_oldest, res)
+
+    async def _history_python(
+        self,
+        keys: list[str] | None,
+        t_from: float,
+        t_to: float,
+        points: int,
+        interval: float,
+        ring_oldest: float | None,
+        res: float,
+    ) -> HistoryResponse:
         loop = asyncio.get_running_loop()
         weights: list[float] | None = None
         mixed = False
+        _ColArr = list[float | None] | array[float]
+        cols: Mapping[str, tuple[int, _ColArr, _ColArr, _ColArr]]
         if res == interval or self.store is None:
-            rows = await asyncio.to_thread(_ring_rows, ring, t_from, t_to, keys)
+            ts_list, r_cols = await asyncio.to_thread(self.ring.columns, t_from, t_to, keys)
+            cols = {k: (agg_code(k), arr, arr, arr) for k, arr in r_cols.items()}
         else:
-            rows, covered = await loop.run_in_executor(
-                self._db, self.store.query, int(res), t_from, t_to, keys
+            mode, payload = await loop.run_in_executor(
+                self._db, self._query_store, int(res), t_from, t_to, keys
             )
-            weights = covered
+            if mode == "legacy":
+                rows, covered = cast(tuple[list[tuple[float, dict[str, list[float]]]], list[float]], payload)
+                weights = covered
+                if ring_oldest is not None and t_to > ring_oldest:
+                    ring = self.ring.rows()
+                    older = sum(1 for ts, _ in rows if ts + res / 2 <= ring_oldest)
+                    recent = await asyncio.to_thread(_ring_rows, ring, max(t_from, ring_oldest), t_to, keys)
+                    if older:
+                        rows, weights = rows[:older] + recent, covered[:older] + [interval] * len(recent)
+                        mixed = True
+                    else:
+                        rows, res, weights = recent, interval, None
+                bucketed = mixed or len(rows) > points
+                rows = await asyncio.to_thread(
+                    downsample, rows, t_from, t_to, points, keys, res, weights if bucketed else None
+                )
+                all_keys = keys if keys is not None else sorted({k for _, d in rows for k in d})
+                out = HistoryResponse(
+                    node_id=self.node_id,
+                    resolution_s=bucket_width(t_from, t_to, points, res) if bucketed else res,
+                    ts=[round(t, 3) for t, _ in rows],
+                    series={},
+                    min={},
+                    max={},
+                )
+                for k in all_keys:
+                    vals = [d.get(k) for _, d in rows]
+                    out.series[k] = [v[0] if v else None for v in vals]
+                    out.min[k] = [v[1] if v else None for v in vals]
+                    out.max[k] = [v[2] if v else None for v in vals]
+                return out
+
+            _StoreCols = dict[str, tuple[int, array[float], array[float], array[float]]]
+            s_ts, s_cov, s_cols = cast(tuple[list[float], list[float], _StoreCols], payload)
+            weights = s_cov
             if ring_oldest is not None and t_to > ring_oldest:
                 # Whole buckets older than the ring; the newest part (incl. the open bucket, not in SQLite
                 # yet) comes from the ring. With nothing older (a young agent): the ring alone, at full rate.
-                older = sum(1 for ts, _ in rows if ts + res / 2 <= ring_oldest)
-                recent = await asyncio.to_thread(_ring_rows, ring, max(t_from, ring_oldest), t_to, keys)
+                half_res = res / 2
+                older = bisect_right(s_ts, ring_oldest - half_res)
+                while older < len(s_ts) and s_ts[older] + half_res <= ring_oldest:
+                    older += 1
+                while older > 0 and s_ts[older - 1] + half_res > ring_oldest:
+                    older -= 1
+                r_ts, r_cols = await asyncio.to_thread(
+                    self.ring.columns, max(t_from, ring_oldest), t_to, keys
+                )
                 if older:
-                    rows, weights = rows[:older] + recent, covered[:older] + [interval] * len(recent)
+                    ts_list, weights, cols = _concat_store_and_ring(
+                        s_ts, s_cov, s_cols, older, r_ts, r_cols, interval
+                    )
                     mixed = True
                 else:
-                    rows, res, weights = recent, interval, None
-        bucketed = mixed or len(rows) > points
-        rows = await asyncio.to_thread(
-            downsample, rows, t_from, t_to, points, keys, res, weights if bucketed else None
+                    ts_list = r_ts
+                    cols = {k: (agg_code(k), arr, arr, arr) for k, arr in r_cols.items()}
+                    res = interval
+                    weights = None
+            else:
+                ts_list = s_ts
+                cols = s_cols
+
+        bucketed = mixed or len(ts_list) > points
+        out_ts, out_cols = await asyncio.to_thread(
+            downsample_columns, ts_list, cols, t_from, t_to, points, res, weights if bucketed else None
         )
-        all_keys = keys if keys is not None else sorted({k for _, d in rows for k in d})
+        all_keys = keys if keys is not None else sorted(out_cols)
+        n_out = len(out_ts)
         out = HistoryResponse(
             node_id=self.node_id,
             # The width of each returned point, not the source table's: clients draw buckets this wide.
             resolution_s=bucket_width(t_from, t_to, points, res) if bucketed else res,
-            ts=[round(t, 3) for t, _ in rows],
+            ts=[round(t, 3) for t in out_ts],
             series={},
             min={},
             max={},
         )
         for k in all_keys:
-            vals = [d.get(k) for _, d in rows]
-            out.series[k] = [v[0] if v else None for v in vals]
-            out.min[k] = [v[1] if v else None for v in vals]
-            out.max[k] = [v[2] if v else None for v in vals]
+            col = out_cols.get(k)
+            if col is not None:
+                out.series[k], out.min[k], out.max[k] = col
+            else:
+                out.series[k] = [None] * n_out
+                out.min[k] = [None] * n_out
+                out.max[k] = [None] * n_out
         return out
 
     async def clear_history(self) -> None:
@@ -355,6 +508,41 @@ class Sampler:
             self._reset_rollups()
         if self.store is not None:
             await loop.run_in_executor(self._db, self.store.clear)
+
+
+def _concat_store_and_ring(
+    s_ts: list[float],
+    s_cov: list[float],
+    s_cols: Mapping[str, tuple[int, array, array, array]],
+    older: int,
+    r_ts: list[float],
+    r_cols: Mapping[str, list[float | None]],
+    interval: float,
+) -> tuple[list[float], list[float], dict[str, tuple[int, array, array, array]]]:
+    """Concatenate the prefix ``[:older]`` of columnar SQLite data with columnar ring tail."""
+    nan = math.nan
+    n_r = len(r_ts)
+    ts_list = s_ts[:older] + r_ts
+    weights = s_cov[:older] + [interval] * n_r
+    cols: dict[str, tuple[int, array, array, array]] = {}
+    for k, (code, s_agg, s_min, s_max) in s_cols.items():
+        r_arr = r_cols.get(k)
+        if r_arr is not None:
+            r_d = array("d", (nan if v is None else v for v in r_arr))
+            cols[k] = (code, s_agg[:older] + r_d, s_min[:older] + r_d, s_max[:older] + r_d)
+        elif n_r:
+            pad = array("d", [nan]) * n_r
+            cols[k] = (code, s_agg[:older] + pad, s_min[:older] + pad, s_max[:older] + pad)
+        else:
+            cols[k] = (code, s_agg[:older], s_min[:older], s_max[:older])
+    for k, r_arr in r_cols.items():
+        if k in cols:
+            continue
+        pad = array("d", [nan]) * older
+        r_d = array("d", (nan if v is None else v for v in r_arr))
+        full = pad + r_d
+        cols[k] = (agg_code(k), full, full, full)
+    return ts_list, weights, cols
 
 
 def _ring_rows(

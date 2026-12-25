@@ -113,7 +113,7 @@ export function useLiveDerived<T>(
  * between render and subscribe are never missed; keeps the previous result while `isEqual` says nothing changed.
  */
 export function useAcross<T>(ids: readonly string[], compute: () => T, isEqual: (a: T, b: T) => boolean, depsKey = ''): T {
-  const cache = useRef<{ revKey: string; key: string; value: T } | null>(null);
+  const cache = useRef<{ revs: number[]; idsKey: string; depsKey: string; value: T } | null>(null);
   const idsKey = ids.join('\u0000');
   const subscribe = useCallback(
     (cb: () => void) => {
@@ -123,18 +123,31 @@ export function useAcross<T>(ids: readonly string[], compute: () => T, isEqual: 
     },
     [idsKey],
   );
-  const key = `${idsKey}|${depsKey}`;
   const get = () => {
-    let revKey = '';
-    for (let i = 0; i < ids.length; i++) {
-      if (i > 0) revKey += ',';
-      revKey += String(liveStore.revision(ids[i] ?? ''));
-    }
     const c = cache.current;
-    if (c && c.revKey === revKey && c.key === key) return c.value;
+    if (c && c.idsKey === idsKey && c.depsKey === depsKey && c.revs.length === ids.length) {
+      let same = true;
+      for (let i = 0; i < ids.length; i++) {
+        if (c.revs[i] !== liveStore.revision(ids[i] ?? '')) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return c.value;
+    }
     const next = compute();
     const value = c && isEqual(c.value, next) ? c.value : next;
-    cache.current = { revKey, key, value };
+    if (c) {
+      if (c.revs.length !== ids.length) c.revs = new Array<number>(ids.length);
+      for (let i = 0; i < ids.length; i++) c.revs[i] = liveStore.revision(ids[i] ?? '');
+      c.idsKey = idsKey;
+      c.depsKey = depsKey;
+      c.value = value;
+    } else {
+      const revs = new Array<number>(ids.length);
+      for (let i = 0; i < ids.length; i++) revs[i] = liveStore.revision(ids[i] ?? '');
+      cache.current = { revs, idsKey, depsKey, value };
+    }
     return value;
   };
   return useSyncExternalStore(subscribe, get, get);
@@ -154,14 +167,13 @@ export function shallowEqual<T extends object>(a: T, b: T): boolean {
  */
 export function lastKnown(store: LiveStore, node: string, key: string, maxBack = Infinity): { value: number; ts: number } | null {
   const b = store.buffer(node);
-  const ring = b?.values.get(key);
-  if (!b || !ring) return null;
-  for (let n = b.length - 1; n >= 0 && n >= b.length - maxBack; n--) {
-    const i = b.index(n);
-    const v = ring[i];
-    if (v !== undefined && !Number.isNaN(v)) return { value: v, ts: b.ts[i] ?? 0 };
-  }
-  return null;
+  if (!b) return null;
+  const i = b.lastKnownIndex(key, maxBack);
+  if (i < 0) return null;
+  const ring = b.values.get(key);
+  const v = ring?.[i];
+  if (v === undefined || Number.isNaN(v)) return null;
+  return { value: v, ts: b.ts[i] ?? 0 };
 }
 
 /** Last known value of one key, or the sum over several (null if any of them has none). */
@@ -181,16 +193,14 @@ export function lastKnownValue(node: string, metric: string | readonly string[],
 export function peakWindow(store: LiveStore, node: string, key: string, fromTs: number): { peak: number | null; oldest: number | null } {
   const b = store.buffer(node);
   if (!b || b.length === 0) return { peak: null, oldest: null };
+  const lo = b.lowerBound(fromTs);
+  if (lo >= b.length) return { peak: null, oldest: null };
+  const oldest = b.ts[b.index(lo)] ?? 0;
   const ring = b.values.get(key);
+  if (!ring) return { peak: null, oldest };
   let best: number | null = null;
-  let oldest: number | null = null;
-  for (let n = 0; n < b.length; n++) {
-    const i = b.index(n);
-    const t = b.ts[i] ?? 0;
-    if (t < fromTs) continue;
-    if (oldest === null) oldest = t;
-    if (!ring) continue;
-    const v = ring[i];
+  for (let n = lo; n < b.length; n++) {
+    const v = ring[b.index(n)];
     if (v !== undefined && !Number.isNaN(v) && (best === null || v > best)) best = v;
   }
   return { peak: best, oldest };
@@ -201,19 +211,20 @@ export function sumWindow(store: LiveStore, node: string, keys: readonly string[
   const sums = keys.map(() => 0);
   const b = store.buffer(node);
   if (!b || b.length === 0 || !keys.length) return { sums, oldest: null, count: 0 };
-  const rings = keys.map((k) => b.values.get(k));
-  let oldest: number | null = null;
-  let count = 0;
-  for (let n = 0; n < b.length; n++) {
-    const i = b.index(n);
-    const t = b.ts[i] ?? 0;
-    if (t < fromTs) continue;
-    if (oldest === null) oldest = t;
-    count++;
-    for (let k = 0; k < rings.length; k++) {
-      const v = rings[k]?.[i];
-      if (v !== undefined && !Number.isNaN(v)) sums[k] = (sums[k] ?? 0) + v;
+  const lo = b.lowerBound(fromTs);
+  const count = b.length - lo;
+  if (count <= 0) return { sums, oldest: null, count: 0 };
+  const oldest = b.ts[b.index(lo)] ?? 0;
+  for (let k = 0; k < keys.length; k++) {
+    const key = keys[k];
+    const ring = key !== undefined ? b.values.get(key) : undefined;
+    if (!ring) continue;
+    let total = 0;
+    for (let n = lo; n < b.length; n++) {
+      const v = ring[b.index(n)];
+      if (v !== undefined && !Number.isNaN(v)) total += v;
     }
+    sums[k] = total;
   }
   return { sums, oldest, count };
 }

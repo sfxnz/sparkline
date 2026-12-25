@@ -107,14 +107,55 @@ export function formatWindowSpan(windowS: number): string {
   return `${Math.round(windowS / 60)} min ago`;
 }
 
+const IS_LITTLE_ENDIAN = (() => {
+  const buf = new ArrayBuffer(4);
+  new Uint32Array(buf)[0] = 0x0a0b0c0d;
+  return new Uint8Array(buf)[0] === 0x0d;
+})();
+
+function packRgba(r: number, g: number, b: number, a = 255): number {
+  return IS_LITTLE_ENDIAN
+    ? ((a << 24) | (b << 16) | (g << 8) | r) >>> 0
+    : ((r << 24) | (g << 16) | (b << 8) | a) >>> 0;
+}
+
+const heatRgbaLuts = new WeakMap<readonly string[], Uint32Array>();
+
+/** 101-entry endian-aware RGBA Uint32Array LUT derived once per palette from heatLut. */
+function heatRgbaLut(stops: readonly string[]): Uint32Array {
+  let lut = heatRgbaLuts.get(stops);
+  if (!lut) {
+    const css = heatLut(stops);
+    lut = new Uint32Array(101);
+    for (let i = 0; i < 101; i++) {
+      const m = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/.exec(css[i] ?? '');
+      const r = m ? Number(m[1]) : 128;
+      const g = m ? Number(m[2]) : 128;
+      const b = m ? Number(m[3]) : 128;
+      lut[i] = packRgba(r, g, b, 255);
+    }
+    heatRgbaLuts.set(stops, lut);
+  }
+  return lut;
+}
+
 /**
  * Integer x edges [x0, x1] of each cell (flat array, two per point). Each cell starts exactly where its neighbour
  * ended: sample times jitter by a few ms, so edges rounded independently leave 1 px seams or overlaps (alpha would
  * double). A real gap in the data (more than 1.5 steps) stays a gap. Clamped to [minX, maxX].
  */
-export function cellEdges(ts: ArrayLike<number>, step: number, align: 'end' | 'center', xAt: (t: number) => number, minX: number, maxX: number): number[] {
+export function cellEdges(
+  ts: ArrayLike<number>,
+  step: number,
+  align: 'end' | 'center',
+  xAt: (t: number) => number,
+  minX: number,
+  maxX: number,
+  buf?: Float64Array,
+): Float64Array {
+  const needed = ts.length * 2;
+  const out = buf && buf.length >= needed ? buf : new Float64Array(needed);
   const offset = align === 'center' ? step / 2 : 0;
-  const out = new Array<number>(ts.length * 2);
   let prevT: number | null = null;
   let prevX1 = minX;
   for (let j = 0; j < ts.length; j++) {
@@ -132,7 +173,7 @@ export function cellEdges(ts: ArrayLike<number>, step: number, align: 'end' | 'c
 interface DrawnGeometry {
   ts: readonly number[];
   values: readonly (readonly (number | null)[])[];
-  edges: number[];
+  edges: Float64Array;
   labelW: number;
   plotW: number;
   rowYs: number[];
@@ -145,6 +186,12 @@ export function Heatmap({ node, cores, cpuModel, windowS = 180, rowHeight: baseR
   const rowHeight = Math.round(baseRowHeight * scale);
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const backingCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const backingValidRef = useRef(false);
+  const cellCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cellImgRef = useRef<{ w: number; h: number; img: ImageData; u32: Uint32Array } | null>(null);
+  const edgesBufRef = useRef<Float64Array>(new Float64Array(512));
+  const rectRef = useRef<DOMRect | null>(null);
   const width = useRef(0);
   const [canvasWidth, setCanvasWidth] = useState(0);
   const [focusRow, setFocusRow] = useState<number | null>(null);
@@ -199,24 +246,81 @@ export function Heatmap({ node, cores, cpuModel, windowS = 180, rowHeight: baseR
     return { now, ts: win.ts, values: win.values, step };
   }, [anchorNow, data, store, node, keys, windowS]);
 
+  const drawHighlights = useCallback((ctx: CanvasRenderingContext2D, themeText: string, g: DrawnGeometry) => {
+    const focused = focusRowRef.current;
+    if (focused !== null && focused >= 0 && focused < g.rowYs.length) {
+      const y = g.rowYs[focused] ?? 0;
+      ctx.strokeStyle = themeText;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(g.labelW + 0.5, y + 0.5, g.plotW - 1, g.rowHeight - 1);
+    }
+    const activeCell = selectedCellRef.current ?? hoverCellRef.current;
+    if (activeCell && activeCell.row >= 0 && activeCell.row < g.rowYs.length && activeCell.col >= 0 && activeCell.col < g.ts.length) {
+      const y = g.rowYs[activeCell.row] ?? 0;
+      const cx0 = g.edges[2 * activeCell.col];
+      const cx1 = g.edges[2 * activeCell.col + 1];
+      if (cx0 !== undefined && cx1 !== undefined && cx1 > cx0) {
+        ctx.strokeStyle = themeText;
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(cx0 + 0.5, y + 0.5, Math.max(2, cx1 - cx0 - 1), Math.max(2, g.rowHeight - 1));
+      }
+    }
+  }, []);
+
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
     const w = width.current;
     if (!canvas || !w) return;
-    const ctx = setupCanvas(canvas, w, height);
-    if (!ctx) return;
+    const mainCtx = setupCanvas(canvas, w, height);
+    if (!mainCtx) return;
     const theme = readChartTheme();
     const { now, ts, values, step } = readWindow();
     const n = ts.length;
+    const numRows = rows.length;
     const plotW = Math.max(1, w - labelW);
     const colW = plotW / Math.max(1, windowS);
-    const heat = heatLut(theme.heat);
-    // Hoisted out of the per-core loop: computed once per draw with one consistent `now`.
-    const edges = n ? cellEdges(ts, step, cellAlign, (t) => labelW + plotW - (now - t) * colW, labelW, labelW + plotW) : [];
-    geomRef.current = { ts, values, edges, labelW, plotW, rowYs, rowHeight };
 
-    const focused = focusRowRef.current;
-    const activeCell = selectedCellRef.current ?? hoverCellRef.current;
+    if (n * 2 > edgesBufRef.current.length) {
+      edgesBufRef.current = new Float64Array(Math.max(n * 2, edgesBufRef.current.length * 2));
+    }
+    // Hoisted out of the per-core loop: computed once per draw with one consistent `now`.
+    const edges = n
+      ? cellEdges(ts, step, cellAlign, (t) => labelW + plotW - (now - t) * colW, labelW, labelW + plotW, edgesBufRef.current)
+      : edgesBufRef.current;
+    const geom: DrawnGeometry = { ts, values, edges, labelW, plotW, rowYs, rowHeight };
+    geomRef.current = geom;
+
+    // Detect real ImageData + backing canvas support (falls back cleanly to fillRect in jsdom tests).
+    let cellCtx: CanvasRenderingContext2D | null = null;
+    let cellEntry: { w: number; h: number; img: ImageData; u32: Uint32Array } | null = null;
+    let backingCtx: CanvasRenderingContext2D | null = null;
+    if (typeof document !== 'undefined' && typeof ImageData === 'function') {
+      const cellCanvas = cellCanvasRef.current ?? (cellCanvasRef.current = document.createElement('canvas'));
+      cellCtx = cellCanvas.getContext('2d');
+      if (cellCtx && typeof cellCtx.createImageData === 'function' && typeof cellCtx.putImageData === 'function') {
+        const probeW = Math.max(1, n);
+        const probeH = Math.max(1, numRows);
+        if (cellCanvas.width !== probeW) cellCanvas.width = probeW;
+        if (cellCanvas.height !== probeH) cellCanvas.height = probeH;
+        const cached = cellImgRef.current;
+        if (cached && cached.w === probeW && cached.h === probeH) {
+          cellEntry = cached;
+        } else {
+          const img = cellCtx.createImageData(probeW, probeH) as ImageData | undefined;
+          if (img?.data.buffer instanceof ArrayBuffer) {
+            cellEntry = { w: probeW, h: probeH, img, u32: new Uint32Array(img.data.buffer) };
+            cellImgRef.current = cellEntry;
+          }
+        }
+      }
+      if (cellEntry) {
+        const backing = backingCanvasRef.current ?? (backingCanvasRef.current = document.createElement('canvas'));
+        backingCtx = setupCanvas(backing, w, height);
+      }
+    }
+
+    const useFastPath = Boolean(backingCtx && cellCtx && cellEntry);
+    const ctx = useFastPath && backingCtx ? backingCtx : mainCtx;
 
     ctx.font = `500 ${Math.round((theme.fontPx * 10) / 11)}px ${theme.fontFamily}`;
     ctx.textBaseline = 'middle';
@@ -231,7 +335,8 @@ export function Heatmap({ node, cores, cpuModel, windowS = 180, rowHeight: baseR
     const hairline = typeof window !== 'undefined' && (window.devicePixelRatio || 1) >= 2 ? 0.5 : 1;
     const padEnd = Math.round(8 * scale);
 
-    for (let i = 0; i < rows.length; i++) {
+    // Draw row labels and empty tracks first.
+    for (let i = 0; i < numRows; i++) {
       const r = rows[i];
       if (!r) continue;
       const y = rowYs[i] ?? 0;
@@ -243,7 +348,6 @@ export function Heatmap({ node, cores, cpuModel, windowS = 180, rowHeight: baseR
       }
       ctx.textAlign = 'right';
       ctx.fillText(String(r.core.id), labelW - padEnd, y + rowHeight / 2);
-      // Track (no data) then cells.
       ctx.fillStyle = trackFill;
       ctx.fillRect(labelW, y + 1, plotW, rowHeight - 2);
       if (theme.forcedColors) {
@@ -251,46 +355,145 @@ export function Heatmap({ node, cores, cpuModel, windowS = 180, rowHeight: baseR
         ctx.lineWidth = 1;
         ctx.strokeRect(labelW + 0.5, y + 1.5, Math.max(1, plotW - 1), Math.max(1, rowHeight - 3));
       }
-      const vs = values[i] ?? [];
-      for (let j = 0; j < n; j++) {
-        const v = vs[j];
-        const x0 = edges[2 * j] ?? 0;
-        const x1 = edges[2 * j + 1] ?? 0;
-        if (v == null || x1 <= x0) continue;
-        const pct = Math.min(100, Math.max(0, Math.round(v)));
-        ctx.fillStyle = heat[pct] ?? '';
-        ctx.fillRect(x0, y + 1, x1 - x0, rowHeight - 2);
-        if ((pct === 0 || theme.forcedColors) && x1 - x0 >= 3) {
+    }
+
+    if (n > 0 && numRows > 0) {
+      if (useFastPath && cellCtx && cellEntry && cellCanvasRef.current) {
+        const rgbaLut = heatRgbaLut(theme.heat);
+        const u32 = cellEntry.u32;
+        for (let i = 0; i < numRows; i++) {
+          const vs = values[i];
+          const rowOff = i * n;
+          if (!vs) {
+            u32.fill(0, rowOff, rowOff + n);
+            continue;
+          }
+          for (let j = 0; j < n; j++) {
+            const v = vs[j];
+            if (v == null || Number.isNaN(v)) {
+              u32[rowOff + j] = 0;
+            } else {
+              const pct = v <= 0 ? 0 : v >= 100 ? 100 : Math.round(v);
+              u32[rowOff + j] = rgbaLut[pct] ?? 0;
+            }
+          }
+        }
+        cellCtx.putImageData(cellEntry.img, 0, 0);
+
+        // Blit each contiguous horizontal run of columns onto each row track with nearest-neighbor scaling.
+        const prevSmooth = ctx.imageSmoothingEnabled;
+        ctx.imageSmoothingEnabled = false;
+        const cellCanvas = cellCanvasRef.current;
+        let j = 0;
+        while (j < n) {
+          const startX0 = edges[2 * j] ?? 0;
+          const startX1 = edges[2 * j + 1] ?? 0;
+          if (startX1 <= startX0) {
+            j++;
+            continue;
+          }
+          const runStart = j;
+          let runEndX = startX1;
+          j++;
+          while (j < n) {
+            const nx0 = edges[2 * j] ?? 0;
+            const nx1 = edges[2 * j + 1] ?? 0;
+            if (nx1 <= nx0 || nx0 !== runEndX) break;
+            runEndX = nx1;
+            j++;
+          }
+          const runCols = j - runStart;
+          const dw = runEndX - startX0;
+          for (let i = 0; i < numRows; i++) {
+            const y = rowYs[i] ?? 0;
+            ctx.drawImage(cellCanvas, runStart, i, runCols, 1, startX0, y + 1, dw, rowHeight - 2);
+          }
+        }
+        ctx.imageSmoothingEnabled = prevSmooth;
+
+        // Batch 0% (or forced-colors) cell borders into a single path stroke.
+        let hasBorders = false;
+        ctx.beginPath();
+        for (let i = 0; i < numRows; i++) {
+          const vs = values[i];
+          if (!vs) continue;
+          const y = rowYs[i] ?? 0;
+          for (let col = 0; col < n; col++) {
+            const v = vs[col];
+            if (v == null || Number.isNaN(v)) continue;
+            const x0 = edges[2 * col] ?? 0;
+            const x1 = edges[2 * col + 1] ?? 0;
+            if (x1 - x0 < 3) continue;
+            const pct = v <= 0 ? 0 : v >= 100 ? 100 : Math.round(v);
+            if (pct === 0 || theme.forcedColors) {
+              ctx.rect(x0 + 0.5, y + 1.5, Math.max(1, x1 - x0 - 1), Math.max(1, rowHeight - 3));
+              hasBorders = true;
+            }
+          }
+        }
+        if (hasBorders) {
           ctx.strokeStyle = theme.forcedColors ? theme.axis : theme.border;
           ctx.lineWidth = theme.forcedColors ? 1 : hairline;
-          ctx.strokeRect(x0 + 0.5, y + 1.5, Math.max(1, x1 - x0 - 1), Math.max(1, rowHeight - 3));
+          ctx.stroke();
         }
-      }
-      if (focused === i) {
-        ctx.strokeStyle = theme.text;
-        ctx.lineWidth = 1;
-        ctx.strokeRect(labelW + 0.5, y + 0.5, plotW - 1, rowHeight - 1);
-      }
-      if (activeCell && activeCell.row === i) {
-        const cx0 = edges[2 * activeCell.col];
-        const cx1 = edges[2 * activeCell.col + 1];
-        if (cx0 !== undefined && cx1 !== undefined && cx1 > cx0) {
-          ctx.strokeStyle = theme.text;
-          ctx.lineWidth = 1.5;
-          ctx.strokeRect(cx0 + 0.5, y + 0.5, Math.max(2, cx1 - cx0 - 1), Math.max(2, rowHeight - 1));
+      } else {
+        // Fallback for environments without ImageData (e.g. jsdom tests).
+        const heat = heatLut(theme.heat);
+        for (let i = 0; i < numRows; i++) {
+          const y = rowYs[i] ?? 0;
+          const vs = values[i] ?? [];
+          for (let j = 0; j < n; j++) {
+            const v = vs[j];
+            const x0 = edges[2 * j] ?? 0;
+            const x1 = edges[2 * j + 1] ?? 0;
+            if (v == null || x1 <= x0) continue;
+            const pct = Math.min(100, Math.max(0, Math.round(v)));
+            ctx.fillStyle = heat[pct] ?? '';
+            ctx.fillRect(x0, y + 1, x1 - x0, rowHeight - 2);
+            if ((pct === 0 || theme.forcedColors) && x1 - x0 >= 3) {
+              ctx.strokeStyle = theme.forcedColors ? theme.axis : theme.border;
+              ctx.lineWidth = theme.forcedColors ? 1 : hairline;
+              ctx.strokeRect(x0 + 0.5, y + 1.5, Math.max(1, x1 - x0 - 1), Math.max(1, rowHeight - 3));
+            }
+          }
         }
       }
     }
+
     // Group separators.
     ctx.fillStyle = theme.separator;
     for (const sepY of separatorYs) ctx.fillRect(0, sepY, w, 1);
-  }, [rows, rowYs, separatorYs, headerYs, stackedGroups, rowHeight, labelW, scale, height, windowS, readWindow, cellAlign]);
+
+    if (useFastPath && backingCanvasRef.current) {
+      backingValidRef.current = true;
+      mainCtx.drawImage(backingCanvasRef.current, 0, 0, w, height);
+      drawHighlights(mainCtx, theme.text, geom);
+    } else {
+      backingValidRef.current = false;
+      drawHighlights(mainCtx, theme.text, geom);
+    }
+  }, [rows, rowYs, separatorYs, headerYs, stackedGroups, rowHeight, labelW, scale, height, windowS, readWindow, cellAlign, drawHighlights]);
+
+  const drawOverlay = useCallback(() => {
+    const canvas = canvasRef.current;
+    const w = width.current;
+    const g = geomRef.current;
+    if (!canvas || !w) return;
+    if (backingValidRef.current && backingCanvasRef.current && g) {
+      const ctx = setupCanvas(canvas, w, height);
+      if (!ctx) return;
+      ctx.drawImage(backingCanvasRef.current, 0, 0, w, height);
+      drawHighlights(ctx, readChartTheme().text, g);
+      return;
+    }
+    draw();
+  }, [height, drawHighlights, draw]);
 
   // Keep focusRowRef synced and redraw on keyboard focus changes without tearing down observers or store subscriptions.
   useEffect(() => {
     focusRowRef.current = focusRow;
-    draw();
-  }, [focusRow, draw]);
+    drawOverlay();
+  }, [focusRow, drawOverlay]);
 
   const summarizeLatest = useCallback(
     (latest: (number | null)[]) => {
@@ -386,6 +589,8 @@ export function Heatmap({ node, cores, cpuModel, windowS = 180, rowHeight: baseR
     const ro = new ResizeObserver((entries) => {
       const w = entries[0]?.contentRect.width ?? el.clientWidth;
       width.current = w;
+      rectRef.current = null;
+      backingValidRef.current = false;
       setCanvasWidth((prev) => (prev === w ? prev : w));
       draw();
     });
@@ -411,7 +616,7 @@ export function Heatmap({ node, cores, cpuModel, windowS = 180, rowHeight: baseR
     const canvas = canvasRef.current;
     const g = geomRef.current;
     if (!canvas || !g || !g.ts.length) return null;
-    const rect = canvas.getBoundingClientRect();
+    const rect = rectRef.current ?? (rectRef.current = canvas.getBoundingClientRect());
     const x = clientX - rect.left;
     const y = clientY - rect.top;
     if (x < g.labelW || x > g.labelW + g.plotW) return null;
@@ -432,6 +637,11 @@ export function Heatmap({ node, cores, cpuModel, windowS = 180, rowHeight: baseR
     return null;
   };
 
+  const onPointerEnter = () => {
+    const canvas = canvasRef.current;
+    if (canvas) rectRef.current = canvas.getBoundingClientRect();
+  };
+
   const onPointerMove = (e: PointerEvent<HTMLDivElement>) => {
     if (e.pointerType === 'touch') return;
     const hit = hitTestCell(e.clientX, e.clientY);
@@ -439,14 +649,15 @@ export function Heatmap({ node, cores, cpuModel, windowS = 180, rowHeight: baseR
     if (prev?.row === hit?.row && prev?.col === hit?.col) return;
     hoverCellRef.current = hit;
     setHoverReadout(hit ? formatCellReadout(hit.row, hit.col) : '');
-    draw();
+    drawOverlay();
   };
 
   const onPointerLeave = () => {
+    rectRef.current = null;
     if (!hoverCellRef.current) return;
     hoverCellRef.current = null;
     setHoverReadout('');
-    draw();
+    drawOverlay();
   };
 
   const onClick = (e: MouseEvent<HTMLDivElement>) => {
@@ -455,7 +666,7 @@ export function Heatmap({ node, cores, cpuModel, windowS = 180, rowHeight: baseR
       if (selectedCellRef.current) {
         selectedCellRef.current = null;
         setReadout('');
-        draw();
+        drawOverlay();
       }
       return;
     }
@@ -469,7 +680,7 @@ export function Heatmap({ node, cores, cpuModel, windowS = 180, rowHeight: baseR
       setFocusRow(hit.row);
       setReadout(formatCellReadout(hit.row, hit.col));
     }
-    draw();
+    drawOverlay();
   };
 
   // Computed only on arrow keys or tap/click, so the polite live region speaks in response to the user, never on its own.
@@ -512,6 +723,7 @@ export function Heatmap({ node, cores, cpuModel, windowS = 180, rowHeight: baseR
         // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
         tabIndex={0}
         onKeyDown={onKeyDown}
+        onPointerEnter={onPointerEnter}
         onPointerMove={onPointerMove}
         onPointerLeave={onPointerLeave}
         onClick={onClick}
@@ -521,6 +733,7 @@ export function Heatmap({ node, cores, cpuModel, windowS = 180, rowHeight: baseR
           setHoverReadout('');
           setFocusRow(null);
           setReadout('');
+          drawOverlay();
         }}
       >
         <canvas ref={canvasRef} className="heatmap__canvas" style={{ height }} />

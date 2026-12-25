@@ -10,7 +10,20 @@ export default defineConfig({
   plugins: [react()],
   server: { port: 5180, strictPort: true, proxy },
   preview: { port: 5180, strictPort: true, proxy },
-  build: { target: 'es2022', sourcemap: true },
+  build: {
+    target: 'es2022',
+    sourcemap: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('/node_modules/lucide-react/') || id.includes('\\node_modules\\lucide-react\\')) {
+            return 'icons';
+          }
+          return undefined;
+        },
+      },
+    },
+  },
   test: {
     environment: 'jsdom',
     globals: true,

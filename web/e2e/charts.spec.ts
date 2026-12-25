@@ -55,7 +55,7 @@ async function stubChartConsole(page: Page, opts?: { cores?: number; pointCount?
     }
     return route.fulfill({ json: { node_id: 'spark1', resolution_s: 60, ts, series, min: {}, max: {} } });
   });
-  await page.routeWebSocket('**/api/v1/stream', (ws) => {
+  await page.routeWebSocket('**/api/v1/stream*', (ws) => {
     ws.send(JSON.stringify({
       type: 'hello',
       cluster: {

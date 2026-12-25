@@ -85,6 +85,7 @@ export function RunChart({ title, ts, series, format, xRange, markers = NO_MARKE
     const theme = readChartTheme();
     const lineColor = (i: number) => theme.series[i % theme.series.length] ?? theme.axis;
     const k = theme.fontPx / 11;
+    let cachedGrad: { ctx: CanvasRenderingContext2D; top: number; height: number; color: string; grad: CanvasGradient } | null = null;
     const opts: uPlot.Options = {
       width: Math.max(100, el.clientWidth),
       height,
@@ -184,9 +185,19 @@ export function RunChart({ title, ts, series, format, xRange, markers = NO_MARKE
             fill:
               i === 0
                 ? (u) => {
+                    if (
+                      cachedGrad &&
+                      cachedGrad.ctx === u.ctx &&
+                      cachedGrad.top === u.bbox.top &&
+                      cachedGrad.height === u.bbox.height &&
+                      cachedGrad.color === color
+                    ) {
+                      return cachedGrad.grad;
+                    }
                     const g = u.ctx.createLinearGradient(0, u.bbox.top, 0, u.bbox.top + u.bbox.height);
                     g.addColorStop(0, withAlpha(color, 0.18));
                     g.addColorStop(1, withAlpha(color, 0));
+                    cachedGrad = { ctx: u.ctx, top: u.bbox.top, height: u.bbox.height, color, grad: g };
                     return g;
                   }
                 : undefined,
@@ -276,7 +287,27 @@ export function RunChart({ title, ts, series, format, xRange, markers = NO_MARKE
 
   // Feed samples and redraw for ETA steps or run markers that arrive between samples.
   useEffect(() => {
-    dataRef.current = [Array.from(ts), ...series.map((s) => Array.from(s.values, (v) => (v == null ? null : v)))] as uPlot.AlignedData;
+    const tsArr = Array.isArray(ts) ? (ts as number[]) : Array.from(ts);
+    const nextData: (number[] | (number | null)[])[] = [tsArr];
+    for (let i = 0; i < series.length; i++) {
+      const vals = series[i]?.values;
+      if (!vals) {
+        nextData.push([]);
+      } else if (Array.isArray(vals)) {
+        let hasUndef = false;
+        for (let j = 0; j < vals.length; j++) {
+          if (vals[j] === undefined) {
+            hasUndef = true;
+            break;
+          }
+        }
+        const typedVals = vals as (number | null | undefined)[];
+        nextData.push(hasUndef ? typedVals.map((v) => (v == null ? null : v)) : (typedVals as (number | null)[]));
+      } else {
+        nextData.push(Array.from(vals, (v) => (v == null ? null : v)));
+      }
+    }
+    dataRef.current = nextData as uPlot.AlignedData;
     const u = uRef.current;
     if (!u) return;
     if (visible.current) u.setData(dataRef.current, true);

@@ -17,7 +17,7 @@ async function withConsole(page: Page) {
   await page.route('**/api/**', (route) => route.fulfill({ status: 502, body: '' }));
   await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: { ok: true } }));
   await page.route('**/api/v1/live**', (route) => route.fulfill({ status: 404, body: '' }));
-  await page.routeWebSocket('**/api/v1/stream', (ws) => {
+  await page.routeWebSocket('**/api/v1/stream*', (ws) => {
     if (first) {
       void ws.close();
       return;
@@ -283,7 +283,7 @@ test('zero 503 on / with an offline node, zero 404 on /apple-touch-icon.png, and
     if (node === 'spark3') return route.fulfill({ status: 503, body: '' });
     return route.fulfill({ json: { node_id: node, resolution_s: 60, ts: [now - 120, now - 60], series: { 'gpu0.energy_j': [100_000, 105_000] }, min: {}, max: {} } });
   });
-  await page.routeWebSocket('**/api/v1/stream', (ws) => {
+  await page.routeWebSocket('**/api/v1/stream*', (ws) => {
     ws.send(JSON.stringify({
       type: 'hello',
       cluster: {

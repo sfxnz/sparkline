@@ -15,6 +15,7 @@ from typing import Any
 from ..common.schema import Event
 
 SESSION_TTL_S = 30 * 86400
+SESSION_CACHE_MAX = 4096
 EVENT_RETENTION_S = 30 * 86400
 TOKEN_FP_KEY = "session_token_fp"  # every release writes it on its first start with a store
 BENCH_TOKEN_FP_KEY = "session_bench_token_fp"
@@ -69,31 +70,57 @@ class Store:
         cols = {row[1] for row in self.db.execute("PRAGMA table_info(sessions)")}
         if "scope" not in cols:
             self.db.execute("ALTER TABLE sessions ADD COLUMN scope TEXT NOT NULL DEFAULT 'full'")
+        self._session_cache: dict[str, tuple[float, str]] = {}
 
     def close(self) -> None:
+        self._session_cache.clear()
         self.db.close()
 
     # -- sessions ---------------------------------------------------------------------------------
+    def _cache_session(self, id_hash: str, expires: float, scope: str) -> None:
+        if id_hash in self._session_cache:
+            del self._session_cache[id_hash]
+        elif len(self._session_cache) >= SESSION_CACHE_MAX:
+            self._session_cache.pop(next(iter(self._session_cache)))
+        self._session_cache[id_hash] = (expires, scope)
+
     def create_session(self, scope: str = "full") -> str:
         sid = secrets.token_urlsafe(32)
         now = time.time()
+        expires = now + SESSION_TTL_S
+        id_hash = _hash(sid)
         self.db.execute(
             "INSERT INTO sessions (id_hash, created, expires, scope) VALUES (?,?,?,?)",
-            (_hash(sid), now, now + SESSION_TTL_S, scope),
+            (id_hash, now, expires, scope),
         )
+        norm_scope = scope if scope in ("full", "bench") else "full"
+        self._cache_session(id_hash, expires, norm_scope)
         return sid
 
     def session_scope(self, sid: str) -> str | None:
-        row = self.db.execute("SELECT expires, scope FROM sessions WHERE id_hash=?", (_hash(sid),)).fetchone()
-        if not row or row[0] <= time.time():
+        id_hash = _hash(sid)
+        now = time.time()
+        cached = self._session_cache.get(id_hash)
+        if cached is not None:
+            expires, scope = cached
+            if expires > now:
+                return scope
+            self._session_cache.pop(id_hash, None)
             return None
-        return str(row[1]) if row[1] in ("full", "bench") else "full"
+        row = self.db.execute("SELECT expires, scope FROM sessions WHERE id_hash=?", (id_hash,)).fetchone()
+        if not row or row[0] <= now:
+            return None
+        scope = str(row[1]) if row[1] in ("full", "bench") else "full"
+        self._cache_session(id_hash, float(row[0]), scope)
+        return scope
 
     def session_valid(self, sid: str) -> bool:
         return self.session_scope(sid) is not None
 
     def delete_session(self, sid: str) -> None:
-        self.db.execute("DELETE FROM sessions WHERE id_hash=?", (_hash(sid),))
+        id_hash = _hash(sid)
+        self._session_cache.pop(id_hash, None)
+        self.db.execute("DELETE FROM sessions WHERE id_hash=?", (id_hash,))
 
     def bind_sessions_to_token(self, token: str) -> bool:
         """Sessions belong to the token that issued them: when the configured token changes (a leaked token
@@ -102,6 +129,7 @@ class Store:
         old = self.kv_get(TOKEN_FP_KEY)
         if old == fp:
             return False
+        self._session_cache.clear()
         self.db.execute("DELETE FROM sessions")
         self.kv_set(TOKEN_FP_KEY, fp)
         return old is not None
@@ -112,6 +140,7 @@ class Store:
         old = self.kv_get(BENCH_TOKEN_FP_KEY)
         if old == fp:
             return False
+        self._session_cache = {k: v for k, v in self._session_cache.items() if v[1] != "bench"}
         self.db.execute("DELETE FROM sessions WHERE scope='bench'")
         self.kv_set(BENCH_TOKEN_FP_KEY, fp)
         return old is not None
@@ -232,6 +261,7 @@ class Store:
             (now - EVENT_RETENTION_S,),
         )
         self.db.execute("DELETE FROM sessions WHERE expires < ?", (now,))
+        self._session_cache = {k: v for k, v in self._session_cache.items() if v[0] > now}
 
     def open_alerts(self) -> list[Event]:
         cols = ",".join(_EVENT_COLS)

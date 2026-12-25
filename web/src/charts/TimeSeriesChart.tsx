@@ -25,7 +25,7 @@ import { liveStore, type LiveStore } from '../store/live';
 import { usePrefs } from '../store/prefs';
 import { ChartDataTable } from './ChartDataTable';
 import { insertGaps } from './gaps';
-import { runningTotals, stackedSeries } from './stack';
+import { stackedSeries } from './stack';
 import { axisLabels, crispOffset, gpuColor, readChartTheme, seriesDash, seriesDashVariant, seriesNeedsMarkers, summarize, useThemeVersion, withAlpha } from './theme';
 import { prefersReducedMotion } from '../design/motion';
 import './chart.css';
@@ -241,6 +241,7 @@ export function TimeSeriesChart({
   const notNow = nodeStale || connStatus !== 'live';
   const isStale = nodeStale && live;
   const staleRef = useRef(notNow);
+  const isStaleRef = useRef(isStale);
   /** The "Last updated N s ago" badge is showing: it already dates the idle legend, so the time is left out. */
   const badgeRef = useRef(isStale);
   const hoverOnlyRef = useRef(legendValues === 'hover');
@@ -248,6 +249,10 @@ export function TimeSeriesChart({
   const reducedMotionRef = useRef(reducedMotion);
   const uRef = useRef<uPlot | null>(null);
   const dataRef = useRef<uPlot.AlignedData>([[]]);
+  const alignedScratchRef = useRef<(number[] | (number | null)[])[]>([[]]);
+  const stackedScratchRef = useRef<(number | null)[][]>([]);
+  const plottedScratchRef = useRef<(uPlot.TypedArray | (number | null)[])[]>([[]]);
+  const applyStaleRef = useRef<(stale: boolean) => void>(() => undefined);
   const formatRef = useRef(format);
   const pausedRef = useRef(false);
   const [paused, setPaused] = useState(false);
@@ -329,6 +334,8 @@ export function TimeSeriesChart({
   useEffect(() => {
     staleRef.current = notNow;
     badgeRef.current = isStale;
+    isStaleRef.current = isStale;
+    applyStaleRef.current(isStale);
     paintLegend(null);
     wakeRef.current();
   }, [notNow, isStale, paintLegend]);
@@ -372,18 +379,43 @@ export function TimeSeriesChart({
     showTableRef.current = showTable;
   }, [showTable]);
 
-  const plotted = useCallback(
-    (): uPlot.AlignedData => (layersId ? [dataRef.current[0], ...runningTotals(dataRef.current.slice(1))] : dataRef.current),
-    [layersId],
-  );
+  const plotted = useCallback((): uPlot.AlignedData => {
+    const d = dataRef.current;
+    if (!layersId) return d;
+    const numLayers = d.length - 1;
+    const scratch = stackedScratchRef.current;
+    scratch.length = numLayers;
+    const out = plottedScratchRef.current;
+    out.length = d.length;
+    out[0] = d[0];
+    for (let k = 0; k < numLayers; k++) {
+      const layer = d[k + 1] as ArrayLike<number | null | undefined>;
+      const len = layer.length;
+      let dst = scratch[k];
+      if (!dst) {
+        dst = new Array<number | null>(len);
+        scratch[k] = dst;
+      } else {
+        dst.length = len;
+      }
+      const below = k > 0 ? scratch[k - 1] : undefined;
+      for (let i = 0; i < len; i++) {
+        const v = layer[i];
+        const b = below ? (below[i] ?? null) : null;
+        dst[i] = v == null ? b : (b ?? 0) + v;
+      }
+      out[k + 1] = dst;
+    }
+    return out as uPlot.AlignedData;
+  }, [layersId]);
 
-  // Effect 1: Create / destroy the uPlot instance (decoupled from title/summary/reloadKey/yIncrs identity).
+  // Effect 1: Create / destroy the uPlot instance (decoupled from title/summary/reloadKey/yIncrs/isStale identity).
   useEffect(() => {
     const el = plotRef.current;
     if (!el || isUnsupported) return;
     const theme = readChartTheme();
-    const lineColor = (i: number) => {
-      if (isStale) return theme.stale;
+    const lineColor = (i: number, stale = isStaleRef.current) => {
+      if (stale) return theme.stale;
       const gpu = seriesGpu[i];
       return (gpu == null ? theme.series[i % theme.series.length] : theme.gpuColors[gpu]) ?? theme.axis;
     };
@@ -393,8 +425,7 @@ export function TimeSeriesChart({
     const stacked = layers && stackedSeries(layers, el, theme.surface);
 
     // Cache the primary-series gradient across redraws instead of allocating a CanvasGradient every frame.
-    let cachedGrad: { ctx: CanvasRenderingContext2D; top: number; height: number; grad: CanvasGradient } | null = null;
-    const primaryColor = lineColor(0);
+    let cachedGrad: { ctx: CanvasRenderingContext2D; top: number; height: number; stale: boolean; grad: CanvasGradient } | null = null;
 
     let lastDmin = yMin ?? 0;
     let lastDmax = yMax ?? 1;
@@ -482,13 +513,21 @@ export function TimeSeriesChart({
             fill:
               i === 0 && seriesGpu[0] == null
                 ? (u) => {
-                    if (cachedGrad && cachedGrad.ctx === u.ctx && cachedGrad.top === u.bbox.top && cachedGrad.height === u.bbox.height) {
+                    const staleNow = isStaleRef.current;
+                    if (
+                      cachedGrad &&
+                      cachedGrad.ctx === u.ctx &&
+                      cachedGrad.top === u.bbox.top &&
+                      cachedGrad.height === u.bbox.height &&
+                      cachedGrad.stale === staleNow
+                    ) {
                       return cachedGrad.grad;
                     }
+                    const fillColor = lineColor(0, staleNow);
                     const g = u.ctx.createLinearGradient(0, u.bbox.top, 0, u.bbox.top + u.bbox.height);
-                    g.addColorStop(0, withAlpha(primaryColor, isStale ? 0.12 : 0.2));
-                    g.addColorStop(1, withAlpha(primaryColor, 0));
-                    cachedGrad = { ctx: u.ctx, top: u.bbox.top, height: u.bbox.height, grad: g };
+                    g.addColorStop(0, withAlpha(fillColor, staleNow ? 0.12 : 0.2));
+                    g.addColorStop(1, withAlpha(fillColor, 0));
+                    cachedGrad = { ctx: u.ctx, top: u.bbox.top, height: u.bbox.height, stale: staleNow, grad: g };
                     return g;
                   }
                 : undefined,
@@ -506,7 +545,7 @@ export function TimeSeriesChart({
           ...(stacked && { show: false }),
           size: 8,
           width: 2,
-          fill: (_u, si) => lineColor(si - 1),
+          fill: (_u, si) => lineColor(si - 1, isStaleRef.current),
           stroke: () => theme.surface,
         },
         bind: {
@@ -599,6 +638,25 @@ export function TimeSeriesChart({
 
     const u = new uPlot(opts, plotted(), el);
     uRef.current = u;
+
+    // Apply live <-> stale stroke/fill styling in-place without destroying/recreating the uPlot instance.
+    applyStaleRef.current = (stale: boolean) => {
+      if (uRef.current !== u) return;
+      if (!stacked && Array.isArray(u.series)) {
+        for (let i = 0; i < labels.length; i++) {
+          const s = u.series[i + 1];
+          if (!s) continue;
+          const c = lineColor(i, stale);
+          s.stroke = () => c;
+          (s as uPlot.Series & { _stroke?: string })._stroke = c;
+          if (s.points && s.points.show) {
+            s.points.stroke = () => c;
+          }
+        }
+      }
+      cachedGrad = null;
+      if (typeof u.redraw === 'function') u.redraw(false, false);
+    };
 
     // Reset any active drag-zoom cleanly when the plot rebuilds (e.g. range switch or theme toggle).
     if (pausedRef.current) {
@@ -707,15 +765,16 @@ export function TimeSeriesChart({
         over.removeEventListener('touchmove', onTouchMove);
         over.removeEventListener('touchcancel', onTouchCancel);
       }
+      applyStaleRef.current = () => undefined;
       unregYGroup?.();
       ro.disconnect();
       u.destroy();
       uRef.current = null;
     };
-  }, [keys, labels, seriesGpu, range, live, height, yMin, yMax, yIncrsStable, yGroup, thresholdsId, layersId, themeVersion, isUnsupported, isStale, reducedMotion, plotted, paintLegend]);
+  }, [keys, labels, seriesGpu, range, live, height, yMin, yMax, yIncrsStable, yGroup, thresholdsId, layersId, themeVersion, isUnsupported, reducedMotion, plotted, paintLegend]);
 
   // Effect 2: Data binding, continuous live scroll, and history refresh. Rebind whenever
-  // effect 1 replaces the plot, including a stale transition or a change in reduced motion.
+  // effect 1 replaces the plot (e.g. range, series, theme, or reduced motion change).
   useEffect(() => {
     const el = plotRef.current;
     const u = uRef.current;
@@ -765,7 +824,11 @@ export function TimeSeriesChart({
         const anchor = anchorNow();
         const raw = store.window(node, keys, anchor - liveWindowS - 5);
         const w = insertGaps(raw.ts, raw.values, (store.latest(node)?.interval_ms ?? 1000) / 1000, 3);
-        dataRef.current = [w.ts, ...w.values];
+        const aligned = alignedScratchRef.current;
+        aligned.length = 1 + w.values.length;
+        aligned[0] = w.ts;
+        for (let i = 0; i < w.values.length; i++) aligned[i + 1] = w.values[i] ?? [];
+        dataRef.current = aligned as uPlot.AlignedData;
         // Nothing buffered for an online node yet (the bootstrap or first sample is on its way) is loading, not
         // empty: "No data in this range" only when the node has data but not for these keys, or is not online.
         const online = useCluster.getState().nodes[node]?.status === 'online';
@@ -882,7 +945,7 @@ export function TimeSeriesChart({
       cancelled = true;
       stop();
     };
-  }, [node, keys, labels, seriesGpu, range, live, liveWindowS, height, yMin, yMax, yIncrsStable, yGroup, thresholdsId, layersId, themeVersion, store, reloadKey, dataId, isUnsupported, isStale, reducedMotion, plotted, updateLoad, paintLegend]);
+  }, [node, keys, labels, seriesGpu, range, live, liveWindowS, height, yMin, yMax, yIncrsStable, yGroup, thresholdsId, layersId, themeVersion, store, reloadKey, dataId, isUnsupported, reducedMotion, plotted, updateLoad, paintLegend]);
 
   const forcedColors = readChartTheme().forcedColors;
   const swatches = stack

@@ -10,11 +10,12 @@ from __future__ import annotations
 import math
 import re
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from typing import Literal, NamedTuple
 
+from ...common import native
 from ...common.metrics import LLM_MAX_AGE_S
 
 LabelSet = tuple[tuple[str, str], ...]
@@ -60,6 +61,19 @@ def parse_exposition(text: str) -> dict[str, list[Series]]:
         )
         out.setdefault(name, []).append(Series(name, labels, value))
     return out
+
+
+def parse_exposition_fast(raw: bytes | str, prefixes: Sequence[str] | None = None) -> dict[str, list[Series]]:
+    """Parse Prometheus exposition text, using native Rust prefix extraction when available."""
+    if prefixes and native.is_available():
+        extracted = native.prom_extract_pairs(raw, list(prefixes))
+        if extracted is not None:
+            out: dict[str, list[Series]] = {}
+            for name, labels_pairs, value in extracted:
+                out.setdefault(name, []).append(Series(name, labels_pairs, value))
+            return out
+    text = raw.decode(errors="replace") if isinstance(raw, bytes) else raw
+    return parse_exposition(text)
 
 
 class Source(NamedTuple):

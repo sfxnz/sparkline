@@ -17,7 +17,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Literal, cast
+from typing import Annotated, Any, Literal, cast
 from urllib.parse import urlsplit
 
 import anyio
@@ -26,7 +26,7 @@ from fastapi import Depends, FastAPI, Query, Request, Response, WebSocket
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import HTTPConnection
 
@@ -42,9 +42,11 @@ from ..common.schema import (
     Onboarding,
     OnboardingPatch,
     Problem,
+    Sample,
 )
 from ..common.schema import Severity as SeverityT
 from ..common.version import BUILD_SHA
+from ..common.wire import BatchSample, encode_batch
 from .alerts import validate_rules
 from .bench import AgentBackend, BenchError, BenchManager
 from .bench_routes import bench_router
@@ -74,7 +76,7 @@ from .notify import Notifier, NotifierStopped
 from .onboarding import ChannelTests, GuideFacts, OnboardingStore
 from .prometheus import render
 from .recipes import GitHubCatalog, Origins, ServeError
-from .recommend import AgentRecs, DemoRecs, RecBackend, recommend_router
+from .recommend import AgentRecs, DemoRecs, RecBackend, RecCache, recommend_router
 from .serve import AgentServeBackend, ServeManager
 from .serve_routes import serve_router
 from .serve_store import ServeStore
@@ -127,6 +129,73 @@ class AgentHistory(HistoryResponse):
     """Stricter than HistoryResponse: the console forwards these bytes as sent to the browser."""
 
     model_config = ConfigDict(strict=True, allow_inf_nan=False)
+
+
+_HISTORY_NUM_TYPES = frozenset((int, float))
+_HISTORY_VAL_TYPES = frozenset((int, float, type(None)))
+_HISTORY_THREAD_THRESHOLD_BYTES = 16384
+HISTORY_CACHE_MAX = 128
+HISTORY_SHORT_TTL_S = 2.0
+HISTORY_LONG_TTL_S = 10.0
+
+
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _valid_series_map(obj: Any, field: str) -> None:
+    if type(obj) is not dict:
+        raise ValueError(f"{field} must be a dict")
+    for k, vals in obj.items():
+        if type(k) is not str or type(vals) is not list:
+            raise ValueError(f"{field}[{k!r}] must be a list")
+        if not (set(map(type, vals)) <= _HISTORY_VAL_TYPES):
+            raise ValueError(f"{field}[{k!r}] contains non-numeric values")
+
+
+def _validate_history_bytes(raw: bytes) -> bytes:
+    """Validate agent history JSON without allocating Pydantic models for every float.
+    Returns ``raw`` unchanged when every HistoryResponse field is present, else fills defaults."""
+    try:
+        obj = json.loads(raw, parse_constant=_reject_non_finite)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as e:
+        raise ValueError(str(e)) from None
+    if type(obj) is not dict:
+        raise ValueError("history payload must be a JSON object")
+    node_id = obj.get("node_id")
+    if type(node_id) is not str:
+        raise ValueError("node_id must be a string")
+    resolution_s = obj.get("resolution_s")
+    if type(resolution_s) not in _HISTORY_NUM_TYPES:
+        raise ValueError("resolution_s must be a number")
+    ts = obj.get("ts")
+    if type(ts) is not list or not (set(map(type, ts)) <= _HISTORY_NUM_TYPES):
+        raise ValueError("ts must be a list of numbers")
+    if "series" not in obj:
+        raise ValueError("missing series")
+    _valid_series_map(obj["series"], "series")
+    has_min = "min" in obj
+    has_max = "max" in obj
+    if has_min:
+        _valid_series_map(obj["min"], "min")
+    if has_max:
+        _valid_series_map(obj["max"], "max")
+    if has_min and has_max:
+        return raw
+    filled = {
+        "node_id": node_id,
+        "resolution_s": resolution_s,
+        "ts": ts,
+        "series": obj["series"],
+        "min": obj["min"] if has_min else {},
+        "max": obj["max"] if has_max else {},
+    }
+    return json.dumps(filled, allow_nan=False).encode()
+
+
+def _consume_history_future_exc(fut: asyncio.Future[bytes]) -> None:
+    if not fut.cancelled():
+        fut.exception()
 
 
 class ConfirmBody(BaseModel):
@@ -539,6 +608,45 @@ def create_app(
         return src.state
 
     # -- history / live -----------------------------------------------------------------------------
+    history_cache: dict[tuple[str, tuple[str, ...], int, int, int], tuple[float, bytes]] = {}
+    history_inflight: dict[tuple[str, tuple[str, ...], int, int, int], asyncio.Future[bytes]] = {}
+
+    def _put_history_cache(
+        key: tuple[str, tuple[str, ...], int, int, int], payload: bytes, ttl: float
+    ) -> None:
+        now_m = time.monotonic()
+        if key in history_cache:
+            del history_cache[key]
+        elif len(history_cache) >= HISTORY_CACHE_MAX:
+            expired = [k for k, (exp, _) in history_cache.items() if exp <= now_m]
+            for k in expired:
+                del history_cache[k]
+            while len(history_cache) >= HISTORY_CACHE_MAX:
+                history_cache.pop(next(iter(history_cache)))
+        history_cache[key] = (now_m + ttl, payload)
+
+    async def _fetch_agent_history(src: NodeSource, node: str, params: dict[str, str | float]) -> bytes:
+        r = await agent_http.request(src, "GET", "/api/v1/history", params=params)
+        if r.status_code != 200:
+            raise ProblemError(
+                502,
+                f"Agent on {node} could not serve history",
+                f"HTTP {r.status_code}: {r.text[:200]}",
+                f"Check `journalctl -u sparkline-agent` on {node}",
+            )
+        raw = r.content
+        try:
+            if len(raw) > _HISTORY_THREAD_THRESHOLD_BYTES:
+                return await asyncio.to_thread(_validate_history_bytes, raw)
+            return _validate_history_bytes(raw)
+        except ValueError as e:
+            raise ProblemError(
+                502,
+                f"Agent on {node} returned invalid history",
+                str(e)[:200],
+                "Upgrade sparkline-agent and sparkline to the same release",
+            ) from None
+
     @app.get("/api/v1/history", dependencies=BenchAuth)
     async def history(
         node: str,
@@ -549,11 +657,12 @@ def create_app(
     ) -> Response:
         src = source(node)
         require_reachable(src)
-        to = time.time() if to is None else to
-        from_ = to - 3600 if from_ is None else from_
-        if from_ >= to:
+        explicit_range = from_ is not None and to is not None
+        t_to = time.time() if to is None else to
+        t_from = t_to - 3600 if from_ is None else from_
+        if t_from >= t_to:
             raise ProblemError(
-                400, "'from' must be earlier than 'to'", f"from={from_}, to={to}", "Ask for a later 'to'"
+                400, "'from' must be earlier than 'to'", f"from={t_from}, to={t_to}", "Ask for a later 'to'"
             )
         key_list = [k for k in keys.split(",") if k]
         if demo:  # isolate demo synthesis from the event loop and default executor (/api/v1/live, static)
@@ -561,29 +670,45 @@ def create_app(
             loop = asyncio.get_running_loop()
             body = await loop.run_in_executor(
                 demo_pool,
-                lambda: demo_history(model, key_list or None, from_, to, points).model_dump_json(),
+                lambda: demo_history(model, key_list or None, t_from, t_to, points).model_dump_json(),
             )
             return Response(body, media_type="application/json")
-        params: dict[str, str | float] = {"keys": keys, "from": from_, "to": to, "points": points}
-        r = await agent_http.request(src, "GET", "/api/v1/history", params=params)
-        if r.status_code != 200:
-            raise ProblemError(
-                502,
-                f"Agent on {node} could not serve history",
-                f"HTTP {r.status_code}: {r.text[:200]}",
-                f"Check `journalctl -u sparkline-agent` on {node}",
-            )
+        params: dict[str, str | float] = {"keys": keys, "from": t_from, "to": t_to, "points": points}
+        span = t_to - t_from
+        ttl = HISTORY_SHORT_TTL_S if span <= 3600 else HISTORY_LONG_TTL_S
+        use_cache = explicit_range and span >= ttl
+        if not use_cache:
+            payload = await _fetch_agent_history(src, node, params)
+            return Response(payload, media_type="application/json")
+        cache_key = (node, tuple(sorted(key_list)), int(t_from // ttl), int(t_to // ttl), points)
+        now_m = time.monotonic()
+        cached = history_cache.get(cache_key)
+        if cached is not None:
+            exp, payload = cached
+            if exp > now_m:
+                return Response(payload, media_type="application/json")
+            history_cache.pop(cache_key, None)
+        inflight = history_inflight.get(cache_key)
+        if inflight is not None:
+            payload = await asyncio.shield(inflight)
+            return Response(payload, media_type="application/json")
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[bytes] = loop.create_future()
+        fut.add_done_callback(_consume_history_future_exc)
+        history_inflight[cache_key] = fut
         try:
-            h = AgentHistory.model_validate_json(r.content)
-        except ValidationError as e:
-            raise ProblemError(
-                502,
-                f"Agent on {node} returned invalid history",
-                str(e)[:200],
-                "Upgrade sparkline-agent and sparkline to the same release",
-            ) from None
-        has_every_field = h.model_fields_set == set(HistoryResponse.model_fields)
-        return Response(r.content if has_every_field else h.model_dump_json(), media_type="application/json")
+            payload = await _fetch_agent_history(src, node, params)
+        except BaseException as exc:
+            if not fut.done():
+                fut.set_exception(exc)
+            raise
+        else:
+            _put_history_cache(cache_key, payload, ttl)
+            if not fut.done():
+                fut.set_result(payload)
+            return Response(payload, media_type="application/json")
+        finally:
+            history_inflight.pop(cache_key, None)
 
     @app.delete("/api/v1/history", dependencies=Auth)
     async def delete_history(node: str, body: ConfirmBody) -> dict:
@@ -599,6 +724,8 @@ def create_app(
                 f"HTTP {r.status_code}: {r.text[:200]}",
                 f"Check `journalctl -u sparkline-agent` on {node}",
             )
+        for k in [k for k in history_cache if k[0] == node]:
+            history_cache.pop(k, None)
         return r.json()
 
     @app.get("/api/v1/live", dependencies=BenchAuth)
@@ -711,20 +838,48 @@ def create_app(
 
     # -- live stream ----------------------------------------------------------------------------------
     @app.websocket("/api/v1/stream")
-    async def stream(ws: WebSocket) -> None:
+    async def stream(ws: WebSocket, proto: str = "json", batch_ms: int | None = None) -> None:
         status, sid, _ = authenticate(ws) if origin_ok(ws.headers) else (403, None, None)
         if status != 200:
             await ws.close(code=1008)
             return
         await ws.accept()
-        client = hub.add(ws, sid)
+        binary = proto == "bin"
+        if binary and batch_ms is not None and batch_ms > 0:
+            hub.coalesce_ms = batch_ms
+        client = hub.add(ws, sid, binary=binary)
         try:
             hello = {"type": "hello", "cluster": cluster.cluster_state().model_dump(mode="json")}
             await ws.send_text(json.dumps(hello, separators=(",", ":")))
-            for smp in cluster.latest_samples():
-                await ws.send_text(
-                    f'{{"type":"sample","node_id":{json.dumps(smp.node_id)},"sample":{smp.model_dump_json()}}}'
-                )
+            if binary:
+                initial_batch: list[BatchSample] = []
+                for src in cluster.sources.values():
+                    smp = src.latest_sample()
+                    if smp is None:
+                        continue
+                    flat = src.latest_flat()
+                    metrics = hub.registry.encode_flat(flat) if flat else []
+                    initial_batch.append(
+                        BatchSample(
+                            node_id=smp.node_id,
+                            ts=smp.ts,
+                            seq=smp.seq,
+                            interval_ms=smp.interval_ms,
+                            metrics=metrics,
+                            meta_json=smp.model_dump_json().encode("utf-8"),
+                        )
+                    )
+                delta = hub.registry.encode_delta()
+                if delta is not None:
+                    hub.broadcast_bytes(delta, droppable=False)
+                await ws.send_bytes(hub.registry.encode_snapshot())
+                if initial_batch:
+                    await ws.send_bytes(encode_batch(initial_batch))
+            else:
+                for smp in cluster.latest_samples():
+                    await ws.send_text(
+                        f'{{"type":"sample","node_id":{json.dumps(smp.node_id)},"sample":{smp.model_dump_json()}}}'
+                    )
             # An anyio task group, not asyncio.wait + gather: when the server cancels this handler mid-cleanup
             # (shutdown), the cancellation must stay owned by the server's cancel scope instead of escaping.
             async with anyio.create_task_group() as tg:
@@ -787,12 +942,22 @@ def create_app(
 
     app.include_router(bench_router(bench, BenchAuth, Auth))
     recs: RecBackend = DemoRecs(cluster) if demo else AgentRecs(cluster, agent_http)
-    app.include_router(recommend_router(cluster, recs, Auth))
+    rec_cache = RecCache(recs)
+    app.state.rec_cache = rec_cache
+    app.include_router(recommend_router(cluster, recs, Auth, cache=rec_cache))
     app.include_router(serve_router(serve, Auth))
 
     @app.get("/metrics", dependencies=[Depends(require_scrape_auth)])
     async def metrics() -> Response:
-        text = render((src.state for src in cluster.sources.values()), cluster.latest_samples())
+        sources = list(cluster.sources.values())
+        samples: list[Sample] = []
+        flattened: dict[str, Mapping[str, float]] = {}
+        for src in sources:
+            if (s := src.latest_sample()) is not None:
+                samples.append(s)
+                if (flat := src.latest_flat()) is not None:
+                    flattened[src.node_id] = flat
+        text = render((src.state for src in sources), samples, flattened=flattened)
         return Response(text, media_type="text/plain; version=0.0.4; charset=utf-8")
 
     # -- static web app (registered last: catch-all) -----------------------------------------------

@@ -4,6 +4,7 @@
 // - Exponential backoff with full jitter: delay = random() * min(30 s, 1 s * 2^(attempt-1)); reset by a 'hello'.
 // - Heartbeat: no message for 35 s (the console pings) => the socket is considered dead and replaced.
 import type { WsMessage } from './types';
+import { decodeSpk1, MetricRegistryClient, type DecodedBatchSample } from './wire';
 
 export type ConnStatus = 'connecting' | 'live' | 'reconnecting' | 'offline' | 'unauthorized';
 export type ConnError = 'unreachable' | 'server' | 'socket' | null;
@@ -36,6 +37,7 @@ export type AuthResult = 'ok' | 'unauthorized' | 'unreachable' | 'server';
 
 export interface SocketLike {
   readyState?: number;
+  binaryType?: BinaryType;
   onopen: ((ev: unknown) => void) | null;
   onmessage: ((ev: { data: unknown }) => void) | null;
   onclose: ((ev: unknown) => void) | null;
@@ -47,6 +49,7 @@ export interface SocketOptions {
   url: () => string;
   checkAuth: () => Promise<AuthResult>;
   onMessage: (msg: WsMessage) => void;
+  onBatch?: (samples: DecodedBatchSample[]) => void;
   createSocket?: (url: string) => SocketLike;
   now?: () => number;
   random?: () => number;
@@ -57,6 +60,16 @@ export const BACKOFF_BASE_MS = 1000;
 export const BACKOFF_CAP_MS = 30_000;
 export const HELLO_TIMEOUT_MS = 10_000;
 export const HEARTBEAT_TIMEOUT_MS = 35_000;
+export const HEARTBEAT_CHECK_INTERVAL_MS = 1000;
+
+/** Append SPK1 binary stream query parameters while preserving any existing query string. */
+export function appendBinaryStreamParams(rawUrl: string): string {
+  const params: string[] = [];
+  if (!/[?&]proto=/.test(rawUrl)) params.push('proto=bin');
+  if (!/[?&]batch_ms=/.test(rawUrl)) params.push('batch_ms=250');
+  if (!params.length) return rawUrl;
+  return `${rawUrl}${rawUrl.includes('?') ? '&' : '?'}${params.join('&')}`;
+}
 
 /** Full-jitter backoff for the n-th consecutive failure (n >= 1). */
 export function backoffDelay(attempt: number, random: () => number = Math.random): number {
@@ -99,7 +112,9 @@ export class ReconnectingSocket {
   private readonly listeners = new Set<(s: ConnState) => void>();
   private socket: SocketLike | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
-  private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
+  private helloTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatInterval: ReturnType<typeof setInterval> | null = null;
+  private readonly registry = new MetricRegistryClient();
   /** Incremented on every attempt/stop so late async results from an older attempt are ignored. */
   private generation = 0;
   private running = false;
@@ -225,9 +240,10 @@ export class ReconnectingSocket {
   }
 
   private clearTimers(): void {
-    if (this.retryTimer) clearTimeout(this.retryTimer);
-    if (this.heartbeatTimer) clearTimeout(this.heartbeatTimer);
-    this.retryTimer = this.heartbeatTimer = null;
+    clearTimeout(this.retryTimer ?? undefined);
+    clearTimeout(this.helloTimer ?? undefined);
+    clearInterval(this.heartbeatInterval ?? undefined);
+    this.retryTimer = this.helloTimer = this.heartbeatInterval = null;
   }
 
   private closeSocket(): void {
@@ -293,19 +309,33 @@ export class ReconnectingSocket {
 
     let ws: SocketLike;
     try {
-      ws = this.createSocket(this.opts.url());
+      ws = this.createSocket(appendBinaryStreamParams(this.opts.url()));
+      ws.binaryType = 'arraybuffer';
     } catch {
       this.scheduleRetry('socket');
       return;
     }
     this.socket = ws;
+    this.registry.clear();
     this.gotHello = false;
     this.lastMessageAt = this.now();
-    this.armTimeout(gen, HELLO_TIMEOUT_MS);
+    this.helloTimer = setTimeout(() => {
+      if (gen === this.generation && !this.gotHello) this.drop();
+    }, HELLO_TIMEOUT_MS);
     ws.onmessage = (ev) => {
       if (gen !== this.generation) return;
       this.lastMessageAt = this.now();
-      if (this.gotHello) this.armTimeout(gen, HEARTBEAT_TIMEOUT_MS);
+      if (ev.data instanceof ArrayBuffer) {
+        try {
+          const frame = decodeSpk1(ev.data, this.registry);
+          if (frame.kind === 'batch' && frame.samples.length > 0) {
+            this.opts.onBatch?.(frame.samples);
+          }
+        } catch (err) {
+          console.error('[ws] failed to decode binary stream frame', err);
+        }
+        return;
+      }
       let msg: unknown;
       try {
         msg = typeof ev.data === 'string' ? JSON.parse(ev.data) : null;
@@ -321,7 +351,11 @@ export class ReconnectingSocket {
       }
       if (msg.type === 'hello') {
         this.gotHello = true;
-        this.armTimeout(gen, HEARTBEAT_TIMEOUT_MS);
+        if (this.helloTimer) {
+          clearTimeout(this.helloTimer);
+          this.helloTimer = null;
+        }
+        this.startHeartbeatWatchdog(gen);
         this.transition({ status: 'live', everLive: true, retryAt: null, attempts: 0, lastError: null });
       }
     };
@@ -333,11 +367,14 @@ export class ReconnectingSocket {
     };
   }
 
-  private armTimeout(gen: number, ms: number): void {
-    if (this.heartbeatTimer) clearTimeout(this.heartbeatTimer);
-    this.heartbeatTimer = setTimeout(() => {
-      if (gen === this.generation) this.drop();
-    }, ms);
+  private startHeartbeatWatchdog(gen: number): void {
+    clearInterval(this.heartbeatInterval ?? undefined);
+    this.heartbeatInterval = setInterval(() => {
+      if (gen !== this.generation) return;
+      if (this.now() - this.lastMessageAt >= HEARTBEAT_TIMEOUT_MS) {
+        this.drop();
+      }
+    }, HEARTBEAT_CHECK_INTERVAL_MS);
   }
 
   private drop(): void {
