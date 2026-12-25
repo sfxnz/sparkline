@@ -5,11 +5,15 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 permissions:
   contents: read
 
 jobs:
-  server:
+  server-static:
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -21,11 +25,14 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            server/pyproject.toml
+            server/requirements.lock
       - run: python -m pip install -e '.[dev]'
       - run: ruff check .
       - run: ruff format --check .
       - run: mypy
-      - run: pytest -q
       - name: Locked production install
         run: |
           python -m venv "$RUNNER_TEMP/lock-venv"
@@ -36,7 +43,58 @@ jobs:
           "$RUNNER_TEMP/lock-venv/bin/sparkline-agent" --version
           "$RUNNER_TEMP/lock-venv/bin/sparkline-capture" --version
 
-  web:
+  server-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            server/pyproject.toml
+            server/requirements.lock
+      - run: python -m pip install -e '.[dev]'
+      - name: Run sharded pytest with xdist
+        env:
+          SHARD: ${{ matrix.shard }}
+          TOTAL_SHARDS: "4"
+        run: |
+          python - <<'PY'
+          import glob, os, subprocess, sys
+
+          shard = int(os.environ["SHARD"])
+          total = int(os.environ["TOTAL_SHARDS"])
+          # Place the slowest files on distinct shards first, then balance the rest by file size.
+          files = sorted(glob.glob("tests/test_*.py"), key=lambda p: (-os.path.getsize(p), p))
+          selected = [f for i, f in enumerate(files) if i % total == shard]
+          print(f"Shard {shard}/{total}: running {len(selected)}/{len(files)} test files")
+          rc = subprocess.call([sys.executable, "-m", "pytest", "-q", "-n", "auto", "--dist", "loadscope", *selected])
+          raise SystemExit(rc)
+          PY
+
+  server:
+    needs: [server-static, server-test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all server jobs succeeded
+        run: |
+          if [[ "${{ needs.server-static.result }}" != "success" || "${{ needs.server-test.result }}" != "success" ]]; then
+            echo "server-static=${{ needs.server-static.result }} server-test=${{ needs.server-test.result }}" >&2
+            exit 1
+          fi
+
+  web-checks:
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -54,8 +112,82 @@ jobs:
       - run: npm audit --omit=dev --audit-level=high
       - run: npm run typecheck
       - run: npm run lint
-      - run: npm test
+
+  web-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npx vitest run --shard=${{ matrix.shard }}/2
+
+  web-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
       - run: npm run build
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: web-dist
+          path: web/dist
+          retention-days: 1
+
+  web:
+    needs: [web-checks, web-test, web-build]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all web jobs succeeded
+        run: |
+          if [[ "${{ needs.web-checks.result }}" != "success" || "${{ needs.web-test.result }}" != "success" || "${{ needs.web-build.result }}" != "success" ]]; then
+            echo "web-checks=${{ needs.web-checks.result }} web-test=${{ needs.web-test.result }} web-build=${{ needs.web-build.result }}" >&2
+            exit 1
+          fi
+
+  native:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: native/sparkline-core
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            native/sparkline-core/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('native/sparkline-core/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+      - run: cargo test --release
 
   deploy:
     runs-on: ubuntu-latest
@@ -89,8 +221,13 @@ jobs:
           "$RUNNER_TEMP/stage/opt/sparkline/venv/bin/sparkline" --version
           "$RUNNER_TEMP/stage/opt/sparkline/venv/bin/sparkline-agent" --version
 
-  e2e:
+  e2e-shard:
+    needs: [web-build]
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -98,11 +235,17 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: server/requirements.lock
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: web/package-lock.json
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: web-dist
+          path: web/dist
       - name: Install server venv
         working-directory: server
         run: |
@@ -111,15 +254,44 @@ jobs:
           .venv/bin/pip install --no-deps --no-build-isolation .
       - run: npm ci
         working-directory: web
-      - run: npx playwright install --with-deps chromium
+      - id: pw-ver
         working-directory: web
-      - run: npm run e2e
+        run: echo "ver=$(node -p "require('./node_modules/@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+      - id: pw-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.pw-ver.outputs.ver }}
+      - name: Install Chromium browser
         working-directory: web
+        run: |
+          if [[ "${{ steps.pw-cache.outputs.cache-hit }}" == "true" ]]; then
+            npx playwright install-deps chromium
+          else
+            npx playwright install --with-deps chromium
+          fi
+      - name: Run Playwright shard ${{ matrix.shard }}/4
+        working-directory: web
+        env:
+          SKIP_BUILD: "1"
+        run: npx playwright test --shard=${{ matrix.shard }}/4
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: failure()
         with:
-          name: playwright-test-results
+          name: playwright-test-results-${{ matrix.shard }}
           path: web/test-results
+
+  e2e:
+    needs: [e2e-shard]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all e2e shards succeeded
+        run: |
+          if [[ "${{ needs.e2e-shard.result }}" != "success" ]]; then
+            echo "e2e-shard=${{ needs.e2e-shard.result }}" >&2
+            exit 1
+          fi
 
   docker:
     runs-on: ubuntu-latest

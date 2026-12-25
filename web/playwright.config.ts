@@ -57,8 +57,10 @@ export default defineConfig({
     },
     {
       // The production build behind vite preview, which proxies /api (REST + WS) to the demo console. Tests that
-      // need a specific console state stub /api per test instead.
-      command: `npm run build && npx vite preview --port ${PORT} --strictPort --host 127.0.0.1`,
+      // need a specific console state stub /api per test instead. CI prebuilds dist once and sets SKIP_BUILD=1.
+      command: process.env.SKIP_BUILD
+        ? `npx vite preview --port ${PORT} --strictPort --host 127.0.0.1`
+        : `npm run build && npx vite preview --port ${PORT} --strictPort --host 127.0.0.1`,
       url: `http://127.0.0.1:${PORT}`,
       reuseExistingServer: !process.env.CI,
       timeout: 120_000,
